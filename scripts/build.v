@@ -2,6 +2,9 @@ module main
 
 import os
 
+// V's generated C can refer to stdio functions as external symbols.
+#flag windows -llegacy_stdio_definitions
+
 const cli_sources = {
 	'polly':      'cmd/polly'
 	'agentview':  'cmd/agentview_cli'
@@ -27,6 +30,11 @@ fn main() {
 	if os.args.len < 2 || os.args[1] == '--help' {
 		println(usage)
 		return
+	}
+	$if windows {
+		// Apply to compiler tools launched by V as well as the built executables.
+		link_options := os.getenv('_LINK_')
+		os.setenv('_LINK_', '${link_options} legacy_stdio_definitions.lib'.trim_space(), true)
 	}
 	os.chdir(@VMODROOT) or {
 		eprintln(err)
