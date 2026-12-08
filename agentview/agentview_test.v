@@ -243,7 +243,9 @@ fn test_pollydb_store_can_enable_memory_schema() {
 	entry_spec := session.table_spec('entries') or { panic(err) }
 	assert entry_spec.indexes.any(it.name == 'entries_content_block_vec_idx')
 	assert entry_spec.indexes.any(it.name == 'entries_content_path_vec_idx')
-	capability := db.memory_capability('entries', 'content_md') or { panic(err) }
+	capability := db.memory_capability('entries', 'content_md') or {
+		panic('missing memory capability for entries.content_md')
+	}
 	assert capability.options.embedding_index == 'entries_content_path_vec_idx'
 }
 

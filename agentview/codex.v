@@ -1,7 +1,7 @@
 module agentview
 
 import os
-import x.json2
+import json2
 
 struct CodexSessionIndexRow {
 	id          string

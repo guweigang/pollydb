@@ -1,6 +1,6 @@
 module memory
 
-import json
+import json2
 import os
 
 pub struct OpenAIGeneratorConfig {
@@ -42,7 +42,7 @@ pub fn new_openai_generator(config OpenAIGeneratorConfig) !OpenAIGenerator {
 
 pub fn (mut gen OpenAIGenerator) generate(prompt string) !string {
 	system_msg := '你是 PollyDB 记忆蒸馏引擎。输出精简的技术洞察卡片。只输出最终内容，不要解释。'
-	payload := json.encode(ApiRequest{
+	payload := json2.encode(ApiRequest{
 		model: gen.config.model
 		messages: [
 			ApiMessage{role: 'system', content: system_msg},
@@ -57,8 +57,9 @@ pub fn (mut gen OpenAIGenerator) generate(prompt string) !string {
 	os.write_file(tmpfile, payload) or { return error('failed to write payload: ${err}') }
 	defer { os.rm(tmpfile) or {} }
 
-	cmd := 'curl -s -w "\\n%{http_code}" -X POST "${url}" -H "Content-Type: application/json" -H "Authorization: Bearer ${gen.config.api_key}" -d @${tmpfile}'
-	result := os.execute(cmd)
+	result := os.exec(['curl', '-s', '-w', '\n%{http_code}', '-X', 'POST',
+		'-H', 'Content-Type: application/json', '-H', 'Authorization: Bearer ${gen.config.api_key}',
+		'-d', '@${tmpfile}', '--', url])
 	if result.exit_code != 0 {
 		return error('curl failed: ${result.output}')
 	}
@@ -73,7 +74,7 @@ pub fn (mut gen OpenAIGenerator) generate(prompt string) !string {
 		return error('API returned ${status_code}: ${body}')
 	}
 
-	parsed := json.decode(ApiResponse, body) or { return error('failed to parse response: ${err}') }
+	parsed := json2.decode[ApiResponse](body) or { return error('failed to parse response: ${err}') }
 	if parsed.choices.len == 0 {
 		return error('API returned empty choices')
 	}

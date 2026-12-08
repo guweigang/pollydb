@@ -1,7 +1,7 @@
 module pollyhub
 
 import crypto.sha256
-import json
+import json2
 import os
 
 pub enum RepoRole {
@@ -123,12 +123,12 @@ pub fn load_governance(root_dir string) !GovernanceFile {
 	if !os.exists(path) {
 		return GovernanceFile{}
 	}
-	return json.decode(GovernanceFile, os.read_file(path)!)
+	return json2.decode[GovernanceFile](os.read_file(path)!!)
 }
 
 pub fn save_governance(root_dir string, governance GovernanceFile) ! {
 	os.mkdir_all(layout_dir(root_dir))!
-	os.write_file(governance_path(root_dir), json.encode(governance))!
+	os.write_file(governance_path(root_dir), json2.encode(governance))!
 }
 
 pub fn auth_enabled(root_dir string) !bool {
@@ -321,7 +321,7 @@ pub fn authorize_repo_access(root_dir string, identity RequestIdentity, repo_nam
 
 pub fn append_audit_entry(root_dir string, entry AuditEntry) ! {
 	os.mkdir_all(layout_dir(root_dir))!
-	line := json.encode(entry) + '\n'
+	line := json2.encode(entry) + '\n'
 	mut file := os.open_append(audit_log_path(root_dir))!
 	defer {
 		file.close()
@@ -341,7 +341,7 @@ pub fn read_audit_entries(root_dir string, limit int) ![]AuditEntry {
 		if line.trim_space().len == 0 {
 			continue
 		}
-		entries << json.decode(AuditEntry, line)!
+		entries << json2.decode[AuditEntry](line)!!
 	}
 	if limit > 0 && entries.len > limit {
 		return entries[..limit].clone()

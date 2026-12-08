@@ -6,7 +6,7 @@ import memory
 import storage
 import time
 import strings
-import json
+import json2
 import rand
 
 fn main() {
@@ -620,7 +620,7 @@ fn run_demo_export(args []string, store agentview.PollyDbStore, store_root strin
 	if parent.len > 0 && parent != '.' {
 		os.mkdir_all(parent)!
 	}
-	payload := json.encode(export)
+	payload := json2.encode(export, escape_unicode: true, time_as_unix: true)
 	os.write_file(final_path, payload)!
 	if final_path.ends_with('.json') {
 		js_path := final_path[..final_path.len - '.json'.len] + '.js'
@@ -669,15 +669,18 @@ fn demo_episode_graph_from_transcript(transcript agentview.TranscriptPage) agent
 		report:  agentview.EpisodeReport{
 			report_id:           'report-${episode_id}'
 			summary_md:          demo_report_markdown(summary, user_entry, assistant_entry)
-			decisions_json:      json.encode([
+			decisions_json:      json2.encode([
 				'把长会话整理成可复用的工作记忆，而不是让用户重读 transcript。',
-			])
+			], escape_unicode: true, time_as_unix: true)
 			failures_json:       '[]'
-			commands_json:       json.encode(entries.filter(it.tool_name.len > 0).map(it.tool_name))
+			commands_json:       json2.encode(entries.filter(it.tool_name.len > 0).map(it.tool_name),
+				escape_unicode: true
+				time_as_unix:   true
+			)
 			files_json:          '[]'
-			open_questions_json: json.encode([
+			open_questions_json: json2.encode([
 				'下一步应该让模型自动拆出多个 episode，并为每个 episode 生成更准确的标题。',
-			])
+			], escape_unicode: true, time_as_unix: true)
 			source_refs:         demo_source_refs(summary.id, [user_entry, assistant_entry])
 		}
 		nodes:   [

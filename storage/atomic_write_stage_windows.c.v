@@ -34,7 +34,7 @@ fn write_atomic_stage_windows(path string, data []u8) ! {
 		remaining := data.len - cursor
 		chunk_size := u32(remaining)
 		mut written := u32(0)
-		start := unsafe { &u8(voidptr(usize(data.data) + usize(cursor))) }
+		start := unsafe { &u8(voidptr(uint(data.data) + uint(cursor))) }
 		if !C.WriteFile(handle, start, chunk_size, &written, unsafe { nil }) {
 			return error('failed to write Windows staging file: ${C.GetLastError()}')
 		}

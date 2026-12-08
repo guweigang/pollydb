@@ -1,7 +1,7 @@
 module memory
 
 import encoding.base64
-import json
+import json2
 import rand
 
 pub struct ReflectionEvidence {
@@ -2542,14 +2542,14 @@ pub fn encode_reflection_source_refs(refs []ReflectionSourceRef) string {
 			text:        ref.text
 		}
 	}
-	return json.encode(payload)
+	return json2.encode(payload)
 }
 
 pub fn decode_reflection_source_refs(raw string) ![]ReflectionSourceRef {
 	if raw.trim_space().len == 0 {
 		return []ReflectionSourceRef{}
 	}
-	payload := json.decode([]ReflectionSourceRefDto, raw)!
+	payload := json2.decode[[]ReflectionSourceRefDto](raw)!!
 	mut refs := []ReflectionSourceRef{cap: payload.len}
 	for item in payload {
 		scope := if item.scope == MarkdownEmbeddingScope.path.str() {
@@ -2597,7 +2597,7 @@ pub fn reflection_job_source_refs(job ReflectionJob) []ReflectionSourceRef {
 }
 
 pub fn encode_memory_link_metadata(ref ReflectionSourceRef, seed_scope MarkdownEmbeddingScope, seed_anchor string, seed_text string, reflection_kind string) string {
-	return json.encode(MemoryLinkMetadataDto{
+	return json2.encode(MemoryLinkMetadataDto{
 		target_id:       ref.target_id
 		score:           ref.score
 		scope:           ref.scope.str()
@@ -2613,7 +2613,7 @@ pub fn encode_memory_link_metadata(ref ReflectionSourceRef, seed_scope MarkdownE
 }
 
 pub fn decode_memory_link_metadata(raw string) !MemoryLinkMetadataDto {
-	return json.decode(MemoryLinkMetadataDto, raw)
+	return json2.decode[MemoryLinkMetadataDto](raw)!
 }
 
 pub fn build_reflection_links(job ReflectionJob, reflection_id string, source_refs []ReflectionSourceRef, derived_from_root_hash string, created_at string) []MemoryLink {
