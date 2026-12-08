@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -240,7 +241,9 @@ def smoke_test(extracted, suffix, pg_config):
     if pg_config:
         subprocess.run(["python3", "scripts/pgwire_compare.py", "--pollyd", daemon,
                         "--pg-config", pg_config], env=env, check=True)
-    smoke_test_usearch(extracted)
+    # Windows locks a loaded DLL until the process exits.
+    subprocess.run([sys.executable, Path(__file__).resolve(), "--verify-usearch", extracted],
+                   cwd=extracted.parent, env=env, check=True, timeout=15)
     print(f"Extracted binaries passed smoke tests: {extracted.name}", flush=True)
 
 
@@ -259,10 +262,16 @@ def make_archive(output_dir, work, package, suffix):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag")
+    parser.add_argument("tag", nargs="?")
+    parser.add_argument("--verify-usearch", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, default=Path("dist"))
     parser.add_argument("--pg-config", help="run the PostgreSQL comparison with the extracted pollyd")
     args = parser.parse_args()
+    if args.verify_usearch:
+        smoke_test_usearch(args.verify_usearch)
+        return
+    if not args.tag:
+        parser.error("a release tag is required")
     system = platform.system()
     arch = {"AMD64": "x86_64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
     platform_name = "macos" if system == "Darwin" else system.lower()
