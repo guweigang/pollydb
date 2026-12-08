@@ -1,6 +1,7 @@
 module storage
 
 pub struct TableSpec {
+	storage_name string
 pub:
 	name    string
 	codec   RowCodec
@@ -254,14 +255,15 @@ fn build_working_set_status(branch_name string, specs []TableSpec, base_tree Tre
 }
 
 fn summarize_table_changes(spec TableSpec, base_map map[string][]u8, current_map map[string][]u8) TableChangeSummary {
-	table_view := TableView.new(Tree{}, spec.name)
+	storage_name := if spec.storage_name == '' { spec.name } else { spec.storage_name }
+	table_view := TableView.new(Tree{}, storage_name)
 	row_prefix := table_view.row_prefix().bytestr()
 	mut row_changes := []KeyChangeSummary{}
 	row_changes << collect_prefixed_changes(row_prefix, '', base_map, current_map)
 
 	mut index_changes := []KeyChangeSummary{}
 	for index in spec.indexes {
-		index_view := IndexView.new(Tree{}, spec.name, index.name)
+		index_view := IndexView.new(Tree{}, storage_name, index.name)
 		index_changes << collect_prefixed_changes(index_view.entry_prefix().bytestr(), index.name, base_map, current_map)
 	}
 

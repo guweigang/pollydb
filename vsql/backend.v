@@ -1,0 +1,269 @@
+module vsql
+
+import time
+
+// Backend is the storage contract for a connection backed by an existing
+// database. begin pins a writable transaction. begin_read pins the snapshot
+// used by an autocommitted query. apply stages a statement atomically.
+pub interface Backend {
+	tables() ![]Table
+	schema_names() ![]string
+	sequences(schema string) ![]Sequence
+	lookup_view(name Identifier) ?ViewDefinition
+	write_defaults(table Table, clock time.Time, offset i16) !map[string]Value
+mut:
+	describe_table_function(request TableFunctionRequest) !TableFunctionPlan
+	open_table_function(request TableFunctionRequest) !ScanCursor
+	begin() !
+	begin_read() !
+	create_schema(name string) !
+	drop_schema(name string, cascade bool) !
+	create_sequence(sequence Sequence) !
+	sequence_for_alter(name Identifier) !Sequence
+	alter_sequence(sequence Sequence) !
+	drop_sequence(name Identifier) !
+	next_sequence_value(name Identifier) !i64
+	create_table(table Table) !
+	drop_table(table Table) !
+	alter_table_add_constraint(table Table, constraint TableConstraint) !
+	alter_table_drop_constraint(table Table, name string, cascade bool) !
+	alter_table_rename(table Table, name Identifier) !
+	alter_table_add_column(table Table, column Column, value ColumnDefault, now time.Time, offset i16) !
+	alter_table_set_default(table Table, column string, value ColumnDefault) !
+	alter_table_set_type(table Table, column Column, expression string, clock time.Time, offset i16) !
+	alter_table_drop_column(table Table, column string, cascade bool) !
+	alter_table_rename_column(table Table, column string, name string) !
+	alter_table_set_nullable(table Table, column string, nullable bool) !
+	create_index(table Table, name Identifier, columns []Column) !
+	drop_index(name Identifier) !
+	create_view(view ViewDefinition) !
+	drop_view(name Identifier, cascade bool) !
+	describe_scan(table Table, request ScanRequest) !string
+	open_scan(table Table, request ScanRequest) !ScanCursor
+	resolve_insert_conflicts(table Table, changes []RowChange, target []string, update ?ConflictUpdate) ![]RowChange
+	apply(table Table, changes []RowChange, return_rows bool) ![]BackendRow
+	commit() !
+	rollback()
+}
+
+// ScanCursor is consumed while the statement's storage snapshot is active.
+pub interface ScanCursor {
+mut:
+	next() !(BackendRow, bool)
+}
+
+pub struct ScanRequest {
+pub:
+	equality   ?ScanEquality
+	equalities []ScanEquality
+	selector   ?ScanSelector
+	// Zero lets the backend return every matching row.
+	limit int
+}
+
+// ScanEquality is an optional candidate constraint. The SQL plan still checks
+// the predicate after the scan, and backends may fall back to a complete scan.
+pub struct ScanEquality {
+pub:
+	column string
+	value  Value
+}
+
+// ScanSelector is a candidate restriction. SQL still evaluates its predicate.
+pub struct ScanSelector {
+pub:
+	column   string
+	selector string
+	value    Value
+	prefix   bool
+}
+
+pub struct BackendRow {
+pub:
+	key    []u8
+	values map[string]Value
+}
+
+pub enum RowChangeKind {
+	insert
+	update
+	delete
+	keep
+}
+
+pub struct RowChange {
+pub:
+	kind RowChangeKind
+	row  BackendRow
+}
+
+// open_backend opens SQL over a single external catalog.
+pub fn open_backend(name string, backend Backend) !&Connection {
+	if name == '' {
+		return error('SQL catalog name cannot be empty')
+	}
+	mut conn := new_sql_connection(name)!
+	conn.catalogs[name] = &CatalogConnection{
+		catalog_name: name
+		backend:      backend
+	}
+	return conn
+}
+
+fn (catalog CatalogConnection) lookup_table(name Identifier) !Table {
+	if backend := catalog.backend {
+		for table in backend.tables()! {
+			if table.name.id() == name.id() {
+				return table
+			}
+		}
+	} else {
+		if table := catalog.storage.tables[name.storage_id()] {
+			return table
+		}
+	}
+	return sqlstate_42p01('table', name.str())
+}
+
+fn (catalog CatalogConnection) has_schema(name string) !bool {
+	if name in catalog.virtual_schemas {
+		return true
+	}
+	if backend := catalog.backend {
+		return name in backend.schema_names()!
+	}
+	return name in catalog.storage.schemas
+}
+
+fn (catalog CatalogConnection) catalog_tables() ![]Table {
+	if backend := catalog.backend {
+		return backend.tables()
+	}
+	return catalog.storage.tables.values()
+}
+
+fn (row Row) backend_row(table Table, qualified bool) BackendRow {
+	mut values := map[string]Value{}
+	for col in table.columns {
+		name := col.name.sub_entity_name
+		values[name] = row.data[if qualified { col.name.id() } else { name }]
+	}
+	return BackendRow{row.id, values}
+}
+
+fn (mut p PreparedStmt) query_backend(params map[string]Value) !Result {
+	result := p.execute_backend(params)!
+	if !p.explain {
+		p.c.track_committed_writes(p.stmt)
+	}
+	return result
+}
+
+// committed_write_count counts writable autocommit statements and committed
+// explicit transactions with writes on this connection.
+pub fn (conn Connection) committed_write_count() i64 {
+	return conn.committed_writes
+}
+
+fn (mut conn Connection) track_committed_writes(stmt Stmt) {
+	mut catalog := conn.catalog()
+	match stmt {
+		CommitStatement {
+			if catalog.transaction_writes {
+				conn.committed_writes++
+			}
+			catalog.transaction_writes = false
+		}
+		RollbackStatement, StartTransactionStatement {
+			catalog.transaction_writes = false
+		}
+		SchemaDefinition, DropSchemaStatement, TableDefinition, DropTableStatement, CreateIndexStatement,
+		DropIndexStatement, CreateViewStatement, DropViewStatement, AlterTableConstraintStatement,
+		AlterTableShapeStatement, InsertStatement, UpdateStatementSearched, DeleteStatementSearched,
+		MergeStatement, SequenceGeneratorDefinition, AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement {
+			state := if catalog.backend == none {
+				catalog.storage.transaction_state
+			} else {
+				catalog.backend_state
+			}
+			if state == .active {
+				catalog.transaction_writes = true
+			} else {
+				conn.committed_writes++
+			}
+		}
+		else {}
+	}
+}
+
+fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
+	mut catalog := p.c.catalog()
+	if mut backend := catalog.backend {
+		stmt := p.stmt
+		if catalog.backend_state == .aborted && (stmt !is RollbackStatement || p.explain) {
+			return sqlstate_25p02()
+		}
+		match stmt {
+			StartTransactionStatement {
+				if p.explain {
+					return stmt.explain(mut p.c, params, p.elapsed_parse)
+				}
+				if catalog.backend_state == .active {
+					return sqlstate_25001()
+				}
+				backend.begin()!
+				catalog.backend_state = .active
+				return new_result_msg('START TRANSACTION', p.elapsed_parse, 0)
+			}
+			CommitStatement {
+				if p.explain {
+					return stmt.explain(mut p.c, params, p.elapsed_parse)
+				}
+				if catalog.backend_state != .active {
+					return sqlstate_2d000()
+				}
+				backend.commit()!
+				catalog.backend_state = .not_active
+				return new_result_msg('COMMIT', p.elapsed_parse, 0)
+			}
+			RollbackStatement {
+				if p.explain {
+					return stmt.explain(mut p.c, params, p.elapsed_parse)
+				}
+				if catalog.backend_state == .not_active {
+					return sqlstate_2d000()
+				}
+				backend.rollback()
+				catalog.backend_state = .not_active
+				return new_result_msg('ROLLBACK', p.elapsed_parse, 0)
+			}
+			SetCatalogStatement, SetSchemaStatement, CreateDatabaseStatement {
+				return p.query_internal(params)
+			}
+			SchemaDefinition, DropSchemaStatement, TableDefinition, DropTableStatement, CreateIndexStatement,
+			DropIndexStatement, CreateViewStatement, DropViewStatement, AlterTableConstraintStatement,
+			AlterTableShapeStatement,
+			QueryExpression,
+			InsertStatement, UpdateStatementSearched, DeleteStatementSearched, MergeStatement, SequenceGeneratorDefinition,
+			AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement {
+				if catalog.backend_state == .active {
+					return p.query_internal(params)
+				}
+				if stmt is QueryExpression {
+					backend.begin_read()!
+				} else {
+					backend.begin()!
+				}
+				defer {
+					backend.rollback()
+				}
+				result := p.query_internal(params)!
+				if !p.explain && stmt !is QueryExpression {
+					backend.commit()!
+				}
+				return result
+			}
+		}
+	}
+	return p.query_internal(params)
+}

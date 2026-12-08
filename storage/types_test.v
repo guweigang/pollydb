@@ -1,6 +1,7 @@
 module storage
 
 import time
+import math
 
 fn test_table_def_requires_columns_and_primary_key() {
 	id_col := ColumnDef.new('id', .i64_, false) or { panic(err) }
@@ -1130,12 +1131,22 @@ fn test_emit_markdown_fts_tokens_collects_scoped_terms() {
 	assert tokens.any(it.scope == .code_block && it.term == 'println')
 }
 
-fn test_emit_markdown_fts_tokens_includes_meta_node_values() {
+fn test_emit_markdown_fts_tokens_includes_tagged_metadata() {
 	tokens := emit_markdown_fts_tokens('<cwd>/Users/guweigang/Source/vphpx</cwd>\n<shell>zsh</shell>\n') or {
 		panic(err)
 	}
 	assert tokens.any(it.scope == .paragraph && it.term == 'cwd')
 	assert tokens.any(it.scope == .paragraph && it.term == 'vphpx')
+	assert tokens.any(it.scope == .paragraph && it.term == 'shell')
+	assert tokens.any(it.scope == .paragraph && it.term == 'zsh')
+}
+
+fn test_emit_markdown_fts_tokens_includes_inline_tagged_metadata() {
+	tokens := emit_markdown_fts_tokens('Run from <cwd>/tmp/project</cwd> using <shell>zsh</shell>.') or {
+		panic(err)
+	}
+	assert tokens.any(it.scope == .paragraph && it.term == 'cwd')
+	assert tokens.any(it.scope == .paragraph && it.term == 'project')
 	assert tokens.any(it.scope == .paragraph && it.term == 'shell')
 	assert tokens.any(it.scope == .paragraph && it.term == 'zsh')
 }
@@ -1187,4 +1198,26 @@ fn test_fts_matches_query_supports_term_prefix_all_and_any() {
 		kind: .term
 		terms: ['roadmap']
 	}) or { panic(err) })
+}
+
+fn test_float_value_encoding_orders_finite_values_and_normalizes_real() ! {
+	mut previous := []u8{}
+	for value in [-10.0, -0.25, 0.0, 0.00012345678901234567, 5.0] {
+		encoded := TypedValueEncoder.encode_value(value, .f64_)!
+		assert compare_key_bytes(previous, encoded) < 0
+		assert TypedValueEncoder.decode_value(encoded, .f64_)! == ColumnValue(value)
+		previous = encoded.clone()
+	}
+	assert TypedValueEncoder.encode_value(math.f64_from_bits(u64(0x8000000000000000)), .f64_)! ==
+		TypedValueEncoder.encode_value(f64(0.0), .f64_)!
+	real := TypedValueEncoder.encode_value(f64(0.1), .f32_)!
+	assert TypedValueEncoder.decode_value(real, .f32_)! == ColumnValue(f64(f32(0.1)))
+	mut rejected := 0
+	for value in [math.nan(), math.inf(1), math.inf(-1)] {
+		TypedValueEncoder.encode_value(value, .f64_) or {
+			rejected++
+			continue
+		}
+	}
+	assert rejected == 3
 }

@@ -18,7 +18,7 @@ pub:
 pub fn query_supported_ops_for_type_name(type_name string) []string {
 	return match type_name {
 		'bool_', 'json_', 'markdown_' { ['eq'] }
-		'i64_' { ['eq', 'after', 'before', 'between'] }
+		'i64_', 'f32_', 'f64_' { ['eq', 'after', 'before', 'between'] }
 		'string_', 'bytes_', 'enum_', 'datetime_' { ['eq', 'prefix', 'after', 'before', 'between'] }
 		else { []string{} }
 	}
@@ -28,6 +28,7 @@ pub fn query_sample_value_kind(type_name string) string {
 	return match type_name {
 		'bool_' { 'bool' }
 		'i64_' { 'i64' }
+		'f32_', 'f64_' { 'f64' }
 		'string_', 'enum_', 'json_', 'datetime_' { 'string' }
 		'bytes_' { 'bytes' }
 		'markdown_' { 'markdown' }
@@ -36,7 +37,7 @@ pub fn query_sample_value_kind(type_name string) string {
 }
 
 pub fn query_type_supports_order(type_name string) bool {
-	return type_name in ['i64_', 'string_', 'bytes_', 'enum_', 'datetime_']
+	return type_name in ['i64_', 'f32_', 'f64_', 'string_', 'bytes_', 'enum_', 'datetime_']
 }
 
 pub fn query_type_supports_filter_op(type_name string, op string) bool {

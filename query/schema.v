@@ -20,6 +20,7 @@ pub fn sample_value_for_type(typ ColumnType) QueryValue {
 	return match core.query_sample_value_kind(storage_column_type(typ).str()) {
 		'bool' { QueryValue.bool_value(true) }
 		'i64' { QueryValue.i64_value(i64(1)) }
+		'f64' { QueryValue.f64_value(f64(1)) }
 		'string' { QueryValue.string_value('x') }
 		'bytes' { QueryValue.bytes_value('x'.bytes()) }
 		'markdown' { QueryValue.markdown_ref(MarkdownRef{}) }

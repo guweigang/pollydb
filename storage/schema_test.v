@@ -266,7 +266,7 @@ fn test_schema_index_def_exposes_field_selector_metadata() {
 }
 
 fn test_schema_index_def_field_selector_constructor_supports_markdown_plugin() {
-	index := SchemaIndexDef.field_selector('body_links_idx', 'body', 'markdown', 'links',
+	index := SchemaIndexDef.from_field_selector('body_links_idx', 'body', 'markdown', 'links',
 		.i64_, false) or { panic(err) }
 
 	assert index.is_field_selector()

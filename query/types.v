@@ -11,6 +11,8 @@ pub enum ColumnType {
 	json_
 	datetime_
 	markdown_
+	f32_
+	f64_
 }
 
 pub enum ColumnAggregate {
@@ -28,6 +30,8 @@ fn query_column_type(typ storage.ColumnType) ColumnType {
 	return match typ {
 		.bool_ { .bool_ }
 		.i64_ { .i64_ }
+		.f32_ { .f32_ }
+		.f64_ { .f64_ }
 		.string_ { .string_ }
 		.bytes_ { .bytes_ }
 		.enum_ { .enum_ }
@@ -41,6 +45,8 @@ fn storage_column_type(typ ColumnType) storage.ColumnType {
 	return match typ {
 		.bool_ { .bool_ }
 		.i64_ { .i64_ }
+		.f32_ { .f32_ }
+		.f64_ { .f64_ }
 		.string_ { .string_ }
 		.bytes_ { .bytes_ }
 		.enum_ { .enum_ }
@@ -221,7 +227,7 @@ pub struct QueryValue {
 	value QueryScalarValue
 }
 
-type QueryScalarValue = MarkdownRef | NullValue | []u8 | bool | i64 | string
+type QueryScalarValue = MarkdownRef | NullValue | []u8 | bool | f64 | i64 | string
 
 fn query_value_from_storage(value storage.ColumnValue) QueryValue {
 	return QueryValue{
@@ -245,6 +251,17 @@ pub fn QueryValue.null_value() QueryValue {
 
 pub fn QueryValue.bool_value(value bool) QueryValue {
 	return query_value_from_storage(value)
+}
+
+pub fn QueryValue.f64_value(value f64) QueryValue {
+	return query_value_from_storage(value)
+}
+
+pub fn (value QueryValue) as_f64() !f64 {
+	return match value.value {
+		f64 { value.value }
+		else { return error('query value is not f64') }
+	}
 }
 
 pub fn QueryValue.i64_value(value i64) QueryValue {
@@ -330,6 +347,7 @@ pub fn (value QueryValue) display_string() string {
 		i64 {
 			stored.str()
 		}
+		f64 { stored.strsci(16) }
 		string {
 			stored
 		}
@@ -370,6 +388,12 @@ fn query_scalar_values_equal(left QueryScalarValue, right QueryScalarValue) bool
 		i64 {
 			match right {
 				i64 { left == right }
+				else { false }
+			}
+		}
+		f64 {
+			match right {
+				f64 { left == right }
 				else { false }
 			}
 		}
@@ -451,6 +475,22 @@ fn compare_query_scalar_values(left QueryScalarValue, right QueryScalarValue) in
 				}
 			}
 		}
+		f64 {
+			match right {
+				f64 {
+					if left < right {
+						-1
+					} else if left > right {
+						1
+					} else {
+						0
+					}
+				}
+				else {
+					0
+				}
+			}
+		}
 		string {
 			match right {
 				string {
@@ -518,6 +558,7 @@ fn query_scalar_values_use_same_kind(left QueryScalarValue, right QueryScalarVal
 	return match left {
 		bool { right is bool }
 		i64 { right is i64 }
+		f64 { right is f64 }
 		string { right is string }
 		[]u8 { right is []u8 }
 		MarkdownRef { right is MarkdownRef }
@@ -531,6 +572,7 @@ fn query_scalar_value_type(value QueryScalarValue) !ColumnType {
 		NullValue { return error('query filters do not support null values') }
 		bool { .bool_ }
 		i64 { .i64_ }
+		f64 { .f64_ }
 		string { .string_ }
 		[]u8 { .bytes_ }
 	}
@@ -1644,6 +1686,7 @@ fn query_scalar_value_from_storage(value storage.ColumnValue) QueryScalarValue {
 		storage.NullValue { NullValue{} }
 		bool { value }
 		i64 { value }
+		f64 { value }
 		string { value.clone() }
 		[]u8 { value.clone() }
 	}
@@ -1655,6 +1698,7 @@ fn storage_value_from_query_scalar(value QueryScalarValue) storage.ColumnValue {
 		NullValue { storage.ColumnValue(storage.NullValue{}) }
 		bool { storage.ColumnValue(value) }
 		i64 { storage.ColumnValue(value) }
+		f64 { storage.ColumnValue(value) }
 		string { storage.ColumnValue(value.clone()) }
 		[]u8 { storage.ColumnValue(value.clone()) }
 	}
@@ -1681,6 +1725,7 @@ fn clone_query_scalar_value(value QueryScalarValue) QueryScalarValue {
 		i64 {
 			QueryScalarValue(value)
 		}
+		f64 { QueryScalarValue(value) }
 		string {
 			QueryScalarValue(value.clone())
 		}

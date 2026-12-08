@@ -410,6 +410,10 @@ fn plan_general_fts_request(spec QuerySpec, index IndexSchemaDef, request Genera
 	}
 }
 
+pub fn general_fts_snippet(source string, terms []string) string {
+	return general_fts_snippet_from_text_query(source, terms)
+}
+
 fn general_fts_snippet_from_text_query(source string, terms []string) string {
 	trimmed := source.trim_space()
 	if trimmed.len == 0 {

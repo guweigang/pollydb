@@ -1528,6 +1528,14 @@ fn Tree.byte_store_descend_rightmost_append(root_cid []u8, mut path []ByteStoreP
 }
 
 fn Tree.byte_store_next_leaf_path(mut path []ByteStorePathStep, mut node_store NodeByteStore) !int {
+	count, more := Tree.byte_store_advance_leaf_path(mut path, mut node_store)!
+	if !more {
+		return error('no next leaf')
+	}
+	return count
+}
+
+fn Tree.byte_store_advance_leaf_path(mut path []ByteStorePathStep, mut node_store NodeByteStore) !(int, bool) {
 	for depth := path.len - 2; depth >= 0; depth-- {
 		step := path[depth]
 		next_idx := step.selected_idx + 1
@@ -1541,9 +1549,9 @@ fn Tree.byte_store_next_leaf_path(mut path []ByteStorePathStep, mut node_store N
 		}
 		path = unsafe { path[..depth + 1] }
 		return Tree.byte_store_descend_leftmost_append(step.child_cids[next_idx], mut path, mut
-			node_store)
+			node_store)!, true
 	}
-	return error('no next leaf')
+	return 0, false
 }
 
 fn Tree.byte_store_prev_leaf_path(mut path []ByteStorePathStep, mut node_store NodeByteStore) !int {
@@ -1908,6 +1916,16 @@ pub fn TreeIterator.new(tree Tree, start []u8, end []u8, limit int) !TreeIterato
 }
 
 pub fn (mut iter TreeIterator) seek(start []u8) ! {
+	if iter.tree.root.cid.len == 0 {
+		iter.path = []TreePathStep{}
+		iter.leaf_items = []KVPair{}
+		iter.item_idx = 0
+		iter.yielded = 0
+		iter.started = true
+		iter.current_item = KVPair{}
+		iter.has_current_item = false
+		return
+	}
 	iter.path = if start.len == 0 {
 		iter.tree.leftmost_leaf_path()!
 	} else {
@@ -2282,6 +2300,16 @@ pub fn TreeReverseIterator.new(tree Tree, start []u8, end []u8, limit int) !Tree
 }
 
 pub fn (mut iter TreeReverseIterator) seek(end []u8) ! {
+	if iter.tree.root.cid.len == 0 {
+		iter.path = []TreePathStep{}
+		iter.leaf_items = []KVPair{}
+		iter.item_idx = -1
+		iter.yielded = 0
+		iter.started = true
+		iter.current_item = KVPair{}
+		iter.has_current_item = false
+		return
+	}
 	iter.path = if end.len == 0 {
 		iter.tree.rightmost_leaf_path()!
 	} else {

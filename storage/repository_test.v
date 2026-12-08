@@ -1249,7 +1249,10 @@ fn test_repository_merge_branch_into_commits_resolved_tree() {
 		timestamp: 4
 	}, mut node_store, mut commit_store) or { panic(err) }
 
-	assert merge_commit.snapshot.commit.parent_cids == [main_update.snapshot.commit.cid]
+	assert merge_commit.snapshot.commit.parent_cids == [
+		main_update.snapshot.commit.cid,
+		feature_update.snapshot.commit.cid,
+	]
 	head := repo.head() or { panic(err) }
 	assert head.commit_cid == merge_commit.snapshot.commit.cid
 
@@ -1262,7 +1265,6 @@ fn test_repository_merge_branch_into_commits_resolved_tree() {
 		}
 	}
 	assert found
-	_ = feature_update
 }
 
 fn test_auto_merge_by_roots_merges_non_conflicting_changes() {
@@ -1293,4 +1295,71 @@ fn test_auto_merge_by_roots_merges_non_conflicting_changes() {
 	}
 	assert values['k1'] == 'ours-1'
 	assert values['k2'] == 'theirs-2'
+}
+
+fn test_recovery_ignores_unpublished_partial_head_record() ! {
+	dir := os.join_path(os.vtmp_dir(), 'pollytree-partial-publish-${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	cfg := ChunkConfig{min_size: 64, max_size: 128}
+	tree := repository_fixture_tree(cfg)!
+	mut repo := PersistentRepository.init(dir, 'main')!
+	first := repo.commit_to_branch('main', tree, CommitMeta{message: 'complete commit'})!
+	repo.close_without_checkpoint()
+
+	mut partial := repository_checkpoint_journal_magic.bytes()
+	repository_append_u32(mut partial, repository_checkpoint_journal_version2)
+	repository_append_u32(mut partial, 0)
+	repository_append_u32(mut partial, 0)
+	repository_append_u32(mut partial, 1)
+	repository_append_field(mut partial, 'main'.bytes())
+	mut file := open_repository_append_file(repository_checkpoint_journal_path(dir))!
+	storage_file_write(mut file, partial)!
+	file.close()
+
+	mut reopened := PersistentRepository.open_default(dir, 'main')!
+	assert reopened.branch('main')!.commit_cid == first.branch.commit_cid
+	assert reopened.tree_at_branch('main')!.root.cid == tree.root.cid
+	next := reopened.commit_to_branch('main', tree, CommitMeta{message: 'after recovery'})!
+	reopened.close_without_checkpoint()
+
+	mut check := PersistentRepository.open_default(dir, 'main')!
+	defer {
+		check.close() or {}
+	}
+	assert check.branch('main')!.commit_cid == next.branch.commit_cid
+}
+
+fn test_recovery_ignores_catalog_payload_with_incomplete_branch_record() ! {
+	dir := os.join_path(os.vtmp_dir(), 'pollytree-partial-catalog-${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut database := PersistentDatabase.init(dir, 'main')!
+	database.close()!
+	before := read_catalog_snapshot(dir)!
+	table := TableDef.new('unfinished', [ColumnDef.new('id', .i64_, false)!], ['id'])!
+	spec := TypedTableSpec.new(table, [])!
+	candidate := catalog_data({'unfinished': spec}, map[string]AggregateProjectionDef{},
+		map[string]MemoryCapabilityDef{}, CatalogMetadata{})
+
+	mut partial := repository_checkpoint_journal_magic.bytes()
+	repository_append_u32(mut partial, repository_checkpoint_journal_version3)
+	repository_append_u32(mut partial, 0)
+	repository_append_u32(mut partial, 0)
+	repository_append_u32(mut partial, 1)
+	repository_append_u32(mut partial, u32(candidate.len))
+	partial << candidate
+	repository_append_field(mut partial, 'main'.bytes())
+	mut file := open_repository_append_file(repository_checkpoint_journal_path(dir))!
+	storage_file_write(mut file, partial)!
+	file.close()
+
+	mut reopened := PersistentDatabase.open(dir, 'main')!
+	defer {
+		reopened.close() or {}
+	}
+	assert reopened.table_names().len == 0
+	assert read_catalog_snapshot(dir)! == before
 }

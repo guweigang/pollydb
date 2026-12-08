@@ -99,7 +99,7 @@ fn table_schema_def_from_storage(spec storage.TypedTableSpec) TableSchemaDef {
 			typ:      query_column_type(it.typ)
 			nullable: it.nullable
 		})
-		indexes:     spec.indexes.map(IndexSchemaDef{
+		indexes:     spec.indexes.filter(!it.is_composite()).map(IndexSchemaDef{
 			name:              it.name
 			column:            it.column
 			json_field:        it.json_field
@@ -134,7 +134,7 @@ fn storage_index_schema_query(index IndexSchemaDef) storage.SchemaIndexDef {
 }
 
 fn storage_field_selector_index_query(name string, column_name string, plugin_name string, selector string, value_type ColumnType, stores_row bool) !storage.SchemaIndexDef {
-	return storage.SchemaIndexDef.field_selector(name, column_name, plugin_name, selector,
+	return storage.SchemaIndexDef.from_field_selector(name, column_name, plugin_name, selector,
 		storage_column_type(value_type), stores_row)!
 }
 

@@ -1,0 +1,349 @@
+// storage.v implements the standalone in-memory SQL catalog.
+
+module vsql
+
+enum TransactionState {
+	not_active
+	// Whilst in a transaction (specifically START TRANSACTION, not an implicit
+	// transaction). This is important to stop a nested transaction from
+	// starting or closing an unstarted transaction.
+	active
+	// If transaction_state is .aborted, all SQL statements will return a
+	// SQLSTATE 25P02 until a COMMIT or ROLLBACK is issued. Also, in this state
+	// a COMMIT will be treated as a ROLLBACK.
+	aborted
+}
+
+@[heap]
+struct Storage {
+mut:
+	btree                  Btree
+	tables                 map[string]Table
+	next_transaction_id    int
+	active_transaction_ids TransactionIDs
+	// See TransactionState for docs.
+	transaction_state TransactionState
+	// transaction_id is the current active transaction ID, or zero if there is
+	// no active transaction. If there is no active transaction, each statement
+	// will be given an implicit transaction.
+	transaction_id int
+	// transaction_pages contains all the page numbers that have been modified
+	// during this transaction. This is important for COMMIT and ROLLBACK to
+	// revisit pages that need to be cleaned up or frozen.
+	transaction_pages map[int]bool
+	// Like the tables we keep the schemas in memory.
+	schemas map[string]Schema
+}
+
+fn new_storage(btree Btree) &Storage {
+	return &Storage{
+		btree: btree
+	}
+}
+
+fn (mut f Storage) create_table(table_name Identifier, columns Columns, primary_key []string) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	table := Table{
+		tid:         f.transaction_id
+		name:        table_name
+		columns:     columns
+		primary_key: primary_key
+	}
+
+	obj := new_page_object('T${table_name.storage_id()}'.bytes(), f.transaction_id, 0,
+		table.bytes())
+	page_number := f.btree.add(obj)!
+	f.transaction_pages[page_number] = true
+
+	f.tables[table_name.storage_id()] = table
+}
+
+fn (mut f Storage) create_schema(schema_name string) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	schema := Schema{f.transaction_id, schema_name}
+
+	obj := new_page_object('S${schema_name}'.bytes(), f.transaction_id, 0, schema.bytes())
+	page_number := f.btree.add(obj)!
+	f.transaction_pages[page_number] = true
+
+	f.schemas[schema_name] = schema
+}
+
+fn (mut f Storage) create_sequence(sequence Sequence) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	// The sequence defintion.
+	obj1 := new_page_object('Q${sequence.name.storage_id()}'.bytes(), f.transaction_id,
+		0, sequence.definition_bytes())
+	f.transaction_pages[f.btree.add(obj1)!] = true
+
+	// The value for the sequence is stored as a separate object so that is can be
+	// persistent outside of any transaction isolation. Transaction IDs will be
+	// left at 0 since they don't apply.
+	obj2 := new_page_object('V${sequence.name.storage_id()}'.bytes(), 0, 0, sequence.value_bytes())
+	f.transaction_pages[f.btree.add(obj2)!] = true
+}
+
+fn (mut f Storage) sequence(name Identifier) !Sequence {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	value_key := 'V${name.storage_id()}'.bytes()
+	value_object := f.get_object(value_key) or {
+		return sqlstate_42p01('sequence', name.str()) // sequence does not exist
+	}
+
+	definition_key := 'Q${name.storage_id()}'.bytes()
+	definition_objects := f.read_objects(definition_key, definition_key)!
+
+	sequence := new_sequence_from_bytes(definition_objects[0].value, value_object.value,
+		definition_objects[0].tid)
+
+	return sequence
+}
+
+fn (mut f Storage) sequences() ![]Sequence {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	mut sequences := []Sequence{}
+	for definition_object in f.read_objects('Q'.bytes(), 'R'.bytes())! {
+		value_object := f.get_object('V${definition_object.key[1..].bytestr()}'.bytes())!
+		sequences << new_sequence_from_bytes(definition_object.value, value_object.value,
+			definition_object.tid)
+	}
+
+	return sequences
+}
+
+fn (mut f Storage) sequence_next_value(name Identifier) !i64 {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	mut sequence := f.sequence(name)!
+	mut canonical_name := name.storage_id()
+	next_sequence := sequence.next()!
+	key := 'V${canonical_name}'.bytes()
+
+	f.btree.remove(key, 0, false)!
+	new_obj := new_page_object(key, 0, 0, next_sequence.value_bytes())
+	f.transaction_pages[f.btree.add(new_obj)!] = true
+
+	return next_sequence.current_value
+}
+
+fn (mut f Storage) update_sequence(old_sequence Sequence, new_sequence Sequence) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	mut canonical_name := new_sequence.name.str()
+	definition_key := 'Q${canonical_name}'.bytes()
+
+	old_obj := new_page_object(definition_key, old_sequence.tid, 0, old_sequence.definition_bytes())
+	new_obj := new_page_object(definition_key, f.transaction_id, 0, new_sequence.definition_bytes())
+	for page_number in f.btree.update(old_obj, new_obj, f.transaction_id)! {
+		f.transaction_pages[page_number] = true
+	}
+
+	value_key := 'V${canonical_name}'.bytes()
+	f.btree.remove(value_key, 0, false)!
+	new_value_obj := new_page_object(value_key, 0, 0, new_sequence.value_bytes())
+	f.transaction_pages[f.btree.add(new_value_obj)!] = true
+}
+
+fn (mut f Storage) delete_table(table_name string, tid int) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	page_number := f.btree.expire('T${table_name}'.bytes(), tid, f.transaction_id)!
+	f.transaction_pages[page_number] = true
+
+	f.tables.delete(table_name)
+}
+
+fn (mut f Storage) delete_schema(schema_name string, tid int) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	page_number := f.btree.expire('S${schema_name}'.bytes(), tid, f.transaction_id)!
+	f.transaction_pages[page_number] = true
+
+	f.schemas.delete(schema_name)
+}
+
+fn (mut f Storage) delete_sequence(name Identifier, tid int) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	page_number := f.btree.expire('Q${name.storage_id()}'.bytes(), tid, f.transaction_id)!
+	f.transaction_pages[page_number] = true
+
+	f.btree.remove('V${name.storage_id()}'.bytes(), 0, false)!
+}
+
+fn (mut f Storage) delete_row(table_name string, mut row Row) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	page_number := f.btree.expire(row.object_key(f.tables[table_name])!, row.tid, f.transaction_id)!
+
+	// A negative page_number means the object didn't exist so there's nothing to
+	// save. This should not be possible because the delete_row will only be
+	// issued on a row that already exists, but I guess to be safe let's not let
+	// it panic.
+	if page_number < 0 {
+		return error('DELETE: integrity issue, preventing panic')
+	}
+
+	f.transaction_pages[page_number] = true
+}
+
+fn (mut f Storage) write_row(mut r Row, t Table) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	obj := new_page_object(r.object_key(t)!, f.transaction_id, 0, r.bytes(t))
+	page_number := f.btree.add(obj)!
+	f.transaction_pages[page_number] = true
+}
+
+fn (mut f Storage) update_row(mut old Row, mut new Row, t Table) ! {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	old_obj := new_page_object(old.object_key(t)!, old.tid, 0, old.bytes(t))
+	new_obj := new_page_object(new.object_key(t)!, f.transaction_id, 0, new.bytes(t))
+	for page_number in f.btree.update(old_obj, new_obj, f.transaction_id)! {
+		f.transaction_pages[page_number] = true
+	}
+}
+
+fn (mut f Storage) read_rows(table_name Identifier) ![]Row {
+	f.isolation_start()!
+	defer {
+		f.isolation_end() or { panic(err) }
+	}
+
+	mut rows := []Row{}
+
+	// ';' = ':' + 1
+	table_storage_id := table_name.storage_id()
+	for object in f.read_objects('R${table_storage_id}:'.bytes(), 'R${table_storage_id};'.bytes())! {
+		rows << new_row_from_bytes(f.tables[table_storage_id], object.value, object.tid)
+	}
+
+	return rows
+}
+
+fn (mut f Storage) read_objects(start []u8, end []u8) ![]PageObject {
+	mut objs := []PageObject{}
+	for object in f.btree.new_range_iterator(start, end) {
+		if object_is_visible(object.tid, object.xid, f.transaction_id, mut f.active_transaction_ids) {
+			objs << object
+		}
+	}
+
+	return objs
+}
+
+fn (mut f Storage) get_object(start []u8) !PageObject {
+	for object in f.btree.new_range_iterator(start, start) {
+		return object
+	}
+
+	return error('no object: ${start.bytestr()}')
+}
+
+// isolation_start signals the start of an operation that shall be atomic until
+// isolation_end is invoked. If there is no active transaction, a new
+// transaction will be created. Otherwise, this isolation block will be part of
+// the current transaction.
+fn (mut f Storage) isolation_start() ! {
+	match f.transaction_state {
+		.not_active {
+			// Fallthrough to the logic below.
+		}
+		.active {
+			return
+		}
+		.aborted {
+			return sqlstate_25p02()
+		}
+	}
+
+	f.next_transaction_id++
+
+	f.transaction_id = f.next_transaction_id
+	f.active_transaction_ids.add(f.transaction_id)!
+}
+
+fn (mut f Storage) transaction_aborted() {
+	if f.transaction_state == .active {
+		f.transaction_state = .aborted
+	}
+}
+
+// isolation_end must be called at some point after isolation_start to signal
+// the end of the atomic blocks. At the moment blocks cannot be nested so the
+// state of the active or implicit transaction state is expected to be
+// maintained.
+fn (mut f Storage) isolation_end() ! {
+	match f.transaction_state {
+		.not_active {
+			// Fallthrough to logic below.
+		}
+		.active, .aborted {
+			// Do nothing. COMMIT, ROLLBACK or some other transaction terminator
+			// will take care of this later.
+			return
+		}
+	}
+
+	// Revist any remaining pages to clean out any expired rows.
+	for page_number, _ in f.transaction_pages {
+		mut page := f.btree.pager.fetch_page(page_number)!
+		for obj in page.objects() {
+			// Only remove the objects expired in this transaction.
+			if obj.xid == f.transaction_id {
+				page.delete(obj.key, obj.tid)
+			}
+		}
+
+		f.btree.pager.store_page(page_number, page)!
+	}
+
+	f.transaction_pages = map[int]bool{}
+
+	f.active_transaction_ids.remove(f.transaction_id)
+}

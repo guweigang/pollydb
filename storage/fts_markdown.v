@@ -61,6 +61,10 @@ fn collect_markdown_fts_tokens(nodes []vmarkdown.BlockNode, mut out []FtsTokenEm
 			vmarkdown.ParagraphNode {
 				fts_append_tokens(mut out, .paragraph, markdown_inline_text_value(node.children))
 			}
+			vmarkdown.RawHtmlBlockNode {
+				// Older vmarkdown versions exposed raw markup as paragraph text.
+				fts_append_tokens(mut out, .paragraph, node.html)
+			}
 			vmarkdown.CodeBlockNode {
 				fts_append_tokens(mut out, .code_block, node.content)
 			}
@@ -73,6 +77,7 @@ fn collect_markdown_fts_tokens(nodes []vmarkdown.BlockNode, mut out []FtsTokenEm
 					collect_markdown_fts_tokens(item.children, mut out)
 				}
 			}
+			else {}
 		}
 	}
 }
@@ -94,6 +99,7 @@ fn markdown_block_text(node vmarkdown.BlockNode) string {
 		vmarkdown.HorizontalRuleNode { '' }
 		vmarkdown.HeadingNode { markdown_inline_text_value(node.children) }
 		vmarkdown.ParagraphNode { markdown_inline_text_value(node.children) }
+		vmarkdown.RawHtmlBlockNode { node.html }
 		vmarkdown.CodeBlockNode { node.content.trim_space() }
 		vmarkdown.BlockquoteNode { markdown_blocks_text(node.children) }
 		vmarkdown.ListNode {
@@ -106,6 +112,7 @@ fn markdown_block_text(node vmarkdown.BlockNode) string {
 			}
 			texts.join(' ').trim_space()
 		}
+		else { '' }
 	}
 }
 

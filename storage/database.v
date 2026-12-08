@@ -1,10 +1,11 @@
 module storage
 
 import os
+import crypto.rand
 import strings
 import time
 import vmarkdown
-import x.json2
+import json2
 
 struct DatabaseCatalogReader {
 	data []u8
@@ -19,11 +20,13 @@ pub:
 mut:
 	engine                PersistentEngine
 	catalog               map[string]TypedTableSpec
+	catalog_metadata      CatalogMetadata
 	projectors            map[string]AggregateProjectionDef
 	memory_capabilities   map[string]MemoryCapabilityDef
 	field_registry        FieldCapabilityRegistry
 	catalog_dirty         bool
-	fts_sidecar           FtsSqliteDb
+	catalog_revision      []u8
+	fts_sidecar           SqliteDatabase
 	fts_sidecar_open      bool
 	markdown_store_ready  bool
 	markdown_sources      map[string]string
@@ -265,11 +268,16 @@ pub fn (report PersistentDatabaseStatusReport) format() string {
 }
 
 pub struct DatabaseSession {
+	sql_schemas map[string]bool
+	sql_sequences map[string]SQLSequence
+	sql_views map[string]SQLView
+	sql_table_constraints map[string][]SQLConstraint
 pub:
 	root_dir    string
 	branch_name string
 	commit_cid  string
 	specs       []TypedTableSpec
+	catalog_revision []u8
 }
 
 pub struct SessionOptions {
@@ -462,7 +470,24 @@ pub:
 	branch_name string
 	specs       []TypedTableSpec
 mut:
-	working_set TypedWorkingSet
+	working_set       TypedWorkingSet
+	memory_database   ?&MemoryDatabase
+	catalog_revision  []u8
+	new_tables        []TypedTableSpec
+	dropped_tables    []string
+	sql_schemas       map[string]bool
+	sql_schemas_dirty bool
+	sql_sequences map[string]SQLSequence
+	staged_sql_sequences map[string]bool
+	sql_sequences_dirty bool
+	sequence_counter_checks map[string][]u8
+	index_proofs_invalidated bool
+	updated_tables map[string]TypedTableSpec
+	rebuilt_sql_indexes map[string]bool
+	sql_views map[string]SQLView
+	sql_views_dirty bool
+	sql_table_constraints map[string][]SQLConstraint
+	sql_constraints_dirty bool
 }
 
 pub struct GroupCommitOptions {
@@ -547,6 +572,7 @@ pub:
 	specs       []TypedTableSpec
 	options     GroupCommitOptions
 mut:
+	catalog_revision          []u8
 	pending_writes            int
 	pending_write_set         TypedWriteSet
 	pending_fts_write_set     TypedWriteSet
@@ -564,6 +590,7 @@ pub:
 	specs       []TypedTableSpec
 	options     GroupCommitOptions
 mut:
+	catalog_revision          []u8
 	pending_writes            int
 	pending_write_set         TypedWriteSet
 	pending_fts_write_set     TypedWriteSet
@@ -758,9 +785,8 @@ fn format_merge_conflict_row(database &PersistentDatabase, codec TypedRowCodec, 
 					'false'
 				}
 			}
-			i64 {
-				value.str()
-			}
+			i64 { value.str() }
+			f64 { value.str() }
 			string {
 				value
 			}
@@ -797,7 +823,7 @@ fn enrich_merge_conflict_preview(database &PersistentDatabase, conflicts []Merge
 			continue
 		}
 		codec := TypedRowCodec.new(spec.table)
-		prefix := database_table_row_prefix(spec.table.name)
+		prefix := database_table_row_prefix(spec.table.storage_name())
 		if !bytes_has_prefix(raw_conflict.key, prefix) {
 			out << preview
 			continue
@@ -821,7 +847,7 @@ fn enrich_merge_conflict_preview(database &PersistentDatabase, conflicts []Merge
 fn row_spec_for_merge_key(key []u8, specs []TypedTableSpec) ?TypedTableSpec {
 	key_str := key.bytestr()
 	for spec in specs {
-		prefix := TableView.new(Tree{}, spec.table.name).row_prefix().bytestr()
+		prefix := TableView.new(Tree{}, spec.table.storage_name()).row_prefix().bytestr()
 		if key_str.starts_with(prefix) {
 			return spec
 		}
@@ -870,7 +896,7 @@ fn rebuild_persistent_typed_indexes_for_changed_rows(root_dir string, tree Tree,
 		changed_tables++
 		changed_row_count += changed.len
 		for index in spec.indexes {
-			index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+			index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 			prefix := index_view.entry_prefix()
 			for key, _ in item_map {
 				key_bytes := key.bytes()
@@ -900,7 +926,7 @@ fn rebuild_persistent_typed_indexes_for_changed_rows(root_dir string, tree Tree,
 			continue
 		}
 		codec := TypedRowCodec.new(spec.table)
-		table_view := TableView.new(Tree{}, spec.table.name)
+		table_view := TableView.new(Tree{}, spec.table.storage_name())
 		for _, primary_key in changed {
 			row_key := table_view.key_for(primary_key).bytestr()
 			if row_key !in item_map {
@@ -914,7 +940,7 @@ fn rebuild_persistent_typed_indexes_for_changed_rows(root_dir string, tree Tree,
 				column := index.value_column(spec.table)!
 				index_values := persistent_typed_index_values_from_row(root_dir, row, index,
 					spec.table)!
-				index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+				index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 				encoded_row := codec.encode(row)!
 				index_value := typed_index_stored_value(index, codec, row, encoded_row)!
 				for index_value_entry in index_values {
@@ -998,7 +1024,7 @@ fn persistent_typed_index_mutations_for_write_set(root_dir string, base_tree Tre
 	for op in write_set.operations() {
 		spec := spec_by_name[op.table_name] or { continue }
 		codec := TypedRowCodec.new(spec.table)
-		base_table := TableView.new(base_tree, spec.table.name)
+		base_table := TableView.new(base_tree, spec.table.storage_name())
 		if old_raw := base_table.get(op.primary_key) {
 			old_row := codec.decode(old_raw.value)!
 			mutations << persistent_typed_index_delete_mutations_for_row(root_dir, spec,
@@ -1007,7 +1033,7 @@ fn persistent_typed_index_mutations_for_write_set(root_dir string, base_tree Tre
 		if op.delete {
 			continue
 		}
-		next_table := TableView.new(next_tree, spec.table.name)
+		next_table := TableView.new(next_tree, spec.table.storage_name())
 		new_raw := next_table.get(op.primary_key) or { continue }
 		new_row := codec.decode(new_raw.value)!
 		mutations << persistent_typed_index_put_mutations_for_row(root_dir, spec, op.primary_key,
@@ -1030,7 +1056,7 @@ fn persistent_typed_index_delete_mutations_for_row(root_dir string, spec TypedTa
 			continue
 		}
 		column := index.value_column(spec.table)!
-		index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+		index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 		for value in index_values {
 			index_key := TypedValueEncoder.encode_index_value(value, column)!
 			mutations << Mutation.delete(index_view.key_for(index_key, primary_key))
@@ -1055,7 +1081,7 @@ fn persistent_typed_index_put_mutations_for_row(root_dir string, spec TypedTable
 			continue
 		}
 		column := index.value_column(spec.table)!
-		index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+		index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 		index_value := typed_index_stored_value(index, codec, row, encoded_row)!
 		for value in index_values {
 			index_key := TypedValueEncoder.encode_index_value(value, column)!
@@ -1801,6 +1827,8 @@ fn column_type_to_u8(typ ColumnType) u8 {
 		.json_ { 6 }
 		.datetime_ { 7 }
 		.markdown_ { 8 }
+		.f32_ { 9 }
+		.f64_ { 10 }
 	}
 }
 
@@ -1829,6 +1857,8 @@ fn column_type_from_u8(value u8) !ColumnType {
 		6 { .json_ }
 		7 { .datetime_ }
 		8 { .markdown_ }
+		9 { .f32_ }
+		10 { .f64_ }
 		else { error('invalid column type tag: ${value}') }
 	}
 }
@@ -1888,7 +1918,7 @@ fn memory_capability_key(table_name string, column_name string) string {
 	return '${table_name}\x00${column_name}'
 }
 
-fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]AggregateProjectionDef, memory_capabilities map[string]MemoryCapabilityDef) []u8 {
+fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]AggregateProjectionDef, memory_capabilities map[string]MemoryCapabilityDef, metadata CatalogMetadata) []u8 {
 	mut out := []u8{}
 	names := sorted_catalog_names(catalog)
 	database_append_u32(mut out, u32(names.len))
@@ -2057,17 +2087,193 @@ fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]Aggrega
 			u8(0)
 		})
 	}
+	mut width_count := 0
+	for name in names {
+		spec := catalog[name] or { continue }
+		width_count += spec.table.columns.filter(it.integer_bits != 0 || it.character_width != 0).len
+	}
+	if width_count > 0 {
+		database_append_field(mut out, 'column_widths_v1'.bytes())
+		database_append_u32(mut out, u32(width_count))
+		for name in names {
+			spec := catalog[name] or { continue }
+			for column in spec.table.columns {
+				if column.integer_bits == 0 && column.character_width == 0 {
+					continue
+				}
+				database_append_field(mut out, name.bytes())
+				database_append_field(mut out, column.name.bytes())
+				database_append_u8(mut out, column.integer_bits)
+				database_append_u32(mut out, u32(column.character_width))
+				database_append_u8(mut out, if column.fixed_characters { u8(1) } else { u8(0) })
+			}
+		}
+	}
+	identified_names := names.filter(catalog[it].table.storage_id != '')
+	if identified_names.len > 0 {
+		database_append_field(mut out, 'table_storage_ids_v1'.bytes())
+		database_append_u32(mut out, u32(identified_names.len))
+		for name in identified_names {
+			database_append_field(mut out, name.bytes())
+			database_append_field(mut out, catalog[name].table.storage_id.bytes())
+		}
+	}
+	if metadata.retired_table_names.len > 0 {
+		mut retired := metadata.retired_table_names.keys()
+		retired.sort()
+		database_append_field(mut out, 'retired_table_names_v1'.bytes())
+		database_append_u32(mut out, u32(retired.len))
+		for name in retired {
+			database_append_field(mut out, name.bytes())
+		}
+	}
+	if metadata.sql_schemas.len > 0 {
+		mut schemas := metadata.sql_schemas.keys()
+		schemas.sort()
+		database_append_field(mut out, 'sql_schemas_v1'.bytes())
+		database_append_u32(mut out, u32(schemas.len))
+		for name in schemas {
+			database_append_field(mut out, name.bytes())
+		}
+	}
+	sql_tables := names.filter(catalog[it].table.sql_entity != '')
+	if sql_tables.len > 0 {
+		database_append_field(mut out, 'sql_table_names_v1'.bytes())
+		database_append_u32(mut out, u32(sql_tables.len))
+		for name in sql_tables {
+			table := catalog[name].table
+			database_append_field(mut out, name.bytes())
+			database_append_field(mut out, table.sql_schema.bytes())
+			database_append_field(mut out, table.sql_entity.bytes())
+		}
+	}
+	if metadata.sql_sequences.len > 0 {
+		mut keys := metadata.sql_sequences.keys()
+		keys.sort()
+		database_append_field(mut out, 'sql_sequences_v1'.bytes())
+		database_append_u32(mut out, u32(keys.len))
+		for key in keys {
+			append_sql_sequence(mut out, metadata.sql_sequences[key])
+		}
+	}
+	if metadata.sql_views.len > 0 {
+		mut keys := metadata.sql_views.keys()
+		keys.sort()
+		database_append_field(mut out, 'sql_views_v1'.bytes())
+		database_append_u32(mut out, u32(keys.len))
+		for key in keys {
+			database_append_field(mut out, json2.encode(metadata.sql_views[key]).bytes())
+		}
+	}
+
+	if metadata.sql_table_constraints.len > 0 {
+		mut keys := metadata.sql_table_constraints.keys()
+		keys.sort()
+		database_append_field(mut out, sql_constraints_extension.bytes())
+		database_append_u32(mut out, u32(keys.len))
+		for key in keys {
+			database_append_field(mut out, key.bytes())
+			database_append_field(mut out, json2.encode(metadata.sql_table_constraints[key]).bytes())
+		}
+	}
+
+	layout_tables := names.filter(catalog[it].table.sql_column_aliases.len > 0)
+	if layout_tables.len > 0 {
+		database_append_field(mut out, sql_layout_extension.bytes())
+		database_append_u32(mut out, u32(layout_tables.len))
+		for name in layout_tables {
+			table := catalog[name].table
+			database_append_field(mut out, name.bytes())
+			database_append_field(mut out, json2.encode(SQLTableLayout{
+				row: table.sql_layout
+				aliases: table.sql_column_aliases
+			}).bytes())
+		}
+	}
+
+	mut temporal_count := 0
+	for name in names {
+		spec := catalog[name]
+		temporal_count += spec.table.columns.filter(it.sql_temporal_kind != .none).len
+	}
+	if temporal_count > 0 {
+		database_append_field(mut out, 'column_sql_temporal_v1'.bytes())
+		database_append_u32(mut out, u32(temporal_count))
+		for name in names {
+			for column in catalog[name].table.columns {
+				if column.sql_temporal_kind == .none {
+					continue
+				}
+				database_append_field(mut out, name.bytes())
+				database_append_field(mut out, column.name.bytes())
+				database_append_field(mut out, column.sql_temporal_kind.str().bytes())
+				database_append_u8(mut out, u8(column.sql_temporal_precision))
+			}
+		}
+	}
+	mut fixed_count := 0
+	for name in names {
+		fixed_count += catalog[name].table.columns.filter(it.sql_fixed_kind != .none).len
+	}
+	if fixed_count > 0 {
+		database_append_field(mut out, 'column_sql_fixed_v1'.bytes())
+		database_append_u32(mut out, u32(fixed_count))
+		for name in names {
+			for column in catalog[name].table.columns {
+				if column.sql_fixed_kind == .none {
+					continue
+				}
+				database_append_field(mut out, name.bytes())
+				database_append_field(mut out, column.name.bytes())
+				database_append_field(mut out, column.sql_fixed_kind.str().bytes())
+				database_append_u32(mut out, u32(column.sql_fixed_precision))
+				database_append_u32(mut out, u32(column.sql_fixed_scale))
+			}
+		}
+	}
+	composite_tables := names.filter(catalog[it].indexes.any(it.is_composite()))
+	if composite_tables.len > 0 {
+		database_append_field(mut out, sql_composite_index_extension.bytes())
+		database_append_u32(mut out, u32(composite_tables.len))
+		for name in composite_tables {
+			database_append_field(mut out, name.bytes())
+			indexes := catalog[name].indexes.filter(it.is_composite())
+			database_append_u32(mut out, u32(indexes.len))
+			for index in indexes {
+				database_append_field(mut out, index.name.bytes())
+				database_append_field(mut out, json2.encode(index.key_columns).bytes())
+			}
+		}
+	}
+	mut defaults_count := 0
+	for name in names {
+		defaults_count += catalog[name].table.columns.filter(it.sql_default.kind != .none).len
+	}
+	if defaults_count > 0 {
+		database_append_field(mut out, sql_defaults_extension.bytes())
+		database_append_u32(mut out, u32(defaults_count))
+		for name in names {
+			for column in catalog[name].table.columns {
+				if column.sql_default.kind != .none {
+					database_append_field(mut out, name.bytes())
+					database_append_field(mut out, column.name.bytes())
+					database_append_field(mut out, json2.encode(column.sql_default).bytes())
+				}
+			}
+		}
+	}
 	return out
 }
 
-fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]AggregateProjectionDef, map[string]MemoryCapabilityDef) {
+fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]AggregateProjectionDef, map[string]MemoryCapabilityDef, CatalogMetadata) {
 	if data.len == 0 {
-		return map[string]TypedTableSpec{}, map[string]AggregateProjectionDef{}, map[string]MemoryCapabilityDef{}
+		return map[string]TypedTableSpec{}, map[string]AggregateProjectionDef{}, map[string]MemoryCapabilityDef{}, CatalogMetadata{}
 	}
 	mut reader := DatabaseCatalogReader{
 		data: data
 	}
 	spec_count := int(reader.read_u32()!)
+	mut metadata := CatalogMetadata{}
 	mut catalog := map[string]TypedTableSpec{}
 	for _ in 0 .. spec_count {
 		table_name := reader.read_field()!.bytestr()
@@ -2110,7 +2316,7 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 			index_json_field_type := column_type_from_u8(reader.read_u8()!)!
 			stores_row := reader.read_u8()! == 1
 			indexes << if index_markdown_selector.len > 0 {
-				SchemaIndexDef.field_selector(index_name, index_column, 'markdown',
+				SchemaIndexDef.from_field_selector(index_name, index_column, 'markdown',
 					index_markdown_selector, index_json_field_type, stores_row)!
 			} else if index_json_field.len > 0 {
 				if stores_row {
@@ -2224,7 +2430,227 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 								auto_update_current_timestamp)!
 						}
 					}
-					table := TableDef.new(spec.table.name, columns, spec.table.primary_key)!
+					table := TableDef{
+						...spec.table
+						columns: columns
+					}
+					catalog[table_name] = TypedTableSpec.new(table, spec.indexes)!
+				}
+			}
+			'retired_table_names_v1' {
+				retired_count := int(reader.read_u32()!)
+				for _ in 0 .. retired_count {
+					name := reader.read_field()!.bytestr()
+					metadata.retired_table_names[name] = true
+				}
+			}
+			'sql_schemas_v1' {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					name := reader.read_field()!.bytestr()
+					if name == '' || name == default_sql_schema || name in metadata.sql_schemas {
+						return error('invalid or duplicate SQL schema: ${name}')
+					}
+					metadata.sql_schemas[name] = true
+				}
+			}
+			'sql_table_names_v1' {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					name := reader.read_field()!.bytestr()
+					schema := reader.read_field()!.bytestr()
+					entity := reader.read_field()!.bytestr()
+					spec := catalog[name] or { return error('SQL name for unknown table: ${name}') }
+					if schema == '' || entity == '' || spec.table.sql_entity != '' {
+						return error('invalid or duplicate SQL name for table: ${name}')
+					}
+					catalog[name] = TypedTableSpec{
+						...spec
+						table: spec.table.with_sql_name(schema, entity)
+					}
+				}
+			}
+			'sql_sequences_v1' {
+				count := int(reader.read_u32()!)
+				mut ids := map[string]bool{}
+				for _ in 0 .. count {
+					sequence := reader.read_sql_sequence()!
+					key := sequence_key(sequence.schema, sequence.name)
+					if key in metadata.sql_sequences || sequence.storage_id in ids {
+						return error('duplicate SQL sequence definition')
+					}
+					metadata.sql_sequences[key] = sequence
+					ids[sequence.storage_id] = true
+				}
+			}
+			'sql_views_v1' {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					view := json2.decode[SQLView](reader.read_field()!.bytestr())!
+					key := sql_view_key(view.schema, view.name)
+					if key in metadata.sql_views {
+						return error('duplicate SQL view definition')
+					}
+					metadata.sql_views[key] = view
+				}
+			}
+			sql_composite_index_extension {
+				table_count := int(reader.read_u32()!)
+				for _ in 0 .. table_count {
+					name := reader.read_field()!.bytestr()
+					spec := catalog[name] or { return error('composite indexes on unknown table: ${name}') }
+					mut indexes := spec.indexes.clone()
+					count := int(reader.read_u32()!)
+					for _ in 0 .. count {
+						index_name := reader.read_field()!.bytestr()
+						columns := json2.decode[[]string](reader.read_field()!.bytestr())!
+						position := indexes.map(it.name).index(index_name)
+						if position < 0 || indexes[position].is_composite() || columns.len < 2 {
+							return error('invalid composite index metadata: ${index_name}')
+						}
+						indexes[position] = SchemaIndexDef{ ...indexes[position], key_columns: columns }
+					}
+					catalog[name] = TypedTableSpec.new(spec.table, indexes)!
+				}
+			}
+			sql_defaults_extension {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					name := reader.read_field()!.bytestr()
+					column_name := reader.read_field()!.bytestr()
+					default_value := json2.decode[SQLDefault](reader.read_field()!.bytestr())!
+					spec := catalog[name] or { return error('SQL default on unknown table: ${name}') }
+					_ = spec.table.column(column_name)!
+					mut columns := spec.table.columns.clone()
+					for i, column in columns {
+						if column.name == column_name {
+							if column.sql_default.kind != .none {
+								return error('duplicate SQL default for ${name}.${column_name}')
+							}
+							columns[i] = column.with_sql_default(default_value)!
+							break
+						}
+					}
+					catalog[name] = TypedTableSpec{
+						...spec
+						table: TableDef{ ...spec.table, columns: columns }
+					}
+				}
+			}
+			sql_layout_extension {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					name := reader.read_field()!.bytestr()
+					spec := catalog[name] or { return error('SQL row layout on unknown table: ${name}') }
+					if spec.table.sql_column_aliases.len > 0 {
+						return error('duplicate SQL row layout on ${name}')
+					}
+					layout := json2.decode[SQLTableLayout](reader.read_field()!.bytestr())!
+					catalog[name] = TypedTableSpec{
+						...spec
+						table: spec.table.with_sql_layout(layout)!
+					}
+				}
+			}
+			sql_constraints_extension {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					owner := reader.read_field()!.bytestr()
+					if owner in metadata.sql_table_constraints {
+						return error('duplicate SQL constraint owner: ${owner}')
+					}
+					constraints := json2.decode[[]SQLConstraint](reader.read_field()!.bytestr())!
+					metadata.sql_table_constraints[owner] = constraints
+				}
+			}
+			'table_storage_ids_v1' {
+				id_count := int(reader.read_u32()!)
+				mut seen := map[string]bool{}
+				for _ in 0 .. id_count {
+					name := reader.read_field()!.bytestr()
+					id := reader.read_field()!.bytestr()
+					spec := catalog[name] or { return error('storage ID for unknown table: ${name}') }
+					if id.len != 32 || id.bytes().any(it !in '0123456789abcdef'.bytes()) || id in seen
+						|| spec.table.storage_id != '' {
+						return error('invalid or duplicate storage ID for table: ${name}')
+					}
+					seen[id] = true
+					catalog[name] = TypedTableSpec{
+						...spec
+						table: TableDef{
+							...spec.table
+							storage_id: id
+						}
+					}
+				}
+			}
+			'column_sql_temporal_v1' {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					table_name := reader.read_field()!.bytestr()
+					column_name := reader.read_field()!.bytestr()
+					kind := parse_sql_temporal_kind(reader.read_field()!.bytestr())!
+					precision := int(reader.read_u8()!)
+					spec := catalog[table_name] or { return error('unknown SQL temporal table: ${table_name}') }
+					mut columns := spec.table.columns.clone()
+					idx := columns.index(spec.table.column(column_name)!)
+					if kind == .none || columns[idx].sql_temporal_kind != .none {
+						return error('invalid or duplicate SQL temporal column: ${column_name}')
+					}
+					columns[idx] = columns[idx].with_sql_temporal(kind, precision)!
+					catalog[table_name] = TypedTableSpec{
+						...spec
+						table: TableDef{
+							...spec.table
+							columns: columns
+						}
+					}
+				}
+			}
+			'column_sql_fixed_v1' {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					table_name := reader.read_field()!.bytestr()
+					column_name := reader.read_field()!.bytestr()
+					kind := parse_sql_fixed_kind(reader.read_field()!.bytestr())!
+					precision := int(reader.read_u32()!)
+					scale := int(reader.read_u32()!)
+					spec := catalog[table_name] or { return error('unknown SQL fixed-point table: ${table_name}') }
+					mut columns := spec.table.columns.clone()
+					idx := columns.index(spec.table.column(column_name)!)
+					if kind == .none || columns[idx].sql_fixed_kind != .none {
+						return error('invalid or duplicate SQL fixed-point column: ${column_name}')
+					}
+					columns[idx] = columns[idx].with_sql_fixed_point(kind, precision, scale)!
+					catalog[table_name] = TypedTableSpec{
+						...spec
+						table: TableDef{
+							...spec.table
+							columns: columns
+						}
+					}
+				}
+			}
+			'column_widths_v1' {
+				width_count := int(reader.read_u32()!)
+				for _ in 0 .. width_count {
+					table_name := reader.read_field()!.bytestr()
+					column_name := reader.read_field()!.bytestr()
+					integer_bits := reader.read_u8()!
+					character_width := int(reader.read_u32()!)
+					fixed_characters := reader.read_u8()! == 1
+					spec := catalog[table_name] or { continue }
+					mut columns := spec.table.columns.clone()
+					for idx, column in columns {
+						if column.name == column_name {
+							columns[idx] = column.with_widths(integer_bits, character_width, fixed_characters)!
+							break
+						}
+					}
+					table := TableDef{
+						...spec.table
+						columns: columns
+					}
 					catalog[table_name] = TypedTableSpec.new(table, spec.indexes)!
 				}
 			}
@@ -2333,15 +2759,28 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 	if reader.cursor != data.len {
 		return error('database catalog has trailing bytes')
 	}
-	return catalog, projectors, memory_capabilities
+	validate_sql_table_names(catalog, metadata.sql_schemas)!
+	validate_sql_view_catalog(metadata.sql_views, catalog, metadata.sql_schemas)!
+	validate_sql_constraint_catalog(metadata.sql_table_constraints, catalog)!
+	for _, sequence in metadata.sql_sequences {
+		if sequence.schema != default_sql_schema && sequence.schema !in metadata.sql_schemas {
+			return error('unknown SQL sequence schema: ${sequence.schema}')
+		}
+	}
+	return catalog, projectors, memory_capabilities, metadata
+}
+
+fn read_catalog_snapshot(root_dir string) ![]u8 {
+	path := database_catalog_path(root_dir)
+	if !os.exists(path) {
+		return []
+	}
+	return os.read_bytes(path)
 }
 
 fn load_database_catalog(root_dir string) !(map[string]TypedTableSpec, map[string]AggregateProjectionDef, map[string]MemoryCapabilityDef) {
-	path := database_catalog_path(root_dir)
-	if !os.exists(path) {
-		return map[string]TypedTableSpec{}, map[string]AggregateProjectionDef{}, map[string]MemoryCapabilityDef{}
-	}
-	return catalog_from_data(os.read_bytes(path)!)
+	catalog, projectors, memory_capabilities, _ := catalog_from_data(read_catalog_snapshot(root_dir)!)!
+	return catalog, projectors, memory_capabilities
 }
 
 pub fn PersistentDatabase.open(root_dir string, default_branch string) !PersistentDatabase {
@@ -2364,21 +2803,33 @@ pub fn PersistentDatabase.open_profiled(root_dir string, default_branch string) 
 
 pub fn PersistentDatabase.open_with_provider_profiled(provider LocalDatabaseBackendProvider) !PersistentDatabaseOpenResult {
 	mut total_sw := time.new_stopwatch()
-	os.mkdir_all(repository_layout_dir(provider.root_dir))!
+	mut guard := acquire_repository_io(provider.root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	mut engine_result := open_persistent_engine_locked(provider)!
 	backends_ms := i64(0)
 	mut catalog_sw := time.new_stopwatch()
-	catalog, projectors, memory_capabilities := load_database_catalog(provider.root_dir)!
+	revision := read_catalog_snapshot(provider.root_dir) or {
+		engine_result.engine.repository.close_without_checkpoint()
+		return err
+	}
+	catalog, projectors, memory_capabilities, catalog_metadata := catalog_from_data(revision) or {
+		engine_result.engine.repository.close_without_checkpoint()
+		return err
+	}
 	catalog_ms := catalog_sw.elapsed().milliseconds()
-	engine_result := PersistentEngine.open_with_provider_profiled(provider)!
 	database := PersistentDatabase{
 		root_dir:            provider.root_dir
 		default_branch:      provider.default_branch()
 		engine:              engine_result.engine
 		catalog:             catalog
+		catalog_metadata:    catalog_metadata
 		projectors:          projectors
 		memory_capabilities: memory_capabilities
 		field_registry:      default_field_capability_registry()
 		catalog_dirty:       false
+		catalog_revision:    revision
 		markdown_sources:    map[string]string{}
 		markdown_fts_texts:  map[string]string{}
 	}
@@ -2450,9 +2901,18 @@ pub fn (mut database PersistentDatabase) persist_catalog() ! {
 	if !database.catalog_dirty {
 		return
 	}
-	os.mkdir_all(repository_layout_dir(database.root_dir))!
-	atomic_write_bytes(database_catalog_path(database.root_dir), catalog_data(database.catalog,
-		database.projectors, database.memory_capabilities))!
+	mut guard := acquire_repository_io(database.root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	replay_checkpoint_journal(database.root_dir)!
+	if read_catalog_snapshot(database.root_dir)! != database.catalog_revision {
+		return error_with_code('40001: catalog changed while this database was open', 40001)
+	}
+	snapshot := catalog_data(database.catalog, database.projectors, database.memory_capabilities,
+		database.catalog_metadata)
+	atomic_write_bytes(database_catalog_path(database.root_dir), snapshot)!
+	database.catalog_revision = snapshot
 	database.catalog_dirty = false
 }
 
@@ -2770,7 +3230,9 @@ fn database_status_report_from_live(mut database PersistentDatabase, recovery Pe
 	branch_head_journal_exists := os.exists(repository_branch_head_journal_path(database.root_dir))
 	journal_exists := checkpoint_journal_exists || branch_head_journal_exists
 	data_durable := catalog_exists && repository_exists && !database.catalog_dirty
-		&& (!database.engine.repository.meta_dirty || branch_head_journal_exists)
+		&& (!database.engine.repository.meta_dirty || journal_exists)
+		&& database.engine.repository.node_store.pending_journal_records().len == 0
+		&& database.engine.repository.commit_store.pending_journal_records().len == 0
 		&& ((!node_chunks.data_dirty && !commit_chunks.data_dirty) || journal_exists)
 	node_pending := node_chunks.index_dirty || node_chunks.index_snapshot_sync_pending
 		|| checkpoint_journal_exists
@@ -2836,16 +3298,13 @@ pub fn PersistentDatabase.inspect(root_dir string, default_branch string) !Persi
 
 pub fn PersistentDatabase.inspect_with_provider(provider LocalDatabaseBackendProvider) !PersistentDatabaseStatusReport {
 	recovery := PersistentDatabase.recovery_status_with_provider(provider)!
-	catalog, projectors, _ := load_database_catalog(provider.root_dir) or {
-		map[string]TypedTableSpec{}, map[string]AggregateProjectionDef{}, map[string]MemoryCapabilityDef{}
-	}
 	mut branches := []string{}
 	mut branches_committed := []string{}
 	if recovery.engine.repository.repository_exists {
 		mut opened := PersistentRepository.open_default(provider.root_dir,
 			provider.default_branch()) or {
 			return database_status_report_from_recovery(provider.root_dir,
-				provider.default_branch(), catalog.len, projectors.len, branches,
+				provider.default_branch(), 0, 0, branches,
 				branches_committed, recovery)
 		}
 		defer {
@@ -2853,6 +3312,9 @@ pub fn PersistentDatabase.inspect_with_provider(provider LocalDatabaseBackendPro
 		}
 		branches = opened.branch_names()
 		branches_committed = opened.branch_names_committed()
+	}
+	catalog, projectors, _ := load_database_catalog(provider.root_dir) or {
+		map[string]TypedTableSpec{}, map[string]AggregateProjectionDef{}, map[string]MemoryCapabilityDef{}
 	}
 	return database_status_report_from_recovery(provider.root_dir, provider.default_branch(),
 		catalog.len, projectors.len, branches, branches_committed, recovery)
@@ -2976,17 +3438,33 @@ pub fn (mut database PersistentDatabase) register_table(spec TypedTableSpec) ! {
 	if spec.name() in database.catalog {
 		return error('typed table already registered: ${spec.name()}')
 	}
+	registered := database.spec_for_registration(spec)!
+	database.persist_registered_table(registered)!
+	ensure_fts_sidecar_for_specs(mut database, [registered])!
+}
+
+fn (database PersistentDatabase) spec_for_registration(spec TypedTableSpec) !TypedTableSpec {
+	if spec.name() in database.catalog_metadata.retired_table_names {
+		return spec.with_new_storage_id()
+	}
+	return spec
+}
+
+fn (mut database PersistentDatabase) persist_registered_table(spec TypedTableSpec) ! {
+	previous := database.catalog.clone()
+	was_dirty := database.catalog_dirty
 	database.catalog[spec.name()] = spec
 	database.catalog_dirty = true
-	database.persist_catalog()!
-	ensure_fts_sidecar_for_specs(mut database, [spec])!
+	database.persist_catalog() or {
+		database.catalog = previous
+		database.catalog_dirty = was_dirty
+		return err
+	}
 }
 
 pub fn (mut database PersistentDatabase) register_or_update_table(spec TypedTableSpec) !bool {
 	existing := database.catalog[spec.name()] or {
-		database.catalog[spec.name()] = spec
-		database.catalog_dirty = true
-		database.persist_catalog()!
+		database.persist_registered_table(database.spec_for_registration(spec)!)!
 		return true
 	}
 	if !typed_table_schema_compatible(existing, spec) {
@@ -2996,26 +3474,50 @@ pub fn (mut database PersistentDatabase) register_or_update_table(spec TypedTabl
 	if merged_indexes.len == existing.indexes.len {
 		return false
 	}
-	database.catalog[spec.name()] = TypedTableSpec.new(existing.table, merged_indexes)!
-	database.catalog_dirty = true
-	database.persist_catalog()!
-	ensure_fts_sidecar_for_specs(mut database, [database.catalog[spec.name()] or { spec }])!
+	updated := TypedTableSpec.new(existing.table, merged_indexes)!
+	database.persist_registered_table(updated)!
+	ensure_fts_sidecar_for_specs(mut database, [updated])!
 	return true
 }
 
 pub fn (mut database PersistentDatabase) rebuild_indexes_at_branch(branch_name string, table_names []string, cfg ChunkConfig) !BranchUpdate {
-	tree := database.tree_at_branch(branch_name)!
-	next_tree :=
-		rebuild_typed_indexes_for_tables(tree, database.registered_specs(), table_names, cfg)!
-	update := database.commit_to_branch(branch_name, next_tree, CommitMeta{
+	specs := database.registered_specs()
+	set := database.begin_working_set_with_specs(branch_name, specs)!
+	base := database.sql_index_base_commit(set.base_commit_cid)!
+	mut next_tree := rebuild_typed_indexes_for_tables(set.base_tree, specs, table_names, cfg)!
+	mut selector_specs := []TypedTableSpec{}
+	for spec in specs {
+		if table_names.len == 0 || spec.name() in table_names {
+			selectors := spec.indexes.filter(it.is_field_selector())
+			if selectors.len > 0 {
+				selector_specs << TypedTableSpec{ ...spec, indexes: selectors }
+			}
+		}
+	}
+	if selector_specs.len > 0 {
+		rows := collect_changed_typed_rows_exact(selector_specs, Tree{}, next_tree)!
+		rebuilt, _ := rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
+			next_tree, selector_specs, rows, cfg)!
+		next_tree = rebuilt
+	}
+	mut split_refs := []VirtualRootRef{}
+	if base.virtual_roots.any(it.name.starts_with('typed_split:') && it.fresh) {
+		split := new_typed_split_transaction_with_specs(next_tree, specs, cfg)!
+		next_tree = split.rows_tree(cfg)!
+		split_refs = split.split_virtual_roots(next_tree.root.cid)
+		split.persist_split_roots(mut database.engine.repository.node_store)!
+	}
+	mut refs := database.virtual_roots_for_new_data_root(branch_name, next_tree.root.cid)
+	refs << split_refs
+	refs << sql_index_proofs(base, next_tree.root.cid, specs, table_names, table_names.len == 0, [])
+	update := database.engine.commit_profiled_with_catalog(branch_name, next_tree, CommitMeta{
 		author:    'pollydb'
 		message:   if table_names.len > 0 {
 			'rebuild indexes for ${table_names.join(',')}'
 		} else {
 			'rebuild indexes'
 		}
-		timestamp: 0
-	})!
+	}, refs, CatalogPublication{ expected: database.catalog_revision })!.update
 	database.rebuild_fts_indexes_at_branch(branch_name, table_names)!
 	return update
 }
@@ -3579,6 +4081,19 @@ fn typed_table_schema_mismatch_reasons(existing TypedTableSpec, incoming TypedTa
 		if column.typ != other.typ {
 			reasons << 'column ${column.name} type differs: existing=${column.typ.str()} incoming=${other.typ.str()}'
 		}
+		if column.integer_bits != other.integer_bits || column.character_width != other.character_width
+			|| column.fixed_characters != other.fixed_characters {
+			reasons << 'column ${column.name} width constraints differ'
+		}
+		if column.sql_temporal_kind != other.sql_temporal_kind
+			|| column.sql_temporal_precision != other.sql_temporal_precision {
+			reasons << 'column ${column.name} SQL date or time definition differs'
+		}
+		if column.sql_fixed_kind != other.sql_fixed_kind
+			|| column.sql_fixed_precision != other.sql_fixed_precision
+			|| column.sql_fixed_scale != other.sql_fixed_scale {
+			reasons << 'column ${column.name} SQL fixed-point definition differs'
+		}
 		if column.nullable != other.nullable {
 			reasons << 'column ${column.name} nullable differs: existing=${column.nullable} incoming=${other.nullable}'
 		}
@@ -3745,7 +4260,8 @@ fn (mut database PersistentDatabase) virtual_roots_for_new_data_root(branch_name
 	mut refs := []VirtualRootRef{}
 	for virtual_root in previous_commit.virtual_roots {
 		previous_roots[virtual_root.name] = virtual_root
-		if virtual_root.name !in database.projectors {
+		if virtual_root.name !in database.projectors && !virtual_root.name.starts_with(sql_index_ready_prefix)
+			&& !virtual_root.name.starts_with('typed_split:') {
 			refs << virtual_root
 		}
 	}
@@ -3797,6 +4313,11 @@ pub fn (database PersistentDatabase) begin_session(options SessionOptions) !Data
 		branch_name: options.branch_name
 		commit_cid:  options.commit_cid
 		specs:       database.registered_specs()
+		catalog_revision: database.catalog_revision.clone()
+		sql_schemas: database.catalog_metadata.sql_schemas.clone()
+		sql_sequences: database.catalog_metadata.sql_sequences.clone()
+		sql_views: database.catalog_metadata.sql_views.clone()
+		sql_table_constraints: database.catalog_metadata.sql_table_constraints.clone()
 	}
 }
 
@@ -3815,6 +4336,7 @@ pub fn (mut database PersistentDatabase) begin_group_commit_session(options Sess
 	return GroupCommitSession{
 		branch_name:               options.branch_name
 		specs:                     database.registered_specs()
+		catalog_revision:          database.catalog_revision.clone()
 		options:                   GroupCommitOptions{
 			checkpoint_every:                    if group.checkpoint_every > 0 {
 				group.checkpoint_every
@@ -3858,6 +4380,7 @@ pub fn (mut database PersistentDatabase) begin_split_group_commit_session(option
 	return SplitGroupCommitSession{
 		branch_name:               options.branch_name
 		specs:                     database.registered_specs()
+		catalog_revision:          database.catalog_revision.clone()
 		options:                   GroupCommitOptions{
 			checkpoint_every:                    if group.checkpoint_every > 0 {
 				group.checkpoint_every
@@ -3931,6 +4454,10 @@ pub fn (mut database PersistentDatabase) begin_split_working_set(branch_name str
 }
 
 pub fn (mut database PersistentDatabase) apply_typed_write_set_with_specs(branch_name string, specs []TypedTableSpec, write_set TypedWriteSet, cfg ChunkConfig, meta CommitMeta) !BranchTypedTransactionResult {
+	return database.apply_session_write_set(branch_name, specs, write_set, cfg, meta, none)
+}
+
+fn (mut database PersistentDatabase) apply_session_write_set(branch_name string, specs []TypedTableSpec, write_set TypedWriteSet, cfg ChunkConfig, meta CommitMeta, catalog ?CatalogPublication) !BranchTypedTransactionResult {
 	if cfg.enable_split_backed_working_set {
 		mut stage_sw := time.new_stopwatch()
 		mut set := database.begin_split_working_set_with_specs(branch_name, specs, cfg)!
@@ -3942,7 +4469,7 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_with_specs(branch
 		_ = set.apply_write_set(normalized_write_set, cfg)!
 		tx_apply_us := stage_sw.elapsed().microseconds()
 		stage_sw.restart()
-		split_result := database.commit_typed_split_working_set(mut set, meta, cfg)!
+		split_result := database.commit_typed_split_working_set_mode(mut set, meta, cfg, true, catalog, true)!
 		commit_us := stage_sw.elapsed().microseconds()
 		stage_sw.restart()
 		fts_timings := database.apply_fts_write_set(branch_name, specs, normalized_write_set)!
@@ -4006,10 +4533,12 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_with_specs(branch
 	}
 	index_rebuild_us := stage_sw.elapsed().microseconds()
 	vector_progress('typed write commit ops=${normalized_write_set.len()}')
-	virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
+	mut virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
+	base := database.engine.checkout(branch_name)!
+	virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, specs, [], false, [])
 	stage_sw.restart()
-	commit_result := database.engine.commit_to_branch_with_virtual_roots_profiled(branch_name,
-		normalized_tree, meta, virtual_roots)!
+	commit_result := database.engine.commit_profiled_with_catalog(branch_name, normalized_tree, meta,
+		virtual_roots, catalog)!
 	commit_us := stage_sw.elapsed().microseconds()
 	vector_progress('typed write fts ops=${normalized_write_set.len()}')
 	stage_sw.restart()
@@ -4060,7 +4589,7 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_split_backed_with
 	mut set := database.begin_split_working_set_with_specs(branch_name, specs, cfg)!
 	normalized_write_set := normalize_temporal_split_write_set(set.transaction(), write_set)!
 	_ = set.apply_write_set(normalized_write_set, cfg)!
-	result := database.commit_typed_split_working_set(mut set, meta, cfg)!
+	result := database.commit_typed_split_working_set_mode(mut set, meta, cfg, true, none, true)!
 	database.apply_fts_write_set(branch_name, specs, normalized_write_set)!
 	return result
 }
@@ -4105,7 +4634,9 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_buffered_with_spe
 		}
 	}
 	vector_progress('typed write buffered commit ops=${normalized_write_set.len()}')
-	virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
+	mut virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
+	base := database.engine.checkout(branch_name)!
+	virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, specs, [], false, [])
 	update := database.engine.commit_to_branch_with_virtual_roots(branch_name, normalized_tree,
 		meta, virtual_roots)!
 	vector_progress('typed write buffered fts ops=${normalized_write_set.len()}')
@@ -4128,16 +4659,30 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_buffered(branch_n
 }
 
 pub fn (mut database PersistentDatabase) commit_typed_working_set(mut set TypedWorkingSet, meta CommitMeta) !BranchTypedWorkingSetResult {
+	return database.commit_database_working_set(mut set, meta, none, false, [])
+}
+
+fn (mut database PersistentDatabase) commit_database_working_set(mut set TypedWorkingSet, meta CommitMeta, catalog ?CatalogPublication, preserve_index_proofs bool, rebuilt_sql_indexes []string) !BranchTypedWorkingSetResult {
+	database.engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
 	changed_rows := collect_changed_typed_rows_exact(set.specs, set.base_tree,
 		set.transaction().current_tree())!
 	normalized_tree, _ := rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
 		set.transaction().current_tree(), set.specs, changed_rows, ChunkConfig.default())!
 	set.replace_working_tree(normalized_tree)!
 	diff := set.staged_diff()
-	virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
+	mut virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
 		normalized_tree.root.cid)
-	update := database.engine.commit_to_branch_with_virtual_roots(set.branch_name, normalized_tree,
-		meta, virtual_roots)!
+	if preserve_index_proofs {
+		base := database.sql_index_base_commit(set.base_commit_cid)!
+		virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, set.specs, [], false, rebuilt_sql_indexes)
+	}
+	snapshot := Snapshot.new_with_virtual_roots(normalized_tree,
+		database.engine.repository.repo.parent_cids_for_branch(set.branch_name), meta, virtual_roots)
+	snapshot.persist_to_persistent(mut database.engine.repository.node_store, mut
+		database.engine.repository.commit_store)!
+	branch := database.engine.repository.publish_branch_head(set.branch_name, set.base_commit_cid,
+		snapshot.commit.cid, catalog)!
+	update := BranchUpdate{branch: branch, snapshot: snapshot}
 	set.sync_to_tree(update.snapshot.tree, update.snapshot.commit.cid)!
 	return BranchTypedWorkingSetResult{
 		update:             update
@@ -4149,10 +4694,11 @@ pub fn (mut database PersistentDatabase) commit_typed_working_set(mut set TypedW
 }
 
 pub fn (mut database PersistentDatabase) commit_typed_split_working_set(mut set TypedSplitWorkingSet, meta CommitMeta, cfg ChunkConfig) !BranchTypedWorkingSetResult {
-	return database.commit_typed_split_working_set_mode(mut set, meta, cfg, true)
+	return database.commit_typed_split_working_set_mode(mut set, meta, cfg, true, none, false)
 }
 
-fn (mut database PersistentDatabase) commit_typed_split_working_set_mode(mut set TypedSplitWorkingSet, meta CommitMeta, cfg ChunkConfig, sync_back bool) !BranchTypedWorkingSetResult {
+fn (mut database PersistentDatabase) commit_typed_split_working_set_mode(mut set TypedSplitWorkingSet, meta CommitMeta, cfg ChunkConfig, sync_back bool, catalog ?CatalogPublication, preserve_index_proofs bool) !BranchTypedWorkingSetResult {
+	database.engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
 	data_tree := set.transaction().rows_tree(cfg)!
 	mixed_tree := if cfg.enable_write_diff { set.current_tree(cfg)! } else { data_tree }
 	mixed_tx := new_typed_transaction_with_specs(mixed_tree, set.specs)!
@@ -4160,9 +4706,13 @@ fn (mut database PersistentDatabase) commit_typed_split_working_set_mode(mut set
 	mut virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
 		data_tree.root.cid)
 	virtual_roots << set.transaction().split_virtual_roots(data_tree.root.cid)
+	if preserve_index_proofs {
+		base := database.sql_index_base_commit(set.base_commit_cid)!
+		virtual_roots << sql_index_proofs(base, data_tree.root.cid, set.specs, [], false, [])
+	}
 	set.transaction().persist_split_roots(mut database.engine.repository.node_store)!
-	update := database.engine.commit_to_branch_with_virtual_roots(set.branch_name, data_tree, meta,
-		virtual_roots)!
+	update := database.engine.commit_profiled_with_catalog(set.branch_name, data_tree, meta,
+		virtual_roots, catalog)!.update
 	if sync_back {
 		set.base_tree = update.snapshot.tree
 		set.base_commit_cid = update.snapshot.commit.cid
@@ -4177,24 +4727,7 @@ fn (mut database PersistentDatabase) commit_typed_split_working_set_mode(mut set
 }
 
 pub fn (mut database PersistentDatabase) commit_typed_working_set_buffered(mut set TypedWorkingSet, meta CommitMeta) !BranchTypedWorkingSetResult {
-	changed_rows := collect_changed_typed_rows_exact(set.specs, set.base_tree,
-		set.transaction().current_tree())!
-	normalized_tree, _ := rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
-		set.transaction().current_tree(), set.specs, changed_rows, ChunkConfig.default())!
-	set.replace_working_tree(normalized_tree)!
-	diff := set.staged_diff()
-	virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
-		normalized_tree.root.cid)
-	update := database.engine.commit_to_branch_with_virtual_roots(set.branch_name, normalized_tree,
-		meta, virtual_roots)!
-	set.sync_to_tree(update.snapshot.tree, update.snapshot.commit.cid)!
-	return BranchTypedWorkingSetResult{
-		update:             update
-		transaction_update: TypedTransactionResult{
-			tx:   set.transaction()
-			diff: diff
-		}
-	}
+	return database.commit_database_working_set(mut set, meta, none, false, [])
 }
 
 pub fn (mut database PersistentDatabase) merge_into_working_set(mut set TypedWorkingSet, theirs_branch string, resolutions []ConflictResolution, cfg ChunkConfig) !WorkingSetMergeResult {
@@ -4272,6 +4805,73 @@ pub fn (session DatabaseSession) table_spec(name string) !TypedTableSpec {
 	return error('typed table not registered: ${name}')
 }
 
+pub fn (session TransactionSession) table_names() []string {
+	mut names := session.working_set.specs.map(it.name())
+	names.sort()
+	return names
+}
+
+fn (spec TypedTableSpec) with_new_storage_id() !TypedTableSpec {
+	return TypedTableSpec{
+		...spec
+		table: TableDef{
+			...spec.table
+			storage_id: rand.bytes(16)!.hex()
+		}
+	}
+}
+
+// stage_table makes a new typed table visible in this transaction's working set.
+pub fn (mut session TransactionSession) stage_table(spec TypedTableSpec) ! {
+	if spec.indexes.any(it.is_fts()) {
+		return error('transactional table creation does not support FTS sidecars')
+	}
+	identified := spec.with_new_storage_id()!
+	session.working_set.tx.register_table(identified)!
+	session.working_set.specs << identified
+	session.new_tables << identified
+}
+
+// stage_drop_table removes a table from this transaction's catalog view.
+pub fn (mut session TransactionSession) stage_drop_table(database PersistentDatabase, name string) ! {
+	spec := session.table_spec(name)!
+	session.validate_view_table_drop(name)!
+	session.validate_constraint_table_drop(name)!
+	database.validate_table_drop(spec)!
+	session.remove_staged_table(name)
+}
+
+fn (database PersistentDatabase) validate_table_drop(spec TypedTableSpec) ! {
+	name := spec.name()
+	if spec.indexes.any(it.is_fts() || it.is_embedding()) {
+		return error('table has a search sidecar: ${name}')
+	}
+	for _, projector in database.projectors {
+		if projector.table_name == name {
+			return error('table has an aggregate projection: ${name}')
+		}
+	}
+	for _, capability in database.memory_capabilities {
+		if capability.table_name == name {
+			return error('table has a memory capability: ${name}')
+		}
+	}
+}
+
+fn (mut session TransactionSession) remove_staged_table(name string) {
+	session.working_set.tx.specs.delete(name)
+	session.working_set.specs = session.working_set.specs.filter(it.name() != name)
+	session.new_tables = session.new_tables.filter(it.name() != name)
+	session.updated_tables.delete(name)
+	if name in session.sql_table_constraints {
+		session.sql_table_constraints.delete(name)
+		session.sql_constraints_dirty = true
+	}
+	if name !in session.dropped_tables {
+		session.dropped_tables << name
+	}
+}
+
 pub fn (session TransactionSession) table_spec(name string) !TypedTableSpec {
 	return session.working_set.transaction().table_spec(name)
 }
@@ -4295,6 +4895,11 @@ pub fn (session DatabaseSession) begin_working_set(mut database PersistentDataba
 		branch_name: session.branch_name
 		specs:       session.specs.clone()
 		working_set: database.begin_working_set_with_specs(session.branch_name, session.specs)!
+		catalog_revision: session.catalog_revision.clone()
+		sql_schemas: session.sql_schemas.clone()
+		sql_sequences: session.sql_sequences.clone()
+		sql_views: session.sql_views.clone()
+		sql_table_constraints: session.sql_table_constraints.clone()
 	}
 }
 
@@ -4322,20 +4927,20 @@ pub fn (session DatabaseSession) begin_split_high_throughput_group_commit(mut da
 }
 
 pub fn (session DatabaseSession) apply_write_set(mut database PersistentDatabase, write_set TypedWriteSet, cfg ChunkConfig, meta CommitMeta) !BranchTypedTransactionResult {
-	return database.apply_typed_write_set_with_specs(session.branch_name, session.specs, write_set,
-		cfg, meta)
+	return database.apply_session_write_set(session.branch_name, session.specs, write_set, cfg,
+		meta, CatalogPublication{ expected: session.catalog_revision })
 }
 
 pub fn (session DatabaseSession) table_reader(mut database PersistentDatabase, table_name string) !BranchTableReader {
 	spec := session.table_spec(table_name)!
 	commit := database.engine.checkout(session.branch_name)!
-	root_cid := typed_index_reader_row_root_cid(commit, table_name, commit.root_cid)
+	root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), commit.root_cid)
 	return BranchTableReader{
 		branch_name: session.branch_name
 		spec:        spec
 		root_cid:    root_cid
 		codec:       TypedRowCodec.new(spec.table)
-		row_prefix:  database_table_row_prefix(spec.table.name)
+		row_prefix:  database_table_row_prefix(spec.table.storage_name())
 		node_store:  database.engine.repository.node_store
 	}
 }
@@ -4343,13 +4948,13 @@ pub fn (session DatabaseSession) table_reader(mut database PersistentDatabase, t
 pub fn (mut database PersistentDatabase) snapshot_table_reader_for_commit(commit_cid string, table_name string) !SnapshotTableReader {
 	spec := database.table_spec(table_name)!
 	commit := database.engine.commit_by_cid(commit_cid)!
-	root_cid := typed_index_reader_row_root_cid(commit, table_name, commit.root_cid)
+	root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), commit.root_cid)
 	return SnapshotTableReader{
 		commit_cid: commit_cid
 		root_cid:   root_cid
 		spec:       spec
 		codec:      TypedRowCodec.new(spec.table)
-		row_prefix: database_table_row_prefix(spec.table.name)
+		row_prefix: database_table_row_prefix(spec.table.storage_name())
 		node_store: database.engine.repository.node_store
 	}
 }
@@ -4384,8 +4989,8 @@ pub fn (session DatabaseSession) index_reader(mut database PersistentDatabase, t
 	}
 	commit := database.engine.checkout(session.branch_name)!
 	root_cid := commit.root_cid
-	row_root_cid := typed_index_reader_row_root_cid(commit, table_name, root_cid)
-	index_root_cid := typed_index_reader_index_root_cid(commit, table_name, index_name, root_cid)
+	row_root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), root_cid)
+	index_root_cid := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
 	column := target_index.value_column(spec.table)!
 	return BranchIndexReader{
 		branch_name:    session.branch_name
@@ -4395,8 +5000,8 @@ pub fn (session DatabaseSession) index_reader(mut database PersistentDatabase, t
 		row_root_cid:   row_root_cid
 		index_root_cid: index_root_cid
 		codec:          TypedRowCodec.new(spec.table)
-		row_prefix:     database_table_row_prefix(spec.table.name)
-		index_prefix:   database_index_entry_prefix(spec.table.name, target_index.name)
+		row_prefix:     database_table_row_prefix(spec.table.storage_name())
+		index_prefix:   database_index_entry_prefix(spec.table.storage_name(), target_index.name)
 		index_column:   column
 		node_store:     database.engine.repository.node_store
 	}
@@ -4418,8 +5023,8 @@ pub fn (mut database PersistentDatabase) snapshot_index_reader_for_commit(commit
 	}
 	commit := database.engine.commit_by_cid(commit_cid)!
 	root_cid := commit.root_cid
-	row_root_cid := typed_index_reader_row_root_cid(commit, table_name, root_cid)
-	index_root_cid := typed_index_reader_index_root_cid(commit, table_name, index_name, root_cid)
+	row_root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), root_cid)
+	index_root_cid := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
 	column := target_index.value_column(spec.table)!
 	return SnapshotIndexReader{
 		commit_cid:     commit_cid
@@ -4429,8 +5034,8 @@ pub fn (mut database PersistentDatabase) snapshot_index_reader_for_commit(commit
 		spec:           spec
 		index:          target_index
 		codec:          TypedRowCodec.new(spec.table)
-		row_prefix:     database_table_row_prefix(spec.table.name)
-		index_prefix:   database_index_entry_prefix(spec.table.name, target_index.name)
+		row_prefix:     database_table_row_prefix(spec.table.storage_name())
+		index_prefix:   database_index_entry_prefix(spec.table.storage_name(), target_index.name)
 		index_column:   column
 		node_store:     database.engine.repository.node_store
 	}
@@ -4523,8 +5128,8 @@ pub fn (session DatabaseSession) scan_table(mut db PersistentDatabase, table_nam
 
 pub fn (session DatabaseSession) count_rows(mut db PersistentDatabase, table_name string) !int {
 	mut reader := session.table_reader(mut db, table_name)!
-	start_key := encode_table_row_key(reader.spec.table.name, []u8{})
-	end_key := encode_table_range_end(reader.spec.table.name)!
+	start_key := encode_table_row_key(reader.spec.table.storage_name(), []u8{})
+	end_key := encode_table_range_end(reader.spec.table.storage_name())!
 	return Tree.count_range_in_byte_store(reader.root_cid, start_key, end_key, mut
 		reader.node_store)
 }
@@ -4533,22 +5138,22 @@ pub fn (session DatabaseSession) sum_i64_column(mut db PersistentDatabase, table
 	mut reader := session.table_reader(mut db, table_name)!
 	column := reader.spec.table.column(column_name)!
 	if column.aggregate == .sum {
-		return sum_declared_i64_range(reader.root_cid, reader.spec.table.name, column_name, []u8{},
+		return sum_declared_i64_range(reader.root_cid, reader.spec.table.storage_name(), column_name, []u8{},
 			[]u8{}, reader.codec, mut reader.node_store)
 	}
-	start_key := encode_table_row_key(reader.spec.table.name, []u8{})
-	end_key := encode_table_range_end(reader.spec.table.name)!
+	start_key := encode_table_row_key(reader.spec.table.storage_name(), []u8{})
+	end_key := encode_table_range_end(reader.spec.table.storage_name())!
 	return Tree.sum_i64_column_range_in_byte_store(reader.root_cid, start_key, end_key,
 		reader.codec, column_name, mut reader.node_store)
 }
 
 pub fn (session DatabaseSession) count_rows_range(mut db PersistentDatabase, table_name string, start_primary_key []u8, end_primary_key []u8) !int {
 	mut reader := session.table_reader(mut db, table_name)!
-	start_key := encode_table_row_key(reader.spec.table.name, start_primary_key)
+	start_key := encode_table_row_key(reader.spec.table.storage_name(), start_primary_key)
 	end_key := if end_primary_key.len == 0 {
-		encode_table_range_end(reader.spec.table.name)!
+		encode_table_range_end(reader.spec.table.storage_name())!
 	} else {
-		encode_table_row_key(reader.spec.table.name, end_primary_key)
+		encode_table_row_key(reader.spec.table.storage_name(), end_primary_key)
 	}
 	return Tree.count_range_in_byte_store(reader.root_cid, start_key, end_key, mut
 		reader.node_store)
@@ -4558,14 +5163,14 @@ pub fn (session DatabaseSession) sum_i64_column_range(mut db PersistentDatabase,
 	mut reader := session.table_reader(mut db, table_name)!
 	column := reader.spec.table.column(column_name)!
 	if column.aggregate == .sum {
-		return sum_declared_i64_range(reader.root_cid, reader.spec.table.name, column_name,
+		return sum_declared_i64_range(reader.root_cid, reader.spec.table.storage_name(), column_name,
 			start_primary_key, end_primary_key, reader.codec, mut reader.node_store)
 	}
-	start_key := encode_table_row_key(reader.spec.table.name, start_primary_key)
+	start_key := encode_table_row_key(reader.spec.table.storage_name(), start_primary_key)
 	end_key := if end_primary_key.len == 0 {
-		encode_table_range_end(reader.spec.table.name)!
+		encode_table_range_end(reader.spec.table.storage_name())!
 	} else {
-		encode_table_row_key(reader.spec.table.name, end_primary_key)
+		encode_table_row_key(reader.spec.table.storage_name(), end_primary_key)
 	}
 	return Tree.sum_i64_column_range_in_byte_store(reader.root_cid, start_key, end_key,
 		reader.codec, column_name, mut reader.node_store)
@@ -4748,12 +5353,12 @@ pub fn (session DatabaseSession) index_cursor(mut db PersistentDatabase, table_n
 	return TypedIndexCursor{
 		view:       view
 		index_name: index_name
-		cursor:     IndexView.new(view.schema.table.tree, table_name, index_name).cursor(encoded,
+		cursor:     IndexView.new(view.schema.table.tree, view.schema.table.name, index_name).cursor(encoded,
 			start_primary_key, limit)!
 	}
 }
 
-fn normalize_temporal_row(table TableDef, existing_row TypedRowData, has_existing bool, patch_row TypedRowData, current_timestamp string) !TypedRowData {
+fn normalize_temporal_row(table TableDef, existing_row TypedRowData, has_existing bool, patch_row TypedRowData, now time.Time, offset i16, current_timestamp string) !TypedRowData {
 	mut next_row := if has_existing { existing_row.clone() } else { TypedRowData.new() }
 	for name, value in patch_row.fields() {
 		match value {
@@ -4767,9 +5372,13 @@ fn normalize_temporal_row(table TableDef, existing_row TypedRowData, has_existin
 	}
 	for column in table.columns {
 		if !has_existing {
-			if !next_row.has(column.name)
-				&& (column.default_current_timestamp || column.auto_update_current_timestamp) {
-				next_row.set(column.name, current_timestamp)
+			if !next_row.has(column.name) {
+				if column.sql_default.kind != .none {
+					value, _ := column.sql_default_value(now, offset)!
+					next_row.set(column.name, value)
+				} else if column.default_current_timestamp || column.auto_update_current_timestamp {
+					next_row.set(column.name, current_timestamp)
+				}
 			}
 			continue
 		}
@@ -4808,7 +5417,10 @@ fn normalize_temporal_write_set_with_views(specs map[string]TypedTableSpec, mut 
 	if write_set.len() == 0 {
 		return write_set
 	}
-	current_timestamp := current_datetime_string()
+	utc := time.utc()
+	now := utc.local()
+	offset := i16((now.local_unix() - utc.unix()) / 60)
+	current_timestamp := utc.format_rfc3339_micro()
 	mut normalized := TypedWriteSet.new()
 	mut cached_rows := map[string]TypedRowData{}
 	mut cached_exists := map[string]bool{}
@@ -4839,7 +5451,7 @@ fn normalize_temporal_write_set_with_views(specs map[string]TypedTableSpec, mut 
 			}
 		}
 		next_row := normalize_temporal_row(spec.table, existing_row, has_existing, op.row,
-			current_timestamp)!
+			now, offset, current_timestamp)!
 		changed_columns := typed_changed_columns_for_normalized_row(spec.table, existing_row,
 			has_existing, next_row)!
 		normalized.put_with_change_context(op.table_name, op.primary_key, next_row,
@@ -5004,7 +5616,13 @@ pub fn (session DatabaseSession) delete_rows(mut db PersistentDatabase, table_na
 }
 
 pub fn (session TransactionSession) has_changes() bool {
-	return session.working_set.has_changes()
+	return session.has_catalog_changes() || session.working_set.has_changes()
+}
+
+fn (session TransactionSession) has_catalog_changes() bool {
+	return session.sql_constraints_dirty || session.sql_views_dirty || session.sql_schemas_dirty
+		|| session.sql_sequences_dirty || session.new_tables.len > 0 || session.dropped_tables.len > 0
+		|| session.updated_tables.len > 0
 }
 
 pub fn (session TransactionSession) status() !WorkingSetStatus {
@@ -5022,7 +5640,17 @@ pub fn (session TransactionSession) staged_diff() TreeDiff {
 pub fn (mut session TransactionSession) apply_write_set(write_set TypedWriteSet, cfg ChunkConfig) !TypedTransactionResult {
 	normalized_write_set := normalize_temporal_write_set(session.working_set.transaction(),
 		write_set)!
-	return session.working_set.apply_write_set(normalized_write_set, cfg)
+	if session.sql_table_constraints.len == 0 {
+		return session.working_set.apply_write_set(normalized_write_set, cfg)
+	}
+	initial := session.working_set.tx
+	direct := initial.apply_write_set(normalized_write_set, cfg)!
+	result := apply_sql_referential_actions(initial, direct, write_set,
+		session.sql_table_constraints, cfg)!
+	validate_sql_constraint_tree(result.tx.current_tree(), result.tx.specs,
+		session.sql_table_constraints)!
+	session.working_set.tx = result.tx
+	return result
 }
 
 pub fn (mut session TransactionSession) put_rows(table_name string, rows map[string]TypedRowData, cfg ChunkConfig) !TypedTransactionResult {
@@ -5358,7 +5986,7 @@ pub fn (session TransactionSession) index_cursor(table_name string, index_name s
 	return TypedIndexCursor{
 		view:             view
 		index_name:       index_name
-		cursor:           IndexView.new(view.schema.table.tree, table_name, index_name).cursor(encoded,
+		cursor:           IndexView.new(view.schema.table.tree, view.schema.table.name, index_name).cursor(encoded,
 			start_primary_key, limit)!
 		markdown_entries: []TransactionMarkdownIndexEntry{}
 		markdown_pos:     0
@@ -6813,10 +7441,71 @@ pub fn (scheduler SnapshotReadScheduler) lookup_index_prefix_pair_from_async(lef
 }
 
 pub fn (mut session TransactionSession) commit(mut database PersistentDatabase, meta CommitMeta) !BranchTypedWorkingSetResult {
-	return database.commit_typed_working_set(mut session.working_set, meta)
+	if session.root_dir != database.root_dir {
+		return error('transaction belongs to a different database')
+	}
+	if database.catalog_dirty || database.catalog_revision != session.catalog_revision {
+		return error_with_code('40001: catalog changed during the transaction', 40001)
+	}
+	if !session.has_catalog_changes() {
+		return database.commit_database_working_set(mut session.working_set, meta, CatalogPublication{
+			expected: session.catalog_revision
+		}, !session.index_proofs_invalidated, session.rebuilt_sql_indexes.keys())
+	}
+	mut next := database.catalog.clone()
+	mut metadata := CatalogMetadata{
+		...database.catalog_metadata
+		retired_table_names: database.catalog_metadata.retired_table_names.clone()
+		sql_schemas: session.sql_schemas.clone()
+		sql_sequences: session.sql_sequences.clone()
+		sql_views: session.sql_views.clone()
+		sql_table_constraints: session.sql_table_constraints.clone()
+	}
+	for name in session.dropped_tables {
+		if name in next {
+			next.delete(name)
+			metadata.retired_table_names[name] = true
+		}
+	}
+	for spec in session.new_tables {
+		if spec.name() in next {
+			return error('typed table already registered: ${spec.name()}')
+		}
+		next[spec.name()] = spec
+	}
+	for name, spec in session.updated_tables {
+		if name !in next {
+			return error('typed table no longer registered: ${name}')
+		}
+		next[name] = spec
+	}
+	validate_sql_view_catalog(metadata.sql_views, next, metadata.sql_schemas)!
+	validate_sql_constraint_catalog(metadata.sql_table_constraints, next)!
+	revision := catalog_data(next, database.projectors, database.memory_capabilities, metadata)
+	result := database.commit_database_working_set(mut session.working_set, meta, CatalogPublication{
+		expected: session.catalog_revision
+		updated: revision
+		sequence_counter_checks: session.sequence_counter_checks
+	}, !session.index_proofs_invalidated, session.rebuilt_sql_indexes.keys())!
+	database.catalog = next
+	database.catalog_metadata = metadata
+	database.catalog_revision = revision
+	session.catalog_revision = revision
+	session.new_tables.clear()
+	session.dropped_tables.clear()
+	session.updated_tables.clear()
+	session.rebuilt_sql_indexes.clear()
+	session.sql_schemas_dirty = false
+	session.sql_views_dirty = false
+	session.sql_constraints_dirty = false
+	session.sql_sequences_dirty = false
+	session.staged_sql_sequences.clear()
+	session.sequence_counter_checks.clear()
+	return result
 }
 
 pub fn (mut session TransactionSession) merge_from(mut database PersistentDatabase, theirs_branch string, resolutions []ConflictResolution, cfg ChunkConfig) !WorkingSetMergeResult {
+	session.index_proofs_invalidated = true
 	return database.merge_into_working_set(mut session.working_set, theirs_branch, resolutions, cfg)
 }
 
@@ -6925,9 +7614,10 @@ fn (mut session GroupCommitSession) flush_with_timings(mut database PersistentDa
 		return GroupCommitStageTimings{}
 	}
 	mut total_sw := time.new_stopwatch()
+	catalog := CatalogPublication{ expected: session.catalog_revision }
 	if session.options.buffer_writes {
-		result := database.apply_typed_write_set_with_specs(session.branch_name, session.specs,
-			session.pending_write_set, session.last_cfg, session.last_meta)!
+		result := database.apply_session_write_set(session.branch_name, session.specs, session.pending_write_set,
+			session.last_cfg, session.last_meta, catalog)!
 		mut checkpoint_sw := time.new_stopwatch()
 		database.checkpoint_mode(session.options.checkpoint_mode)!
 		checkpoint_ms := checkpoint_sw.elapsed().milliseconds()
@@ -6984,7 +7674,7 @@ fn (mut session GroupCommitSession) flush_with_timings(mut database PersistentDa
 		session.pending_write_set = TypedWriteSet.new()
 	}
 	mut commit_sw := time.new_stopwatch()
-	database.commit_typed_working_set_buffered(mut session.working_set, session.last_meta)!
+	database.commit_database_working_set(mut session.working_set, session.last_meta, catalog, true, [])!
 	commit_ms := commit_sw.elapsed().milliseconds()
 	mut fts_sw := time.new_stopwatch()
 	fts_timings := database.apply_fts_write_set(session.branch_name, session.specs,
@@ -7151,7 +7841,7 @@ fn (mut session SplitGroupCommitSession) flush_with_timings(mut database Persist
 	}
 	mut commit_sw := time.new_stopwatch()
 	database.commit_typed_split_working_set_mode(mut session.working_set, session.last_meta,
-		session.last_cfg, !final_flush)!
+		session.last_cfg, !final_flush, CatalogPublication{ expected: session.catalog_revision }, true)!
 	commit_ms := commit_sw.elapsed().milliseconds()
 	mut fts_sw := time.new_stopwatch()
 	fts_timings := database.apply_fts_write_set(session.branch_name, session.specs,
@@ -7581,12 +8271,16 @@ fn markdown_inline_text_value(nodes []vmarkdown.InlineNode) string {
 			vmarkdown.CodeSpanNode {
 				out += node.text
 			}
+			vmarkdown.RawHtmlInlineNode {
+				out += node.html
+			}
 			vmarkdown.LinkNode {
 				out += markdown_inline_text_value(node.text)
 			}
 			vmarkdown.ImageNode {
 				out += markdown_inline_text_value(node.alt)
 			}
+			else {}
 		}
 	}
 	return out.trim_space()
@@ -7668,6 +8362,7 @@ fn collect_markdown_index_values(selector string, nodes []vmarkdown.BlockNode, m
 				}
 			}
 			vmarkdown.HorizontalRuleNode {}
+			else {}
 		}
 	}
 }
@@ -7757,6 +8452,7 @@ fn markdown_block_kind(node vmarkdown.BlockNode) string {
 		vmarkdown.ListNode { 'list' }
 		vmarkdown.CodeBlockNode { 'code_block' }
 		vmarkdown.HorizontalRuleNode { 'horizontal_rule' }
+		else { '' }
 	}
 }
 
@@ -7768,6 +8464,7 @@ fn markdown_inline_kind(node vmarkdown.InlineNode) string {
 		vmarkdown.CodeSpanNode { 'code_span' }
 		vmarkdown.LinkNode { 'link' }
 		vmarkdown.ImageNode { 'image' }
+		else { '' }
 	}
 }
 
@@ -7860,6 +8557,7 @@ fn count_markdown_blocks(selector string, nodes []vmarkdown.BlockNode) i64 {
 			}
 			vmarkdown.CodeBlockNode {}
 			vmarkdown.HorizontalRuleNode {}
+			else {}
 		}
 	}
 	return total

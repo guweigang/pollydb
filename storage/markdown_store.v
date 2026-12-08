@@ -457,6 +457,7 @@ fn markdown_inline_text(nodes []vmarkdown.InlineNode) string {
 			vmarkdown.ImageNode {
 				parts << markdown_inline_text(node.alt)
 			}
+			else {}
 		}
 	}
 	return parts.join(' ').trim_space()
@@ -537,6 +538,7 @@ fn (mut collector MarkdownOccurrenceCollector) collect_block(block vmarkdown.Blo
 		vmarkdown.MetaNode { 'meta' }
 		vmarkdown.BlockquoteNode { 'blockquote' }
 		vmarkdown.ListNode { 'list' }
+		else { 'unknown' }
 	}
 
 	collector.occurrences << MarkdownOccurrence{
@@ -962,6 +964,7 @@ fn markdown_block_shape(block vmarkdown.BlockNode) string {
 		vmarkdown.MetaNode { 'm:${block.data.len}' }
 		vmarkdown.BlockquoteNode { 'q:${block.children.len}' }
 		vmarkdown.ListNode { 'l:${block.is_ordered}:${block.items.len}' }
+		else { 'unknown' }
 	}
 }
 

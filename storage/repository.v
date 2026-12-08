@@ -254,28 +254,39 @@ fn write_checkpoint_journal(root_dir string, node_records []u8, commit_records [
 }
 
 fn write_checkpoint_journal_with_branch(root_dir string, node_records []u8, commit_records []u8, branch_name string, old_commit_cid string, new_commit_cid string) ! {
-	if node_records.len == 0 && commit_records.len == 0 {
-		if branch_name.len > 0 {
-			write_branch_head_journal(root_dir, branch_name, old_commit_cid, new_commit_cid)!
-		}
+	write_repository_journal(root_dir, node_records, commit_records, branch_name, old_commit_cid, new_commit_cid, [])!
+}
+
+fn write_repository_journal(root_dir string, node_records []u8, commit_records []u8, branch_name string, old_commit_cid string, new_commit_cid string, catalog []u8) ! {
+	if node_records.len == 0 && commit_records.len == 0 && branch_name.len == 0 {
 		return
 	}
 	path := repository_checkpoint_journal_path(root_dir)
 	os.mkdir_all(os.dir(path))!
 	has_branch := branch_name.len > 0
-	mut header := []u8{cap: 20}
+	mut header := []u8{cap: 24}
 	header << repository_checkpoint_journal_magic.bytes()
-	repository_append_u32(mut header, repository_checkpoint_journal_version2)
+	version := if catalog.len == 0 { repository_checkpoint_journal_version2 } else { repository_checkpoint_journal_version3 }
+	repository_append_u32(mut header, version)
 	repository_append_u32(mut header, u32(node_records.len))
 	repository_append_u32(mut header, u32(commit_records.len))
 	repository_append_u32(mut header, if has_branch { u32(1) } else { u32(0) })
+	if catalog.len > 0 {
+		repository_append_u32(mut header, u32(catalog.len))
+	}
 	mut file := open_repository_append_file(path)!
+	defer {
+		file.close()
+	}
 	_ = storage_file_write(mut file, header)!
 	if node_records.len > 0 {
 		_ = storage_file_write(mut file, node_records)!
 	}
 	if commit_records.len > 0 {
 		_ = storage_file_write(mut file, commit_records)!
+	}
+	if catalog.len > 0 {
+		_ = storage_file_write(mut file, catalog)!
 	}
 	if has_branch {
 		write_repository_field(mut file, branch_name.bytes())!
@@ -286,82 +297,196 @@ fn write_checkpoint_journal_with_branch(root_dir string, node_records []u8, comm
 	$if darwin || linux || windows {
 		chunk_store_fsync_fd(file.fd)!
 	}
-	file.close()
+}
+
+struct JournalHeadUpdate {
+	name string
+	old_commit_cid string
+	new_commit_cid string
+}
+
+struct CheckpointJournalRecord {
+	node_records []u8
+	commit_records []u8
+	catalog []u8
+	heads []JournalHeadUpdate
+	end int
+}
+
+struct CheckpointJournalHeader {
+	nodes u64
+	commits u64
+	catalog u64
+	head_count u32
+	size int
+}
+
+fn decode_checkpoint_journal_header(data []u8) !CheckpointJournalHeader {
+	if data.len < 16 || data[..4].bytestr() != repository_checkpoint_journal_magic {
+		return error('invalid checkpoint journal record')
+	}
+	mut reader := RepositoryReader{data: data[4..]}
+	version := reader.read_u32()!
+	if version != repository_checkpoint_journal_version && version != repository_checkpoint_journal_version2
+		&& version != repository_checkpoint_journal_version3 {
+		return error('unknown checkpoint journal version')
+	}
+	node_length := reader.read_u32()!
+	commit_length := reader.read_u32()!
+	head_count := if version >= repository_checkpoint_journal_version2 { reader.read_u32()! } else { u32(0) }
+	catalog_length := if version == repository_checkpoint_journal_version3 { reader.read_u32()! } else { u32(0) }
+	return CheckpointJournalHeader{node_length, commit_length, catalog_length, head_count, 4 + reader.cursor}
+}
+
+fn read_checkpoint_journal_record(data []u8, start int) !CheckpointJournalRecord {
+	header := decode_checkpoint_journal_header(data[start..])!
+	payload := start + header.size
+	if header.nodes + header.commits + header.catalog > u64(data.len - payload) {
+		return error('incomplete checkpoint journal record')
+	}
+	nodes_end := payload + int(header.nodes)
+	commits_end := nodes_end + int(header.commits)
+	catalog_end := commits_end + int(header.catalog)
+	mut reader := RepositoryReader{data: data[catalog_end..]}
+	mut heads := []JournalHeadUpdate{}
+	for _ in 0 .. header.head_count {
+		name := reader.read_field()!.bytestr()
+		old_commit_cid := reader.read_field()!.bytestr()
+		new_commit_cid := reader.read_field()!.bytestr()
+		heads << JournalHeadUpdate{name, old_commit_cid, new_commit_cid}
+	}
+	return CheckpointJournalRecord{
+		node_records: data[payload..nodes_end]
+		commit_records: data[nodes_end..commits_end]
+		catalog: data[commits_end..catalog_end]
+		heads: heads
+		end: catalog_end + reader.cursor
+	}
+}
+
+// A comparison only needs the head records. Skip chunk payloads without
+// materializing them, even when a batch contains large values or documents.
+fn scan_checkpoint_journal(path string, mut repo Repository, include_catalog bool) ![]u8 {
+	mut file := os.open(path)!
+	defer {
+		file.close()
+	}
+	size := os.file_size(path)
+	mut cursor := u64(0)
+	mut header_bytes := []u8{len: 24}
+	mut catalog := []u8{}
+	for cursor < size {
+		count := file.read_bytes_into(cursor, mut header_bytes)!
+		header := decode_checkpoint_journal_header(header_bytes[..count])!
+		catalog_start := cursor + u64(header.size) + header.nodes + header.commits
+		cursor = catalog_start + header.catalog
+		if cursor > size {
+			return error('incomplete checkpoint journal record')
+		}
+		if include_catalog && header.catalog > 0 {
+			catalog = read_checkpoint_bytes(file, catalog_start, header.catalog)!
+		}
+		for _ in 0 .. header.head_count {
+			name, name_end := read_checkpoint_head_field(file, cursor, size)!
+			_, old_end := read_checkpoint_head_field(file, name_end, size)!
+			cid, record_end := read_checkpoint_head_field(file, old_end, size)!
+			repo.branches[name] = cid
+			cursor = record_end
+		}
+	}
+	return catalog
+}
+
+fn read_checkpoint_bytes(file &os.File, offset u64, length u64) ![]u8 {
+	if length > 2147483647 {
+		return error('checkpoint journal field exceeds the supported size')
+	}
+	mut data := []u8{len: int(length)}
+	if file.read_bytes_into(offset, mut data)! != data.len {
+		return error('incomplete checkpoint journal field')
+	}
+	return data
+}
+
+fn read_checkpoint_head_field(file &os.File, start u64, end u64) !(string, u64) {
+	mut header := []u8{len: 4}
+	if end - start < 4 || file.read_bytes_into(start, mut header)! != header.len {
+		return error('incomplete checkpoint journal head')
+	}
+	length := u64(chunk_store_read_u32_le(header))
+	payload := start + 4
+	if length > end - payload || length > 2147483647 {
+		return error('incomplete checkpoint journal head')
+	}
+	if length == 0 {
+		return '', payload
+	}
+	return read_checkpoint_bytes(file, payload, length)!.bytestr(), payload + length
+}
+
+fn load_repository_heads(path string, default_branch string) !Repository {
+	repo, _ := load_repository_publication(path, default_branch, false)!
+	return repo
+}
+
+// Read the durable publication without flushing the journal. Callers hold
+// the repository lock so the comparison and append are atomic.
+fn load_repository_publication(path string, default_branch string, include_catalog bool) !(Repository, []u8) {
+	mut repo := if os.exists(path) { Repository.open(path)! } else { Repository.new(default_branch) }
+	root_dir := repository_root_dir_from_metadata_path(path)
+	replay_branch_head_journal(root_dir, mut repo)!
+	journal := repository_checkpoint_journal_path(root_dir)
+	mut catalog := []u8{}
+	if os.exists(journal) {
+		catalog = scan_checkpoint_journal(journal, mut repo, include_catalog)!
+	}
+	if include_catalog && catalog.len == 0 {
+		catalog = read_catalog_snapshot(root_dir)!
+	}
+	return repo, catalog
 }
 
 fn replay_checkpoint_journal(root_dir string) ! {
+	replay_checkpoint_journal_into(root_dir, repository_nodes_path(root_dir), repository_commits_path(root_dir))!
+}
+
+fn replay_checkpoint_journal_into(root_dir string, nodes_path string, commits_path string) ! {
 	path := repository_checkpoint_journal_path(root_dir)
 	if !os.exists(path) {
 		return
 	}
 	data := os.read_bytes(path)!
-	if data.len < 8 || data[..4].bytestr() != repository_checkpoint_journal_magic {
-		os.rm(path) or {}
-		return
-	}
-	mut node_store := PersistentNodeStore.open_high_throughput(repository_nodes_path(root_dir))!
+	mut node_store := PersistentNodeStore.open_high_throughput(nodes_path)!
 	defer {
-		node_store.close()
+		node_store.close_without_checkpoint()
 	}
-	mut commit_store :=
-		PersistentCommitStore.open_high_throughput(repository_commits_path(root_dir))!
+	mut commit_store := PersistentCommitStore.open_high_throughput(commits_path)!
 	defer {
-		commit_store.close()
+		commit_store.close_without_checkpoint()
 	}
+	mut heads := []JournalHeadUpdate{}
+	mut latest_catalog := []u8{}
 	mut cursor := 0
-	mut replayed_any := false
 	for cursor < data.len {
-		if cursor + 8 > data.len {
-			break
+		record := read_checkpoint_journal_record(data, cursor) or { break }
+		replay_checkpoint_journal_records(mut node_store.chunks, record.node_records)!
+		replay_checkpoint_journal_records(mut commit_store.chunks, record.commit_records)!
+		if record.catalog.len > 0 {
+			latest_catalog = record.catalog
 		}
-		if data[cursor..cursor + 4].bytestr() != repository_checkpoint_journal_magic {
-			if cursor == 0 {
-				os.rm(path) or {}
-				return
-			}
-			break
-		}
-		version := u32(data[cursor + 4]) | (u32(data[cursor + 5]) << 8) | (u32(data[cursor + 6]) << 16) | (u32(data[
-			cursor + 7]) << 24)
-		if version != repository_checkpoint_journal_version
-			&& version != repository_checkpoint_journal_version2 {
-			if cursor == 0 {
-				os.rm(path) or {}
-				return
-			}
-			break
-		}
-		mut reader := RepositoryReader{
-			data: data[cursor + 8..]
-		}
-		node_record_len := int(reader.read_u32() or { break })
-		commit_record_len := int(reader.read_u32() or { break })
-		branch_record_count := if version >= repository_checkpoint_journal_version2 {
-			int(reader.read_u32() or { break })
-		} else {
-			0
-		}
-		if reader.cursor + node_record_len + commit_record_len > reader.data.len {
-			break
-		}
-		node_records := reader.data[reader.cursor..reader.cursor + node_record_len].clone()
-		reader.cursor += node_record_len
-		commit_records := reader.data[reader.cursor..reader.cursor + commit_record_len].clone()
-		reader.cursor += commit_record_len
-		replay_checkpoint_journal_records(mut node_store.chunks, node_records)!
-		replay_checkpoint_journal_records(mut commit_store.chunks, commit_records)!
-		for _ in 0 .. branch_record_count {
-			branch_name := reader.read_field() or { break }.bytestr()
-			old_commit_cid := reader.read_field() or { break }.bytestr()
-			new_commit_cid := reader.read_field() or { break }.bytestr()
-			write_branch_head_journal(root_dir, branch_name, old_commit_cid, new_commit_cid)!
-		}
-		replayed_any = true
-		cursor += 8 + reader.cursor
+		heads << record.heads
+		cursor = record.end
 	}
-	if replayed_any {
+	if cursor > 0 {
 		node_store.chunks.checkpoint_mode(.data_only)!
 		commit_store.chunks.checkpoint_mode(.data_only)!
+		if latest_catalog.len > 0 {
+			catalog_from_data(latest_catalog)!
+			atomic_write_bytes(database_catalog_path(root_dir), latest_catalog)!
+		}
+		for head in heads {
+			write_branch_head_journal(root_dir, head.name, head.old_commit_cid, head.new_commit_cid)!
+		}
 	}
 	os.rm(path) or {}
 }
@@ -378,12 +503,14 @@ fn write_branch_head_journal(root_dir string, branch_name string, old_commit_cid
 	repository_append_u32(mut data, repository_branch_head_journal_version)
 	data << payload
 	mut file := open_repository_append_file(path)!
+	defer {
+		file.close()
+	}
 	_ = storage_file_write(mut file, data)!
 	file.flush()
 	$if darwin || linux || windows {
 		chunk_store_fsync_fd(file.fd)!
 	}
-	file.close()
 }
 
 fn branch_head_journal_size(root_dir string) u64 {
@@ -504,6 +631,7 @@ fn repository_root_dir_from_metadata_path(path string) string {
 const repository_checkpoint_journal_magic = 'pdj1'
 const repository_checkpoint_journal_version = u32(1)
 const repository_checkpoint_journal_version2 = u32(2)
+const repository_checkpoint_journal_version3 = u32(3)
 const repository_branch_head_journal_magic = 'pbh1'
 const repository_branch_head_journal_version = u32(1)
 
@@ -540,6 +668,16 @@ pub fn PersistentRepository.open(path string, node_store_path string, commit_sto
 }
 
 pub fn PersistentRepository.open_profiled(path string, node_store_path string, commit_store_path string, default_branch string) !PersistentRepositoryOpenResult {
+	root_dir := repository_root_dir_from_metadata_path(path)
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	replay_checkpoint_journal_into(root_dir, node_store_path, commit_store_path)!
+	return open_repository_profiled(path, node_store_path, commit_store_path, default_branch)
+}
+
+fn open_repository_profiled(path string, node_store_path string, commit_store_path string, default_branch string) !PersistentRepositoryOpenResult {
 	mut total_sw := time.new_stopwatch()
 	mut meta_sw := time.new_stopwatch()
 	mut repo := if os.exists(path) {
@@ -594,11 +732,18 @@ pub fn PersistentRepository.open_default(dir string, default_branch string) !Per
 }
 
 pub fn PersistentRepository.open_default_profiled(dir string, default_branch string) !PersistentRepositoryOpenResult {
-	os.mkdir_all(repository_layout_dir(dir))!
+	mut guard := acquire_repository_io(dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	return open_default_repository_profiled_locked(dir, default_branch)
+}
+
+fn open_default_repository_profiled_locked(dir string, default_branch string) !PersistentRepositoryOpenResult {
 	mut replay_sw := time.new_stopwatch()
 	replay_checkpoint_journal(dir)!
 	replay_journal_ms := replay_sw.elapsed().milliseconds()
-	result := PersistentRepository.open_profiled(repository_metadata_path(dir),
+	result := open_repository_profiled(repository_metadata_path(dir),
 		repository_nodes_path(dir), repository_commits_path(dir), default_branch)!
 	return PersistentRepositoryOpenResult{
 		repository: result.repository
@@ -775,6 +920,14 @@ pub fn (mut repo Repository) commit_to_branch(branch_name string, tree Tree, met
 	return repo.commit_snapshot_to_branch(branch_name, snapshot, mut node_store, mut commit_store)
 }
 
+// commit_to_branch_with_parents commits tree to branch using the provided parent_cids
+// directly instead of deriving them from the current branch head. Use this for merge
+// commits where multiple parents (ours + theirs) must be recorded.
+pub fn (mut repo Repository) commit_to_branch_with_parents(branch_name string, tree Tree, parent_cids []string, meta CommitMeta, mut node_store NodeStore, mut commit_store CommitStore) !BranchUpdate {
+	snapshot := Snapshot.new(tree, parent_cids, meta)
+	return repo.commit_snapshot_to_branch(branch_name, snapshot, mut node_store, mut commit_store)
+}
+
 pub fn (mut repo Repository) commit_snapshot_to_branch(branch_name string, snapshot Snapshot, mut node_store NodeStore, mut commit_store CommitStore) !BranchUpdate {
 	snapshot.persist(mut node_store, mut commit_store)!
 	branch := if repo.has_branch(branch_name) {
@@ -801,8 +954,7 @@ pub fn (repo Repository) parent_cids_for_branch(branch_name string) []string {
 
 pub fn (mut persistent PersistentRepository) close() ! {
 	persistent.checkpoint() or {}
-	persistent.node_store.close()
-	persistent.commit_store.close()
+	persistent.close_without_checkpoint()
 }
 
 fn (mut persistent PersistentRepository) persist_pending_records_to_journal() ! {
@@ -815,11 +967,11 @@ fn (mut persistent PersistentRepository) persist_pending_records_to_journal() ! 
 		checkpoint_journal_size(repository_root_dir_from_metadata_path(persistent.path))
 }
 
-fn (mut persistent PersistentRepository) persist_pending_records_and_branch_to_journal(branch_name string, old_commit_cid string, new_commit_cid string) ! {
-	write_checkpoint_journal_with_branch(repository_root_dir_from_metadata_path(persistent.path),
+fn (mut persistent PersistentRepository) persist_pending_records_and_branch_to_journal(branch_name string, old_commit_cid string, new_commit_cid string, catalog []u8) ! {
+	write_repository_journal(repository_root_dir_from_metadata_path(persistent.path),
 		persistent.node_store.pending_journal_records(),
 		persistent.commit_store.pending_journal_records(), branch_name, old_commit_cid,
-		new_commit_cid)!
+		new_commit_cid, catalog)!
 	persistent.node_store.mark_journal_records_persisted()
 	persistent.commit_store.mark_journal_records_persisted()
 	root_dir := repository_root_dir_from_metadata_path(persistent.path)
@@ -867,7 +1019,34 @@ fn (mut persistent PersistentRepository) write_branch_head_journal(branch_name s
 	persistent.mark_branch_head_journal_written()
 }
 
+// Recover other writers' checkpoint records before a previously opened handle
+// appends chunks or checkpoints repository metadata.
+fn (mut persistent PersistentRepository) prepare_repository_checkpoint() ! {
+	root_dir := repository_root_dir_from_metadata_path(persistent.path)
+	replay_checkpoint_journal_into(root_dir, persistent.node_store_path, persistent.commit_store_path)!
+	refresh_checkpoint_chunks(mut persistent.node_store.chunks)!
+	refresh_checkpoint_chunks(mut persistent.commit_store.chunks)!
+	persistent.repo = load_repository_heads(persistent.path, persistent.repo.default_branch)!
+	persistent.branch_head_journal_bytes = branch_head_journal_size(root_dir)
+	persistent.meta_dirty = persistent.meta_dirty || persistent.branch_head_journal_bytes > 0
+	persistent.checkpoint_journal_bytes = 0
+}
+
+fn refresh_checkpoint_chunks(mut chunks ChunkStore) ! {
+	if os.file_size(chunks.path) == chunks.write_offset {
+		return
+	}
+	refreshed := ChunkStore.open_high_throughput(chunks.path)!
+	chunks.close_without_checkpoint()
+	chunks = refreshed
+}
+
 pub fn (mut persistent PersistentRepository) checkpoint() ! {
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(persistent.path))!
+	defer {
+		release_repository_io(mut guard)
+	}
+	persistent.prepare_repository_checkpoint()!
 	persistent.node_store.checkpoint()!
 	persistent.commit_store.checkpoint()!
 	if persistent.meta_dirty {
@@ -882,6 +1061,11 @@ pub fn (mut persistent PersistentRepository) checkpoint() ! {
 }
 
 pub fn (mut persistent PersistentRepository) refresh_index_snapshots() ! {
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(persistent.path))!
+	defer {
+		release_repository_io(mut guard)
+	}
+	persistent.prepare_repository_checkpoint()!
 	persistent.node_store.refresh_index_snapshot()!
 	persistent.commit_store.refresh_index_snapshot()!
 	persistent.node_store.clear_journal_records()
@@ -890,8 +1074,13 @@ pub fn (mut persistent PersistentRepository) refresh_index_snapshots() ! {
 }
 
 pub fn (mut persistent PersistentRepository) checkpoint_mode(mode CheckpointMode) ! {
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(persistent.path))!
+	defer {
+		release_repository_io(mut guard)
+	}
 	match mode {
 		.full {
+			persistent.prepare_repository_checkpoint()!
 			persistent.node_store.checkpoint_mode(mode)!
 			persistent.commit_store.checkpoint_mode(mode)!
 			if persistent.meta_dirty {
@@ -911,6 +1100,11 @@ pub fn (mut persistent PersistentRepository) checkpoint_mode(mode CheckpointMode
 }
 
 pub fn (mut persistent PersistentRepository) checkpoint_timed() !PersistentRepositoryCheckpointTimings {
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(persistent.path))!
+	defer {
+		release_repository_io(mut guard)
+	}
+	persistent.prepare_repository_checkpoint()!
 	mut total_sw := time.new_stopwatch()
 	mut repo_meta_us := i64(0)
 	node_store_timings := persistent.node_store.checkpoint_timed()!
@@ -936,10 +1130,15 @@ pub fn (mut persistent PersistentRepository) checkpoint_timed() !PersistentRepos
 }
 
 pub fn (mut persistent PersistentRepository) checkpoint_timed_mode(mode CheckpointMode) !PersistentRepositoryCheckpointTimings {
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(persistent.path))!
+	defer {
+		release_repository_io(mut guard)
+	}
 	mut total_sw := time.new_stopwatch()
 	mut repo_meta_us := i64(0)
 	match mode {
 		.full {
+			persistent.prepare_repository_checkpoint()!
 			node_store_timings := persistent.node_store.checkpoint_timed_mode(mode)!
 			commit_store_timings := persistent.commit_store.checkpoint_timed_mode(mode)!
 			if persistent.meta_dirty {
@@ -999,8 +1198,21 @@ pub fn PersistentRepository.recovery_status(root_dir string) !PersistentReposito
 }
 
 pub fn (mut persistent PersistentRepository) close_without_checkpoint() {
-	persistent.node_store.close_without_checkpoint()
-	persistent.commit_store.close_without_checkpoint()
+	defer {
+		persistent.node_store.chunks.close_without_checkpoint()
+		persistent.commit_store.chunks.close_without_checkpoint()
+	}
+	if persistent.node_store.pending.len == 0 && persistent.commit_store.pending.len == 0 {
+		return
+	}
+	// Pending chunks may belong to a commit already in the journal. Raw
+	// appends here would race checkpoint recovery on other open handles.
+	root_dir := repository_root_dir_from_metadata_path(persistent.path)
+	mut guard := acquire_repository_io(root_dir) or { return }
+	defer {
+		release_repository_io(mut guard)
+	}
+	persistent.persist_pending_records_to_journal() or {}
 }
 
 pub fn (persistent PersistentRepository) repository() Repository {
@@ -1011,6 +1223,11 @@ pub fn (mut persistent PersistentRepository) persist() ! {
 	if !persistent.meta_dirty {
 		return
 	}
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(persistent.path))!
+	defer {
+		release_repository_io(mut guard)
+	}
+	persistent.prepare_repository_checkpoint()!
 	persistent.persist_pending_records_to_journal()!
 	persistent.repo.persist(persistent.path)!
 	fsync_repository_meta(persistent.path)!
@@ -1046,64 +1263,56 @@ pub fn (mut persistent PersistentRepository) create_branch(name string, from_com
 }
 
 pub fn (mut persistent PersistentRepository) compare_and_swap_branch_head(name string, old_commit_cid string, new_commit_cid string) !Branch {
-	memory_current := persistent.repo.branch(name) or {
-		if old_commit_cid.len > 0 {
-			Branch{}
-		} else {
-			persistent.repo.branches[name] = new_commit_cid
-			persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid,
-				new_commit_cid)!
-			persistent.meta_dirty = true
-			return persistent.repo.branch(name)
+	return persistent.publish_branch_head(name, old_commit_cid, new_commit_cid, none)
+}
+
+struct CatalogPublication {
+	expected []u8
+	updated []u8
+	sequence_counter_checks map[string][]u8
+}
+
+fn (mut persistent PersistentRepository) publish_branch_head(name string, old_commit_cid string, new_commit_cid string, catalog ?CatalogPublication) !Branch {
+	root_dir := repository_root_dir_from_metadata_path(persistent.path)
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	current_repo, current_catalog := load_repository_publication(persistent.path,
+		persistent.repo.default_branch, true)!
+	current_cid := current_repo.branches[name] or { '' }
+	if current_cid != old_commit_cid
+		|| (name !in persistent.repo.branches && name in current_repo.branches) {
+		return error_with_code('40001: branch head changed during compare-and-swap: ${name} expected=${old_commit_cid} current=${current_cid}', 40001)
+	}
+	mut snapshot := []u8{}
+	if change := catalog {
+		if current_catalog != change.expected {
+			return error_with_code('40001: catalog changed during the transaction', 40001)
 		}
-	}
-	if memory_current.name.len > 0 && memory_current.commit_cid == old_commit_cid {
-		persistent.repo.branches[name] = new_commit_cid
-		persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid,
-			new_commit_cid)!
-		persistent.meta_dirty = true
-		return persistent.repo.branch(name)
-	}
-	persistent.persist_pending_records_to_journal()!
-	mut repo := if os.exists(persistent.path) {
-		Repository.open(persistent.path)!
-	} else {
-		Repository.new(persistent.repo.default_branch)
-	}
-	replay_branch_head_journal(repository_root_dir_from_metadata_path(persistent.path), mut repo)!
-	current := repo.branch(name) or {
-		if old_commit_cid.len > 0 {
-			return error('branch head missing during compare-and-swap: ${name} expected=${old_commit_cid} new=${new_commit_cid}')
+		for id, expected in change.sequence_counter_checks {
+			if read_sequence_counter(root_dir, id)! != expected {
+				return error_with_code('40001: SQL sequence advanced during ALTER SEQUENCE', 40001)
+			}
 		}
-		repo.branches[name] = new_commit_cid
-		persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid,
-			new_commit_cid)!
-		persistent.repo = repo
-		persistent.meta_dirty = true
-		return persistent.repo.branch(name)
+		snapshot = change.updated
 	}
-	if current.commit_cid != old_commit_cid {
-		return error('branch head changed during compare-and-swap: ${name} expected=${old_commit_cid} current=${current.commit_cid} new=${new_commit_cid}')
-	}
-	repo.branches[name] = new_commit_cid
-	persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid, new_commit_cid)!
-	persistent.repo = repo
+	persistent.validate_sql_layout_publication(name, new_commit_cid, current_repo,
+		current_catalog, snapshot)!
+	persistent.validate_sql_constraint_publication(name, new_commit_cid, current_repo,
+		current_catalog, snapshot)!
+	persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid, new_commit_cid, snapshot)!
+	persistent.repo.branches[name] = new_commit_cid
 	persistent.meta_dirty = true
 	return persistent.repo.branch(name)
 }
 
 pub fn (mut persistent PersistentRepository) commit_to_branch(branch_name string, tree Tree, meta CommitMeta) !BranchUpdate {
-	old_commit_cid := if persistent.repo.has_branch(branch_name) {
-		(persistent.repo.branch(branch_name)!).commit_cid
-	} else {
-		''
-	}
-	update := persistent.repo.commit_to_branch(branch_name, tree, meta, mut persistent.node_store, mut
-		persistent.commit_store)!
-	persistent.persist_pending_records_and_branch_to_journal(branch_name, old_commit_cid,
-		update.branch.commit_cid)!
-	persistent.meta_dirty = true
-	return update
+	old_commit_cid := persistent.repo.branches[branch_name] or { '' }
+	snapshot := Snapshot.new(tree, persistent.repo.parent_cids_for_branch(branch_name), meta)
+	snapshot.persist_to_persistent(mut persistent.node_store, mut persistent.commit_store)!
+	branch := persistent.compare_and_swap_branch_head(branch_name, old_commit_cid, snapshot.commit.cid)!
+	return BranchUpdate{branch: branch, snapshot: snapshot}
 }
 
 pub fn (mut persistent PersistentRepository) tree_at_branch(branch_name string) !Tree {
@@ -1182,9 +1391,8 @@ pub fn (repo Repository) typed_transaction_at_branch_profiled(branch_name string
 	}
 	tree_load_ms := tree_sw.elapsed().milliseconds()
 	mut wrap_sw := time.new_stopwatch()
-	tx_tree := if split_tx := typed_split_transaction_from_commit(tree, commit, specs,
-		ChunkConfig.default(), mut node_store)
-	{
+	is_split, split_tx := typed_split_transaction_from_commit(tree, commit, specs, mut node_store)!
+	tx_tree := if is_split {
 		split_tx.materialize_mixed_tree(ChunkConfig.default())!
 	} else {
 		tree
@@ -1251,7 +1459,13 @@ pub fn (repo Repository) typed_working_set_at_branch(branch_name string, specs [
 	} else {
 		Tree.load(commit.root_cid, mut node_store)!
 	}
-	return TypedWorkingSet.new(branch_name, commit.cid, tree, specs)
+	is_split, split_tx := typed_split_transaction_from_commit(tree, commit, specs, mut node_store)!
+	mixed_tree := if is_split {
+		split_tx.materialize_mixed_tree(ChunkConfig.default())!
+	} else {
+		tree
+	}
+	return TypedWorkingSet.new(branch_name, commit.cid, mixed_tree, specs)
 }
 
 pub fn (repo Repository) typed_split_working_set_at_branch(branch_name string, specs []TypedTableSpec, cfg ChunkConfig, mut node_store NodeStore, mut commit_store CommitStore) !TypedSplitWorkingSet {
@@ -1261,7 +1475,8 @@ pub fn (repo Repository) typed_split_working_set_at_branch(branch_name string, s
 	} else {
 		Tree.load(commit.root_cid, mut node_store)!
 	}
-	if split_tx := typed_split_transaction_from_commit(tree, commit, specs, cfg, mut node_store) {
+	is_split, split_tx := typed_split_transaction_from_commit(tree, commit, specs, mut node_store)!
+	if is_split {
 		return TypedSplitWorkingSet{
 			branch_name:     branch_name
 			base_commit_cid: commit.cid
@@ -1273,7 +1488,7 @@ pub fn (repo Repository) typed_split_working_set_at_branch(branch_name string, s
 	return TypedSplitWorkingSet.new(branch_name, commit.cid, tree, specs, cfg)
 }
 
-fn typed_split_transaction_from_commit(root_tree Tree, commit Commit, specs []TypedTableSpec, cfg ChunkConfig, mut node_store NodeStore) ?TypedSplitTransaction {
+fn typed_split_transaction_from_commit(root_tree Tree, commit Commit, specs []TypedTableSpec, mut node_store NodeStore) !(bool, TypedSplitTransaction) {
 	mut root_by_name := map[string]string{}
 	for virtual_root in commit.virtual_roots {
 		if virtual_root.name.starts_with('typed_split:') && virtual_root.fresh {
@@ -1281,38 +1496,36 @@ fn typed_split_transaction_from_commit(root_tree Tree, commit Commit, specs []Ty
 		}
 	}
 	if root_by_name.len == 0 {
-		return none
+		return false, TypedSplitTransaction{}
 	}
 	mut tx := TypedSplitTransaction{
 		tables: map[string]SplitTableView{}
 		specs:  map[string]TypedTableSpec{}
 	}
 	for spec in specs {
-		rows_root_name := typed_split_rows_virtual_root_name(spec.table.name)
-		rows_root_cid := root_by_name[rows_root_name] or { return none }
+		rows_root_name := typed_split_rows_virtual_root_name(spec.table.storage_name())
+		rows_root_cid := root_by_name[rows_root_name] or { '' }
 		rows_tree := if rows_root_cid.len == 0 {
 			Tree{}
 		} else if rows_root_cid == commit.root_cid {
 			root_tree
 		} else {
-			Tree.load(rows_root_cid, mut node_store) or { return none }
+			Tree.load(rows_root_cid, mut node_store)!
 		}
 		mut index_trees := map[string]Tree{}
 		for index_name in spec.index_names() {
-			index_root_name := typed_split_index_virtual_root_name(spec.table.name, index_name)
-			index_root_cid := root_by_name[index_root_name] or { return none }
+			index_root_name := typed_split_index_virtual_root_name(spec.table.storage_name(), index_name)
+			index_root_cid := root_by_name[index_root_name] or { '' }
 			index_trees[index_name] = if index_root_cid.len == 0 {
 				Tree{}
 			} else {
-				Tree.load(index_root_cid, mut node_store) or { return none }
+				Tree.load(index_root_cid, mut node_store)!
 			}
 		}
 		tx.specs[spec.table.name] = spec
-		tx.tables[spec.table.name] = SplitTableView.new(spec.table.name, rows_tree, index_trees)
+		tx.tables[spec.table.name] = SplitTableView.new(spec.table.storage_name(), rows_tree, index_trees)
 	}
-	_ = root_tree
-	_ = cfg
-	return tx
+	return true, tx
 }
 
 pub fn (mut repo Repository) commit_working_set(mut set WorkingSet, meta CommitMeta, mut node_store NodeStore, mut commit_store CommitStore) !BranchTransactionResult {
@@ -1450,7 +1663,7 @@ fn collect_changed_typed_rows(changed_keys []string, changed_subtrees []ChangedS
 		all_keys[key] = true
 	}
 	for spec in specs {
-		table_view := TableView.new(Tree{}, spec.table.name)
+		table_view := TableView.new(Tree{}, spec.table.storage_name())
 		row_prefixes << table_view.row_prefix().bytestr()
 	}
 	for subtree in changed_subtrees {
@@ -1461,7 +1674,7 @@ fn collect_changed_typed_rows(changed_keys []string, changed_subtrees []ChangedS
 		}
 	}
 	for spec in specs {
-		table_view := TableView.new(Tree{}, spec.table.name)
+		table_view := TableView.new(Tree{}, spec.table.storage_name())
 		row_prefix := table_view.row_prefix().bytestr()
 		mut changed_for_table := map[string][]u8{}
 		for key, _ in all_keys {
@@ -1481,8 +1694,8 @@ fn collect_changed_typed_rows(changed_keys []string, changed_subtrees []ChangedS
 fn collect_changed_typed_rows_exact(specs []TypedTableSpec, base_tree Tree, resolved_tree Tree) !map[string]map[string][]u8 {
 	mut changed := map[string]map[string][]u8{}
 	for spec in specs {
-		base_view := TableView.new(base_tree, spec.table.name)
-		resolved_view := TableView.new(resolved_tree, spec.table.name)
+		base_view := TableView.new(base_tree, spec.table.storage_name())
+		resolved_view := TableView.new(resolved_tree, spec.table.storage_name())
 		mut base_cursor := base_view.cursor([]u8{}, 0)!
 		mut resolved_cursor := resolved_view.cursor([]u8{}, 0)!
 		mut changed_for_table := map[string][]u8{}
@@ -1703,8 +1916,11 @@ pub fn (mut repo Repository) merge_branch_into(ours_branch string, theirs_branch
 	result :=
 		repo.merge_branches(ours_branch, theirs_branch, cfg, mut node_store, mut commit_store)!
 	resolution := result.resolve_conflicts(resolutions, cfg)!
-	return repo.commit_to_branch(ours_branch, resolution.tree, meta, mut node_store, mut
-		commit_store)!
+	ours_cid := repo.parent_cids_for_branch(ours_branch)
+	theirs_cid := repo.parent_cids_for_branch(theirs_branch)
+	merge_parent_cids := merge_commit_parent_cids(ours_cid, theirs_cid)
+	return repo.commit_to_branch_with_parents(ours_branch, resolution.tree, merge_parent_cids,
+		meta, mut node_store, mut commit_store)!
 }
 
 fn tree_items_map(tree Tree) !map[string][]u8 {
@@ -2257,4 +2473,23 @@ fn min3_int(a int, b int, c int) int {
 		out = c
 	}
 	return out
+}
+
+// merge_commit_parent_cids builds the parent_cids list for a merge commit.
+// It takes ours_parent_cids (the current branch head) and theirs_parent_cids
+// (the tip of the branch being merged), deduplicates, and returns a list whose
+// first element is the ours head and second is the theirs head.
+fn merge_commit_parent_cids(ours_parent_cids []string, theirs_parent_cids []string) []string {
+	ours_head := if ours_parent_cids.len > 0 { ours_parent_cids[0] } else { '' }
+	theirs_head := if theirs_parent_cids.len > 0 { theirs_parent_cids[0] } else { '' }
+	if ours_head.len == 0 && theirs_head.len == 0 {
+		return []string{}
+	}
+	if ours_head.len == 0 {
+		return [theirs_head]
+	}
+	if theirs_head.len == 0 || theirs_head == ours_head {
+		return [ours_head]
+	}
+	return [ours_head, theirs_head]
 }

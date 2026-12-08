@@ -2,7 +2,7 @@ module storage
 
 import os
 import rand
-import json
+import json2
 import net.http
 
 fn sidecar_test_items_spec() !TypedTableSpec {
@@ -135,7 +135,7 @@ fn test_sidecar_branch_log_returns_recent_commits_for_namespaced_repo() {
 		url:    '/v1/branch-log?repo=team-a&branch=main&limit=2'
 	})
 	assert response.status_code == 200
-	payload := json.decode(SidecarBranchLogDto, response.body) or { panic(err) }
+	payload := json2.decode[SidecarBranchLogDto](response.body) or { panic(err) }
 	assert payload.commits.len == 2
 	assert payload.commits[0].message == 'second'
 	assert payload.commits[1].message == 'first'
@@ -206,7 +206,7 @@ fn test_sidecar_repo_activity_returns_branches_sorted_by_latest_commit() {
 		url:    '/v1/repo-activity?repo=team-c&limit=2'
 	})
 	assert response.status_code == 200
-	payload := json.decode(SidecarRepoActivityDto, response.body) or { panic(err) }
+	payload := json2.decode[SidecarRepoActivityDto](response.body) or { panic(err) }
 	assert payload.entries.len == 2
 	assert payload.entries[0].branch.name == 'feature'
 	assert payload.entries[0].message == 'feature-update'
@@ -303,7 +303,7 @@ fn test_pollyhub_governance_enforces_bearer_and_repo_acl() {
 		header: ok_header
 	})
 	assert authorized.status_code == 200
-	payload := json.decode(SidecarRepoListDto, authorized.body) or { panic(err) }
+	payload := json2.decode[SidecarRepoListDto](authorized.body) or { panic(err) }
 	assert payload.repos == ['team-a']
 	entries := read_pollyhub_audit_entries(root_dir, 10) or { panic(err) }
 	assert entries.len >= 2
@@ -339,7 +339,7 @@ fn test_sidecar_governance_status_reports_auth_and_rate_limit() {
 		header: header
 	})
 	assert response.status_code == 200
-	payload := json.decode(SidecarGovernanceStatusDto, response.body) or { panic(err) }
+	payload := json2.decode[SidecarGovernanceStatusDto](response.body) or { panic(err) }
 	assert payload.auth_enabled == true
 	assert payload.token_count == 1
 	assert payload.repo_count == 1
@@ -384,7 +384,7 @@ fn test_sidecar_rate_limit_denies_when_actor_exceeds_budget() {
 		header: header
 	})
 	assert second.status_code == 429
-	payload := json.decode(ErrorDto, second.body) or { panic(err) }
+	payload := json2.decode[ErrorDto](second.body) or { panic(err) }
 	assert payload.error.contains('rate limit exceeded')
 	entries := read_pollyhub_audit_entries(root_dir, 10) or { panic(err) }
 	assert entries.len >= 2
@@ -427,7 +427,7 @@ fn test_pollyhub_repo_policy_roundtrip_and_sidecar_repo_info() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	payload := json.decode(SidecarRepoInfoQueryDto, response.body) or { panic(err) }
+	payload := json2.decode[SidecarRepoInfoQueryDto](response.body) or { panic(err) }
 	assert payload.repo.default_sync_policy == 'manifest_depth1'
 	assert payload.repo.require_auto_merge == true
 }
@@ -468,13 +468,13 @@ fn test_sidecar_apply_respects_repo_policy_for_default_branch() {
 		method: .post
 		url:    '/v1/sync/apply'
 		header: auth_header
-		data:   json.encode(SyncApplyRequestDto{
+		data:   json2.encode(SyncApplyRequestDto{
 			repo_name: 'team-policy'
 			exchange:  sync_exchange_to_dto(exchange)
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 401
-	payload := json.decode(ErrorDto, response.body) or { panic(err) }
+	payload := json2.decode[ErrorDto](response.body) or { panic(err) }
 	assert payload.error.contains('push to branch disabled')
 	entries := read_pollyhub_audit_entries(target_root, 10) or { panic(err) }
 	assert entries.len >= 1
@@ -571,26 +571,26 @@ fn test_sidecar_apply_requires_merge_commit_when_repo_policy_enabled() {
 		method: .post
 		url:    '/v1/sync/apply'
 		header: auth_header
-		data:   json.encode(SyncApplyRequestDto{
+		data:   json2.encode(SyncApplyRequestDto{
 			repo_name: 'team-merge'
 			exchange:  sync_exchange_to_dto(single_parent_exchange)
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert rejected.status_code == 401
-	rejected_payload := json.decode(ErrorDto, rejected.body) or { panic(err) }
+	rejected_payload := json2.decode[ErrorDto](rejected.body) or { panic(err) }
 	assert rejected_payload.error.contains('requires merge commit')
 
 	accepted := handler.handle(http.Request{
 		method: .post
 		url:    '/v1/sync/apply'
 		header: auth_header
-		data:   json.encode(SyncApplyRequestDto{
+		data:   json2.encode(SyncApplyRequestDto{
 			repo_name: 'team-merge'
 			exchange:  sync_exchange_to_dto(merge_exchange)
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert accepted.status_code == 200
-	applied_branch := json.decode(BranchDto, accepted.body) or { panic(err) }
+	applied_branch := json2.decode[BranchDto](accepted.body) or { panic(err) }
 	assert applied_branch.name == 'main'
 	entries := read_pollyhub_audit_entries(target_root, 10) or { panic(err) }
 	assert entries.len >= 2
@@ -734,7 +734,7 @@ fn test_sidecar_projector_value_returns_markdown_projector_value() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarProjectorValueDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarProjectorValueDto](response.body) or { panic(err) }
 	value := SidecarProjectorValue{
 		name:                         dto.name
 		branch_name:                  dto.branch_name
@@ -820,7 +820,7 @@ fn test_sidecar_markdown_metric_returns_ad_hoc_markdown_count() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarMarkdownMetricDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarMarkdownMetricDto](response.body) or { panic(err) }
 	metric := SidecarMarkdownMetric{
 		branch_name: dto.branch_name
 		table_name:  dto.table_name
@@ -886,7 +886,7 @@ fn test_sidecar_index_lookup_returns_markdown_value_index_rows() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarIndexLookupDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarIndexLookupDto](response.body) or { panic(err) }
 	assert dto.field_selector_meta.plugin_name == 'markdown'
 	assert dto.field_selector_meta.selector == 'link_host'
 	assert dto.field_selector_meta.value_type == 'string'
@@ -949,7 +949,7 @@ fn test_sidecar_index_lookup_prefix_returns_markdown_heading_matches() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarIndexLookupDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarIndexLookupDto](response.body) or { panic(err) }
 	assert dto.field_selector_meta.plugin_name == 'markdown'
 	assert dto.field_selector_meta.selector == 'heading_text:2'
 	assert dto.field_selector_meta.value_type == 'string'
@@ -1011,7 +1011,7 @@ fn test_sidecar_markdown_query_metric_returns_metric_value() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarMarkdownQueryDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarMarkdownQueryDto](response.body) or { panic(err) }
 	assert dto.field_selector_meta.plugin_name == 'markdown'
 	assert dto.field_selector_meta.selector == 'links'
 	assert dto.field_selector_meta.value_type == 'i64'
@@ -1075,7 +1075,7 @@ fn test_sidecar_markdown_query_prefix_returns_markdown_index_rows() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarMarkdownQueryDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarMarkdownQueryDto](response.body) or { panic(err) }
 	assert dto.field_selector_meta.plugin_name == 'markdown'
 	assert dto.field_selector_meta.selector == 'heading_text:2'
 	assert dto.field_selector_meta.value_type == 'string'
@@ -1110,7 +1110,7 @@ fn test_sidecar_table_spec_returns_index_selector_meta() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarTableSpecDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarTableSpecDto](response.body) or { panic(err) }
 	assert dto.table_name == 'notes'
 	assert dto.primary_key == ['id']
 	assert dto.columns.len == 3
@@ -1149,7 +1149,7 @@ fn test_sidecar_query_schema_returns_selector_and_projection_metadata() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQuerySchemaDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQuerySchemaDto](response.body) or { panic(err) }
 	assert dto.table_name == 'notes'
 	assert dto.default_result_shape == 'page'
 	assert dto.supports_continuation_token
@@ -1278,7 +1278,7 @@ fn test_sidecar_query_schema_returns_general_fts_indexes() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQuerySchemaDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQuerySchemaDto](response.body) or { panic(err) }
 	assert dto.table_name == 'docs'
 	assert dto.indexes.len == 2
 
@@ -1348,7 +1348,7 @@ fn test_sidecar_query_plan_preview_returns_expected_index_strategy() {
 		method: .post
 		url:    '/v1/query-plan-preview'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-plan-preview'
 			branch_name:    'main'
 			table_name:     'notes'
@@ -1368,10 +1368,10 @@ fn test_sidecar_query_plan_preview_returns_expected_index_strategy() {
 			]
 			select_columns: ['title']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryPlanPreviewDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryPlanPreviewDto](response.body) or { panic(err) }
 	assert dto.table_name == 'notes'
 	assert dto.default_result_shape == 'page'
 	assert dto.supports_continuation_token
@@ -1419,7 +1419,7 @@ fn test_sidecar_query_plan_preview_reports_projection_only_warning() {
 		method: .post
 		url:    '/v1/query-plan-preview'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-plan-preview-projection'
 			branch_name:    'main'
 			table_name:     'notes'
@@ -1434,10 +1434,10 @@ fn test_sidecar_query_plan_preview_reports_projection_only_warning() {
 			]
 			select_columns: []string{}
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryPlanPreviewDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryPlanPreviewDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'table_scan'
 	assert dto.warnings.len >= 2
 	assert dto.warnings.any(it.contains('table scan'))
@@ -1472,7 +1472,7 @@ fn test_sidecar_query_plan_preview_supports_general_fts_clause() {
 		method: .post
 		url:    '/v1/query-plan-preview'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-plan-preview-general-fts'
 			branch_name:    'main'
 			table_name:     'docs'
@@ -1483,10 +1483,10 @@ fn test_sidecar_query_plan_preview_supports_general_fts_clause() {
 			}
 			select_columns: ['id']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryPlanPreviewDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryPlanPreviewDto](response.body) or { panic(err) }
 	assert dto.table_name == 'docs'
 	assert dto.general_fts.index_name == 'body_fts_idx'
 	assert dto.general_fts.query_kind == 'all'
@@ -1559,7 +1559,7 @@ fn test_sidecar_query_returns_plain_index_query_plan_and_projection() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryRowsDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryRowsDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'index_exact'
 	assert dto.plan.index_name == 'email'
 	assert dto.plan.index_filter.column_name == 'email'
@@ -1625,7 +1625,7 @@ fn test_sidecar_query_returns_markdown_selector_query_plan() {
 		header: auth_header
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryRowsDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryRowsDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'index_prefix'
 	assert dto.plan.index_name == 'body_heading_text_idx'
 	assert dto.plan.index_filter.column_name == 'body'
@@ -1693,7 +1693,7 @@ fn test_sidecar_query_fts_preview_reports_all_strategy() {
 		method: .post
 		url:    '/v1/query-fts-preview'
 		header: auth_header
-		data:   json.encode(SidecarFtsQueryRequestDto{
+		data:   json2.encode(SidecarFtsQueryRequestDto{
 			repo_name:      'team-query-fts-preview'
 			branch_name:    'main'
 			table_name:     'notes'
@@ -1703,10 +1703,10 @@ fn test_sidecar_query_fts_preview_reports_all_strategy() {
 			terms:          ['PollyDB', 'merge']
 			select_columns: ['title']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarFtsQueryPreviewDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarFtsQueryPreviewDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'fts_index_all'
 	assert dto.plan.index_name == 'body_fts_any_idx'
 	assert dto.plan.selector == 'fts'
@@ -1785,7 +1785,7 @@ fn test_sidecar_query_fts_returns_any_matches() {
 		method: .post
 		url:    '/v1/query-fts'
 		header: auth_header
-		data:   json.encode(SidecarFtsQueryRequestDto{
+		data:   json2.encode(SidecarFtsQueryRequestDto{
 			repo_name:      'team-query-fts'
 			branch_name:    'main'
 			table_name:     'notes'
@@ -1795,10 +1795,10 @@ fn test_sidecar_query_fts_returns_any_matches() {
 			terms:          ['metrics', 'sync']
 			select_columns: ['title']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarFtsQueryResultDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarFtsQueryResultDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'fts_index_any'
 	assert dto.plan.index_name == 'body_fts_any_idx'
 	assert dto.plan.selector == 'fts'
@@ -1867,7 +1867,7 @@ fn test_sidecar_general_query_fts_returns_matches_for_general_fts_index() {
 		method: .post
 		url:    '/v1/general-query-fts-preview'
 		header: auth_header
-		data:   json.encode(SidecarGeneralFtsQueryRequestDto{
+		data:   json2.encode(SidecarGeneralFtsQueryRequestDto{
 			repo_name:      'team-general-query-fts'
 			branch_name:    'main'
 			table_name:     'docs'
@@ -1876,10 +1876,10 @@ fn test_sidecar_general_query_fts_returns_matches_for_general_fts_index() {
 			terms:          ['alp']
 			select_columns: ['content_text']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert preview_response.status_code == 200
-	preview_dto := json.decode(SidecarGeneralFtsQueryPreviewDto, preview_response.body) or {
+	preview_dto := json2.decode[SidecarGeneralFtsQueryPreviewDto](preview_response.body) or {
 		panic(err)
 	}
 	assert preview_dto.plan.strategy == 'sqlite_fts5_match'
@@ -1890,7 +1890,7 @@ fn test_sidecar_general_query_fts_returns_matches_for_general_fts_index() {
 		method: .post
 		url:    '/v1/general-query-fts'
 		header: auth_header
-		data:   json.encode(SidecarGeneralFtsQueryRequestDto{
+		data:   json2.encode(SidecarGeneralFtsQueryRequestDto{
 			repo_name:      'team-general-query-fts'
 			branch_name:    'main'
 			table_name:     'docs'
@@ -1899,10 +1899,10 @@ fn test_sidecar_general_query_fts_returns_matches_for_general_fts_index() {
 			terms:          ['search', 'gamma']
 			select_columns: ['id']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarGeneralFtsQueryResultDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarGeneralFtsQueryResultDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'sqlite_fts5_match'
 	assert dto.plan.index_name == 'body_fts_idx'
 	assert dto.rows.len == 1
@@ -1964,7 +1964,7 @@ fn test_sidecar_query_rows_post_supports_general_fts_clause() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-rows-general-fts'
 			branch_name:    'main'
 			table_name:     'docs'
@@ -1975,10 +1975,10 @@ fn test_sidecar_query_rows_post_supports_general_fts_clause() {
 			}
 			select_columns: ['id']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryRowsDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryRowsDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'sqlite_fts5_match'
 	assert dto.plan.index_name == 'body_fts_idx'
 	assert dto.general_fts.index_name == 'body_fts_idx'
@@ -2058,7 +2058,7 @@ fn test_sidecar_query_post_supports_multiple_plain_filters() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-post-plain'
 			branch_name:    'main'
 			table_name:     'users'
@@ -2076,10 +2076,10 @@ fn test_sidecar_query_post_supports_multiple_plain_filters() {
 			]
 			select_columns: ['name']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryRowsDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryRowsDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'index_exact'
 	assert dto.plan.index_name == 'email'
 	assert dto.plan.index_filter.column_name == 'email'
@@ -2146,7 +2146,7 @@ fn test_sidecar_query_post_supports_mixed_selector_and_plain_filters() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-post-mixed'
 			branch_name:    'main'
 			table_name:     'notes'
@@ -2166,10 +2166,10 @@ fn test_sidecar_query_post_supports_mixed_selector_and_plain_filters() {
 			]
 			select_columns: ['title']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryRowsDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryRowsDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'index_prefix'
 	assert dto.plan.index_name == 'body_heading_text_idx'
 	assert dto.plan.index_filter.column_name == 'body'
@@ -2264,7 +2264,7 @@ fn test_sidecar_query_post_supports_between_filters() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:      'team-query-post-between'
 			branch_name:    'main'
 			table_name:     'events'
@@ -2278,10 +2278,10 @@ fn test_sidecar_query_post_supports_between_filters() {
 			]
 			select_columns: ['title']
 			limit:          10
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert response.status_code == 200
-	dto := json.decode(SidecarQueryRowsDto, response.body) or { panic(err) }
+	dto := json2.decode[SidecarQueryRowsDto](response.body) or { panic(err) }
 	assert dto.plan.strategy == 'index_between'
 	assert dto.plan.index_name == 'created_at_idx'
 	assert dto.plan.index_filter.column_name == 'created_at'
@@ -2361,7 +2361,7 @@ fn test_sidecar_query_rows_post_supports_primary_key_pagination() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:   'team-query-pagination'
 			branch_name: 'main'
 			table_name:  'users'
@@ -2373,10 +2373,10 @@ fn test_sidecar_query_rows_post_supports_primary_key_pagination() {
 				},
 			]
 			limit:       2
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert first_response.status_code == 200
-	first_dto := json.decode(SidecarQueryRowsDto, first_response.body) or { panic(err) }
+	first_dto := json2.decode[SidecarQueryRowsDto](first_response.body) or { panic(err) }
 	assert first_dto.rows.len == 2
 	assert first_dto.cursor.has_more
 	assert first_dto.cursor.next_primary_key == '002'
@@ -2389,7 +2389,7 @@ fn test_sidecar_query_rows_post_supports_primary_key_pagination() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:         'team-query-pagination'
 			branch_name:       'main'
 			table_name:        'users'
@@ -2403,10 +2403,10 @@ fn test_sidecar_query_rows_post_supports_primary_key_pagination() {
 			start_primary_key: '002'
 			start_index_value: 'grace@example.com'
 			limit:             2
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert second_response.status_code == 200
-	second_dto := json.decode(SidecarQueryRowsDto, second_response.body) or { panic(err) }
+	second_dto := json2.decode[SidecarQueryRowsDto](second_response.body) or { panic(err) }
 	assert second_dto.rows.len == 1
 	assert !second_dto.cursor.has_more
 	assert !second_dto.has_more
@@ -2479,7 +2479,7 @@ fn test_sidecar_query_rows_post_supports_continuation_token() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:   'team-query-token'
 			branch_name: 'main'
 			table_name:  'users'
@@ -2491,10 +2491,10 @@ fn test_sidecar_query_rows_post_supports_continuation_token() {
 				},
 			]
 			limit:       2
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert first_response.status_code == 200
-	first_dto := json.decode(SidecarQueryRowsDto, first_response.body) or { panic(err) }
+	first_dto := json2.decode[SidecarQueryRowsDto](first_response.body) or { panic(err) }
 	assert first_dto.has_more
 	assert first_dto.cursor.has_more
 	assert first_dto.next_continuation_token.len > 0
@@ -2504,7 +2504,7 @@ fn test_sidecar_query_rows_post_supports_continuation_token() {
 		method: .post
 		url:    '/v1/query-rows'
 		header: auth_header
-		data:   json.encode(SidecarQueryRowsPostRequestDto{
+		data:   json2.encode(SidecarQueryRowsPostRequestDto{
 			repo_name:          'team-query-token'
 			branch_name:        'main'
 			table_name:         'users'
@@ -2517,10 +2517,10 @@ fn test_sidecar_query_rows_post_supports_continuation_token() {
 			]
 			continuation_token: first_dto.next_continuation_token
 			limit:              2
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert second_response.status_code == 200
-	second_dto := json.decode(SidecarQueryRowsDto, second_response.body) or { panic(err) }
+	second_dto := json2.decode[SidecarQueryRowsDto](second_response.body) or { panic(err) }
 	assert second_dto.rows.len == 1
 	assert second_dto.rows[0].primary_key == '003'
 }
@@ -2676,7 +2676,9 @@ fn test_pollyhub_branch_policy_roundtrip_and_status_projection() {
 	set_pollyhub_branch_policy(root_dir, 'team-branch', 'feature', false, true, 'manifest_depth2') or {
 		panic(err)
 	}
-	policy := find_pollyhub_branch_policy(root_dir, 'team-branch', 'feature') or { panic(err) }
+	policy := find_pollyhub_branch_policy(root_dir, 'team-branch', 'feature') or {
+		panic('missing policy for the feature branch')
+	}
 	assert policy.allow_push == false
 	assert policy.require_auto_merge == true
 	assert policy.default_sync_policy == 'manifest_depth2'
@@ -2755,13 +2757,13 @@ fn test_sidecar_apply_respects_branch_policy_override() {
 		method: .post
 		url:    '/v1/sync/apply'
 		header: auth_header
-		data:   json.encode(SyncApplyRequestDto{
+		data:   json2.encode(SyncApplyRequestDto{
 			repo_name: 'team-branch-policy'
 			exchange:  sync_exchange_to_dto(feature_exchange)
-		})
+		}, escape_unicode: true, time_as_unix: true)
 	})
 	assert rejected.status_code == 401
-	payload := json.decode(ErrorDto, rejected.body) or { panic(err) }
+	payload := json2.decode[ErrorDto](rejected.body) or { panic(err) }
 	assert payload.error.contains('push to branch disabled')
 	entries := read_pollyhub_audit_entries(target_root, 10) or { panic(err) }
 	assert entries.len >= 1

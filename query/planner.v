@@ -1,8 +1,10 @@
 module query
 
 import core
+import storage
+import strconv
 import encoding.base64
-import json
+import json2
 import time
 
 pub fn preview_plan(database Database, request Request) !Plan {
@@ -205,25 +207,27 @@ struct QueryContinuationDto {
 	order_desc        bool
 	start_primary_key string
 	start_index_value string
+	start_index_is_float bool
 }
 
 pub fn encode_continuation_token(table_name string, index_filter Filter, next_primary_key []u8, next_index_value QueryValue) string {
 	if next_primary_key.len == 0 {
 		return ''
 	}
-	payload := json.encode(QueryContinuationDto{
+	payload := json2.encode(QueryContinuationDto{
 		table_name:        table_name
 		column_name:       index_filter.column_name
 		plugin_name:       index_filter.plugin_name
 		selector:          index_filter.selector
 		query_kind:        query_filter_op_name(index_filter.op)
 		start_primary_key: next_primary_key.bytestr()
+		start_index_is_float: next_index_value.value is f64
 		start_index_value: if next_index_value.is_null() {
 			''
 		} else {
 			query_cursor_render_value(next_index_value)
 		}
-	})
+	}, escape_unicode: true, time_as_unix: true)
 	return base64.encode_str(payload)
 }
 
@@ -231,7 +235,7 @@ pub fn encode_continuation_token_for_plan(plan Plan, next_primary_key []u8, next
 	if next_primary_key.len == 0 {
 		return ''
 	}
-	payload := json.encode(QueryContinuationDto{
+	payload := json2.encode(QueryContinuationDto{
 		table_name:        plan.table_name
 		column_name:       plan.index_filter.column_name
 		plugin_name:       plan.index_filter.plugin_name
@@ -240,12 +244,13 @@ pub fn encode_continuation_token_for_plan(plan Plan, next_primary_key []u8, next
 		order_by_column:   plan.order_by.column_name
 		order_desc:        plan.order_by.direction == .desc
 		start_primary_key: next_primary_key.bytestr()
+		start_index_is_float: next_index_value.value is f64
 		start_index_value: if next_index_value.is_null() {
 			''
 		} else {
 			query_cursor_render_value(next_index_value)
 		}
-	})
+	}, escape_unicode: true, time_as_unix: true)
 	return base64.encode_str(payload)
 }
 
@@ -256,7 +261,9 @@ pub fn request_with_continuation_token(request Request, plan Plan) !Request {
 	token := decode_continuation_token(request.continuation_token)!
 	validate_continuation_token_for_plan(token, plan)!
 	anchor_filter := query_plan_anchor_filter(plan)
-	start_index_value := if anchor_filter.column_name.len > 0 && token.start_index_value.len > 0 {
+	start_index_value := if token.start_index_is_float {
+		QueryValue.f64_value(strconv.atof64(token.start_index_value)!)
+	} else if anchor_filter.column_name.len > 0 && token.start_index_value.len > 0 {
 		decode_query_cursor_value(token.start_index_value, anchor_filter)!
 	} else {
 		QueryValue.null_value()
@@ -273,7 +280,7 @@ fn decode_continuation_token(raw string) !QueryContinuationDto {
 	if raw.len == 0 {
 		return error('empty continuation token')
 	}
-	return json.decode(QueryContinuationDto, base64.decode_str(raw))
+	return json2.decode[QueryContinuationDto](base64.decode_str(raw))
 }
 
 fn validate_continuation_token_for_plan(token QueryContinuationDto, plan Plan) ! {
@@ -334,6 +341,7 @@ fn decode_query_cursor_value(raw string, filter Filter) !QueryValue {
 		.i64_ {
 			QueryValue.i64_value(raw.i64())
 		}
+		.f32_, .f64_ { QueryValue.f64_value(strconv.atof64(raw)!) }
 		.bytes_ {
 			if !raw.starts_with('hex:') {
 				return error('invalid bytes cursor value: ${raw}')
@@ -368,6 +376,7 @@ fn query_cursor_render_value(value QueryValue) string {
 		i64 {
 			stored.str()
 		}
+		f64 { stored.strsci(16) }
 		string {
 			stored
 		}
@@ -759,7 +768,23 @@ fn row_matches_filter_query(root_dir string, schema TableSchemaDef, row QueryRow
 	if !row.data.has(column.name) {
 		return false
 	}
+	if column.typ in [.f32_, .f64_] {
+		value := normalize_float_filter_query(filter.value, column.typ)!
+		second := normalize_float_filter_query(filter.second_value, column.typ)!
+		return value_matches_filter_query(row.data.get(column.name)!, Filter{
+			...filter
+			value: value
+			second_value: second
+		})
+	}
 	return value_matches_filter_query(row.data.get(column.name)!, filter)
+}
+
+fn normalize_float_filter_query(value QueryValue, typ ColumnType) !QueryValue {
+	if raw := value.as_f64() {
+		return QueryValue.f64_value(storage.TypedValueEncoder.normalize_float(raw, storage_column_type(typ))!)
+	}
+	return value
 }
 
 fn value_matches_filter_query(value QueryValue, filter Filter) bool {
@@ -926,7 +951,7 @@ fn validate_filter_for_schema(table TableSchemaDef, filter Filter) ! {
 			filter.has_second_value)!
 		match column.typ {
 			.string_, .bytes_, .enum_, .datetime_ {}
-			.i64_ {
+			.i64_, .f32_, .f64_ {
 				if filter.op == .prefix {
 					return error('query prefix filters require string-like column: ${filter.column_name}')
 				}

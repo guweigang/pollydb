@@ -1,7 +1,7 @@
 module storage
 
 import encoding.base64
-import json
+import json2
 import memory
 import rand
 
@@ -1049,7 +1049,7 @@ pub fn (mut database PersistentDatabase) save_scene_block(branch_name string, bl
 	}
 	row.set('time_start', block.time_start)
 	row.set('time_end', block.time_end)
-	row.set('atomic_memory_ids', json.encode(block.atomic_memory_ids))
+	row.set('atomic_memory_ids', json2.encode(block.atomic_memory_ids))
 	if block.metadata_json.len > 0 {
 		row.set('metadata_json', block.metadata_json)
 	} else {
@@ -1129,7 +1129,7 @@ fn decode_scene_block_row(row TypedSchemaRow) !memory.SceneBlock {
 	time_start := required_row_string(row, 'time_start')!
 	time_end := required_row_string(row, 'time_end')!
 	atomic_memory_ids_raw := required_row_string(row, 'atomic_memory_ids')!
-	atomic_memory_ids := json.decode([]string, atomic_memory_ids_raw) or { []string{} }
+	atomic_memory_ids := json2.decode[[]string](atomic_memory_ids_raw)! or { []string{} }
 	metadata_json := optional_row_string(row, 'metadata_json')
 	created_at := required_row_string(row, 'created_at')!
 	updated_at := required_row_string(row, 'updated_at')!
@@ -1417,7 +1417,7 @@ pub fn (mut database PersistentDatabase) scene_block_card_timeline(branch_name s
 		if atomic_ids_raw.len == 0 {
 			continue
 		}
-		card_ids := json.decode([]string, atomic_ids_raw) or { []string{} }
+		card_ids := json2.decode[[]string](atomic_ids_raw)! or { []string{} }
 		for pos, card_id in card_ids {
 			if card_id in seen_cards {
 				continue

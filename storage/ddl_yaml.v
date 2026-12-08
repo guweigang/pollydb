@@ -2,6 +2,7 @@ module storage
 
 import memory
 import os
+import strconv
 
 pub struct YamlDdlFile {
 pub mut:
@@ -29,6 +30,14 @@ pub mut:
 	enum_values                   []string
 	default_current_timestamp     bool
 	auto_update_current_timestamp bool
+	integer_bits                  int
+	character_width               int
+	fixed_characters              bool
+	sql_temporal_kind             string
+	sql_temporal_precision        int
+	sql_fixed_kind                string
+	sql_fixed_precision           int
+	sql_fixed_scale               int
 }
 
 pub struct YamlDdlIndex {
@@ -203,27 +212,39 @@ pub fn (table YamlDdlTable) to_typed_spec() !TypedTableSpec {
 fn (column YamlDdlColumn) to_column_def() !ColumnDef {
 	col_type := yaml_column_type(column.typ)!
 	aggregate := yaml_column_aggregate(column.aggregate)!
-	if aggregate == .sum {
+	base := if aggregate == .sum {
 		if col_type != .i64_ {
 			return error('sum aggregate only supports i64 columns: ${column.name}')
 		}
-		return ColumnDef.sum_i64(column.name, column.nullable)!
-	}
-	match col_type {
-		.enum_ {
-			return ColumnDef.enum_string(column.name, column.enum_values, column.nullable)!
-		}
-		.datetime_ {
-			if column.default_current_timestamp || column.auto_update_current_timestamp {
-				return ColumnDef.datetime_with_current_timestamp(column.name, column.nullable,
-					column.auto_update_current_timestamp)!
+		ColumnDef.sum_i64(column.name, column.nullable)!
+	} else {
+		match col_type {
+			.enum_ {
+				ColumnDef.enum_string(column.name, column.enum_values, column.nullable)!
 			}
-			return ColumnDef.datetime(column.name, column.nullable)!
-		}
-		else {
-			return ColumnDef.new(column.name, col_type, column.nullable)!
+			.datetime_ {
+				if column.default_current_timestamp || column.auto_update_current_timestamp {
+					ColumnDef.datetime_with_current_timestamp(column.name, column.nullable,
+						column.auto_update_current_timestamp)!
+				} else {
+					ColumnDef.datetime(column.name, column.nullable)!
+				}
+			}
+			else {
+				ColumnDef.new(column.name, col_type, column.nullable)!
+			}
 		}
 	}
+	if column.integer_bits !in [0, 16, 32] {
+		return error('invalid integer_bits for column ${column.name}')
+	}
+	width_column := base.with_widths(u8(column.integer_bits), column.character_width,
+		column.fixed_characters)!
+	kind := parse_sql_temporal_kind(column.sql_temporal_kind)!
+	temporal_column := width_column.with_sql_temporal(kind, column.sql_temporal_precision)!
+	fixed_kind := parse_sql_fixed_kind(column.sql_fixed_kind)!
+	return temporal_column.with_sql_fixed_point(fixed_kind, column.sql_fixed_precision,
+		column.sql_fixed_scale)
 }
 
 fn (index YamlDdlIndex) to_schema_index_def() !SchemaIndexDef {
@@ -270,7 +291,7 @@ fn (index YamlDdlIndex) to_schema_index_def() !SchemaIndexDef {
 			if index.plugin.len > 0 {
 				plugin = index.plugin
 			}
-			SchemaIndexDef.field_selector(index.name, index.column, plugin, index.selector,
+			SchemaIndexDef.from_field_selector(index.name, index.column, plugin, index.selector,
 				yaml_column_type(index.value_type)!, false)!
 		}
 		else {
@@ -446,6 +467,30 @@ fn parse_yaml_ddl_column(lines []string, start int) !(YamlDdlColumn, int) {
 			}
 			trimmed.starts_with('auto_update_current_timestamp:') {
 				column.auto_update_current_timestamp = yaml_parse_bool(yaml_after_colon(trimmed))!
+			}
+			trimmed.starts_with('integer_bits:') {
+				column.integer_bits = strconv.atoi(yaml_parse_string(yaml_after_colon(trimmed)))!
+			}
+			trimmed.starts_with('character_width:') {
+				column.character_width = strconv.atoi(yaml_parse_string(yaml_after_colon(trimmed)))!
+			}
+			trimmed.starts_with('fixed_characters:') {
+				column.fixed_characters = yaml_parse_bool(yaml_after_colon(trimmed))!
+			}
+			trimmed.starts_with('sql_temporal_kind:') {
+				column.sql_temporal_kind = yaml_parse_string(yaml_after_colon(trimmed))
+			}
+			trimmed.starts_with('sql_temporal_precision:') {
+				column.sql_temporal_precision = strconv.atoi(yaml_parse_string(yaml_after_colon(trimmed)))!
+			}
+			trimmed.starts_with('sql_fixed_kind:') {
+				column.sql_fixed_kind = yaml_parse_string(yaml_after_colon(trimmed))
+			}
+			trimmed.starts_with('sql_fixed_precision:') {
+				column.sql_fixed_precision = strconv.atoi(yaml_parse_string(yaml_after_colon(trimmed)))!
+			}
+			trimmed.starts_with('sql_fixed_scale:') {
+				column.sql_fixed_scale = strconv.atoi(yaml_parse_string(yaml_after_colon(trimmed)))!
 			}
 			else {
 				return error('unsupported column ddl field: ${trimmed}')
@@ -748,6 +793,8 @@ fn yaml_column_type(name string) !ColumnType {
 	return match name {
 		'bool' { .bool_ }
 		'i64', 'int', 'integer' { .i64_ }
+		'f32', 'real' { .f32_ }
+		'f64', 'double' { .f64_ }
 		'string', 'text' { .string_ }
 		'bytes' { .bytes_ }
 		'enum' { .enum_ }

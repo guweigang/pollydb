@@ -1,7 +1,12 @@
 module storage
 
+import vsql
+
 import time
-import x.json2
+import json2
+import encoding.binary
+import math
+import strconv
 
 pub enum ColumnType {
 	bool_
@@ -12,6 +17,8 @@ pub enum ColumnType {
 	json_
 	datetime_
 	markdown_
+	f32_
+	f64_
 }
 
 pub enum ColumnAggregate {
@@ -40,7 +47,7 @@ pub fn (ref MarkdownRef) is_zero() bool {
 	return ref.doc_root_id.len == 0 && ref.source_hash.len == 0 && ref.source_len == 0
 }
 
-pub type ColumnValue = MarkdownRef | NullValue | bool | i64 | string | []u8
+pub type ColumnValue = MarkdownRef | NullValue | bool | f64 | i64 | string | []u8
 
 pub struct JsonPathUpdate {
 pub:
@@ -58,9 +65,23 @@ pub:
 	enum_values                   []string
 	default_current_timestamp     bool
 	auto_update_current_timestamp bool
+	integer_bits                  u8
+	character_width               int
+	fixed_characters              bool
+	sql_temporal_kind             SqlTemporalKind
+	sql_temporal_precision        int
+	sql_fixed_kind                SqlFixedKind
+	sql_fixed_precision           int
+	sql_fixed_scale               int
+	sql_default                   SQLDefault
 }
 
 pub struct TableDef {
+	storage_id string
+	sql_schema string
+	sql_entity string
+	sql_layout SQLRowLayout
+	sql_column_aliases []string
 pub:
 	name        string
 	columns     []ColumnDef
@@ -73,6 +94,7 @@ mut:
 }
 
 pub struct TypedRowCodec {
+	sql_history_programs map[string]vsql.RowProgram
 pub:
 	table TableDef
 }
@@ -123,9 +145,16 @@ pub:
 	had_existing_row      bool
 }
 
+struct SQLKeyMove {
+	table_name string
+	old_key    []u8
+	new_key    []u8
+}
+
 pub struct TypedWriteSet {
 mut:
-	ops []TypedWriteOp
+	ops           []TypedWriteOp
+	sql_key_moves []SQLKeyMove
 }
 
 pub struct TypedTransaction {
@@ -433,6 +462,56 @@ pub fn ColumnDef.enum_string(name string, values []string, nullable bool) !Colum
 	}
 }
 
+// with_widths constrains the stored values without changing the row or index
+// encoding. A zero integer or character width retains the base type's range.
+pub fn (column ColumnDef) with_widths(integer_bits u8, character_width int, fixed_characters bool) !ColumnDef {
+	constrained := ColumnDef{
+		...column
+		integer_bits: integer_bits
+		character_width: character_width
+		fixed_characters: fixed_characters
+	}
+	constrained.validate_width_definition()!
+	return constrained
+}
+
+fn (column ColumnDef) validate_width_definition() ! {
+	if column.integer_bits != 0 && (column.typ != .i64_ || column.integer_bits !in [u8(16), 32]) {
+		return error('column ${column.name} requires an i64 type and a 16- or 32-bit integer width')
+	}
+	if column.character_width < 0 || column.character_width > 2147483647
+		|| (column.character_width != 0 && column.typ != .string_)
+		|| (column.fixed_characters && column.character_width == 0) {
+		return error('invalid character width for column ${column.name}')
+	}
+	column.validate_sql_temporal_definition()!
+	column.validate_sql_fixed_definition()!
+}
+
+fn validate_column_width(column ColumnDef, value ColumnValue) ! {
+	if column.sql_fixed_kind != .none && value is string {
+		column.validate_sql_fixed_value(value)!
+	}
+	if column.sql_temporal_kind != .none {
+		if value is string {
+			column.validate_sql_temporal_value(value)!
+		}
+	}
+	if column.integer_bits != 0 && value is i64 {
+		limit := i64(1) << (column.integer_bits - 1)
+		number := value as i64
+		if number < -limit || number >= limit {
+			return error_with_code('numeric value out of range for column ${column.name}', 22003)
+		}
+	}
+	if column.character_width != 0 && value is string {
+		length := (value as string).runes().len
+		if length > column.character_width || (column.fixed_characters && length != column.character_width) {
+			return error_with_code('invalid character length for column ${column.name}', 22001)
+		}
+	}
+}
+
 pub fn TableDef.new(name string, columns []ColumnDef, primary_key []string) !TableDef {
 	if name.len == 0 {
 		return error('table name cannot be empty')
@@ -442,6 +521,7 @@ pub fn TableDef.new(name string, columns []ColumnDef, primary_key []string) !Tab
 	}
 	mut seen := map[string]bool{}
 	for column in columns {
+		column.validate_width_definition()!
 		if column.name in seen {
 			return error('duplicate column: ${column.name}')
 		}
@@ -460,6 +540,14 @@ pub fn TableDef.new(name string, columns []ColumnDef, primary_key []string) !Tab
 		columns:     columns.clone()
 		primary_key: primary_key.clone()
 	}
+}
+
+// storage_name is the key namespace shared by rows, indexes, and aggregates.
+fn (def TableDef) storage_name() string {
+	if def.storage_id == '' {
+		return def.name
+	}
+	return '\x00' + def.storage_id
 }
 
 pub fn (def TableDef) has_column(name string) bool {
@@ -556,8 +644,15 @@ pub fn (row TypedRowData) clone() TypedRowData {
 }
 
 pub fn TypedRowCodec.new(table TableDef) TypedRowCodec {
+	mut programs := map[string]vsql.RowProgram{}
+	for slot, change in table.sql_layout.casts {
+		if change.expression != '' {
+			programs[slot] = change.compile_expression() or { continue }
+		}
+	}
 	return TypedRowCodec{
 		table: table
+		sql_history_programs: programs
 	}
 }
 
@@ -801,7 +896,9 @@ pub fn TypedTableSpec.new(table TableDef, indexes []SchemaIndexDef) !TypedTableS
 		if !table.has_column(index.column) {
 			return error('typed table spec index column not in table: ${index.column}')
 		}
-		if index.is_json_path() {
+		if index.is_composite() {
+			validate_sql_composite_index(table, index)!
+		} else if index.is_json_path() {
 			column := table.column(index.column)!
 			if column.typ != .json_ {
 				return error('typed table spec json-path index requires json column: ${index.column}')
@@ -844,7 +941,12 @@ pub fn (view TypedIndexedSchemaView) index_names() []string {
 }
 
 fn (spec TypedTableSpec) table_spec() !TableSpec {
-	return TableSpec.new(spec.table.name, RowCodec.new(spec.table.column_names())!, spec.indexes)
+	return TableSpec{
+		name: spec.name()
+		storage_name: spec.table.storage_name()
+		codec: RowCodec.new(spec.table.column_names())!
+		indexes: spec.indexes.clone()
+	}
 }
 
 pub fn TypedWriteSet.new() TypedWriteSet {
@@ -903,6 +1005,13 @@ pub fn (mut set TypedWriteSet) delete(table_name string, primary_key []u8) {
 	}
 }
 
+// Retain the correspondence between both physical keys of a SQL row update.
+pub fn (mut set TypedWriteSet) move_sql_row(table_name string, old_key []u8, new_key []u8, row TypedRowData) {
+	set.delete(table_name, old_key)
+	set.put(table_name, new_key, row)
+	set.sql_key_moves << SQLKeyMove{table_name, old_key.clone(), new_key.clone()}
+}
+
 pub fn (mut set TypedWriteSet) delete_many(table_name string, primary_keys [][]u8) {
 	mut sorted_primary_keys := primary_keys.clone()
 	sorted_primary_keys.sort(a.hex() < b.hex())
@@ -921,6 +1030,7 @@ pub fn (set TypedWriteSet) operations() []TypedWriteOp {
 
 pub fn (mut set TypedWriteSet) append(other TypedWriteSet) {
 	set.ops << other.ops
+	set.sql_key_moves << other.sql_key_moves
 }
 
 pub fn TypedTransaction.new(tree Tree) TypedTransaction {
@@ -961,7 +1071,7 @@ pub fn (mut tx TypedSplitTransaction) register_table(spec TypedTableSpec, tree T
 		return error('typed split table already registered: ${spec.name()}')
 	}
 	tx.specs[spec.name()] = spec
-	tx.tables[spec.name()] = SplitTableView.materialize_from_mixed_tree(tree, spec.table.name,
+	tx.tables[spec.name()] = SplitTableView.materialize_from_mixed_tree(tree, spec.table.storage_name(),
 		spec.index_names(), cfg)!
 }
 
@@ -979,7 +1089,7 @@ pub fn (tx TypedTransaction) split_backed(cfg ChunkConfig) !TypedSplitTransactio
 
 pub fn (tx TypedTransaction) indexed_view(name string) !TypedIndexedSchemaView {
 	spec := tx.specs[name] or { return error('typed table not registered: ${name}') }
-	split_storage := SplitTableView.from_mixed_tree(tx.tree, spec.table.name, spec.index_names())
+	split_storage := SplitTableView.from_mixed_tree(tx.tree, spec.table.storage_name(), spec.index_names())
 	schema := TypedSchemaView.new_with_split_storage(split_storage, TypedRowCodec.new(spec.table))
 	return TypedIndexedSchemaView.new_with_split_storage(schema, spec.indexes, split_storage)
 }
@@ -1042,7 +1152,7 @@ pub fn (tx TypedSplitTransaction) rows_tree(cfg ChunkConfig) !Tree {
 	for table_name in table_names {
 		split := tx.tables[table_name]
 		items << KVPair{
-			key:   typed_split_root_manifest_key(typed_split_rows_virtual_root_name(table_name))
+			key:   typed_split_root_manifest_key(typed_split_rows_virtual_root_name(split.name))
 			value: split.rows_tree.root.cid.bytes()
 		}
 		mut index_names := split.index_trees.keys()
@@ -1050,7 +1160,7 @@ pub fn (tx TypedSplitTransaction) rows_tree(cfg ChunkConfig) !Tree {
 		for index_name in index_names {
 			index_tree := split.index_trees[index_name]
 			items << KVPair{
-				key:   typed_split_root_manifest_key(typed_split_index_virtual_root_name(table_name,
+				key:   typed_split_root_manifest_key(typed_split_index_virtual_root_name(split.name,
 					index_name))
 				value: index_tree.root.cid.bytes()
 			}
@@ -1069,7 +1179,7 @@ pub fn (tx TypedSplitTransaction) split_virtual_roots(source_data_root_cid strin
 	for table_name in table_names {
 		split := tx.tables[table_name]
 		roots << VirtualRootRef{
-			name:                 typed_split_rows_virtual_root_name(table_name)
+			name:                 typed_split_rows_virtual_root_name(split.name)
 			root_cid:             split.rows_tree.root.cid
 			source_data_root_cid: source_data_root_cid
 			fresh:                true
@@ -1078,7 +1188,7 @@ pub fn (tx TypedSplitTransaction) split_virtual_roots(source_data_root_cid strin
 		index_names.sort()
 		for index_name in index_names {
 			roots << VirtualRootRef{
-				name:                 typed_split_index_virtual_root_name(table_name, index_name)
+				name:                 typed_split_index_virtual_root_name(split.name, index_name)
 				root_cid:             split.index_trees[index_name].root.cid
 				source_data_root_cid: source_data_root_cid
 				fresh:                true
@@ -1694,7 +1804,7 @@ pub fn (view TypedIndexedSchemaView) apply_write_ops(ops []TypedWriteOp, cfg Chu
 		}
 		regular_indexes << index
 		regular_index_columns << index.value_column(codec.table)!
-		regular_index_simple_lookup << (!index.is_json_path() && !index.is_field_selector()
+		regular_index_simple_lookup << (!index.is_composite() && !index.is_json_path() && !index.is_field_selector()
 			&& !index.is_fts())
 		index_view := split.index_view(index.name)!
 		prefix := index_view.entry_prefix()
@@ -1727,13 +1837,13 @@ pub fn (view TypedIndexedSchemaView) apply_write_ops(ops []TypedWriteOp, cfg Chu
 		old_row := if had_old { row_state[key_id] } else { TypedRowData.new() }
 		match op.delete {
 			false {
-				encoded_row := if detailed {
+				mut encoded_row := []u8{}
+				if detailed {
 					mut encode_sw := time.new_stopwatch()
-					row := codec.encode_without_validation(op.row)!
+					encoded_row = codec.encode_without_validation(op.row)!
 					ops_encode_ms += encode_sw.elapsed().milliseconds()
-					row
 				} else {
-					codec.encode_without_validation(op.row)!
+					encoded_row = codec.encode_without_validation(op.row)!
 				}
 				upsert_item(mut items, view.schema.table.key_for(op.primary_key), encoded_row)
 				if !had_old {
@@ -1952,7 +2062,7 @@ fn (view TypedIndexedSchemaView) apply_existing_put_overlay_rebuild(ops []TypedW
 		}
 		regular_indexes << index
 		regular_index_columns << index.value_column(codec.table) or { return none }
-		regular_index_simple_lookup << (!index.is_json_path() && !index.is_field_selector()
+		regular_index_simple_lookup << (!index.is_composite() && !index.is_json_path() && !index.is_field_selector()
 			&& !index.is_fts())
 		index_view := split.index_view(index.name) or { return none }
 		regular_index_prefixes << index_view.entry_prefix()
@@ -2013,13 +2123,13 @@ fn (view TypedIndexedSchemaView) apply_existing_put_overlay_rebuild(ops []TypedW
 		} else {
 			TypedRowData{}
 		}
-		encoded_row := if detailed {
+		mut encoded_row := []u8{}
+		if detailed {
 			mut encode_sw := time.new_stopwatch()
-			row := codec.encode_without_validation(op.row) or { return none }
+			encoded_row = codec.encode_without_validation(op.row) or { return none }
 			ops_encode_us += encode_sw.elapsed().microseconds()
-			row
 		} else {
-			codec.encode_without_validation(op.row) or { return none }
+			encoded_row = codec.encode_without_validation(op.row) or { return none }
 		}
 		overlay_values[row_key] = encoded_row
 		overlay_key_bytes[row_key] = build_table_row_key(table_row_prefix, op.primary_key)
@@ -2166,7 +2276,7 @@ fn (view TypedIndexedSchemaView) apply_small_write_ops_patch(ops []TypedWriteOp,
 		}
 		regular_indexes << index
 		regular_index_columns << index.value_column(codec.table) or { return none }
-		regular_index_simple_lookup << (!index.is_json_path() && !index.is_field_selector()
+		regular_index_simple_lookup << (!index.is_composite() && !index.is_json_path() && !index.is_field_selector()
 			&& !index.is_fts())
 		index_view := split.index_view(index.name) or { return none }
 		regular_index_prefixes << index_view.entry_prefix()
@@ -2229,13 +2339,13 @@ fn (view TypedIndexedSchemaView) apply_small_write_ops_patch(ops []TypedWriteOp,
 			}
 			continue
 		}
-		encoded_row := if detailed {
+		mut encoded_row := []u8{}
+		if detailed {
 			mut encode_sw := time.new_stopwatch()
-			row := codec.encode_without_validation(op.row) or { return none }
+			encoded_row = codec.encode_without_validation(op.row) or { return none }
 			ops_encode_us += encode_sw.elapsed().microseconds()
-			row
 		} else {
-			codec.encode_without_validation(op.row) or { return none }
+			encoded_row = codec.encode_without_validation(op.row) or { return none }
 		}
 		mutations << Mutation.put(view.schema.table.key_for(op.primary_key), encoded_row.clone())
 		mut index_sw := if detailed { time.new_stopwatch() } else { time.StopWatch{} }
@@ -2408,7 +2518,7 @@ pub fn (view TypedIndexedSchemaView) plan_write_spans(ops []TypedWriteOp) !Mutat
 		}
 		regular_indexes << index
 		regular_index_columns << index.value_column(codec.table)!
-		regular_index_simple_lookup << (!index.is_json_path() && !index.is_field_selector()
+		regular_index_simple_lookup << (!index.is_composite() && !index.is_json_path() && !index.is_field_selector()
 			&& !index.is_fts())
 		index_view := split.index_view(index.name)!
 		regular_index_prefixes << index_view.entry_prefix()
@@ -2607,7 +2717,7 @@ fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteO
 		}
 		regular_indexes << index
 		regular_index_columns << index.value_column(codec.table) or { return none }
-		regular_index_simple_lookup << (!index.is_json_path() && !index.is_field_selector()
+		regular_index_simple_lookup << (!index.is_composite() && !index.is_json_path() && !index.is_field_selector()
 			&& !index.is_fts())
 		index_view := split.index_view(index.name) or { return none }
 		regular_index_prefixes << index_view.entry_prefix()
@@ -2639,13 +2749,13 @@ fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteO
 		} else {
 			build_table_row_key(table_row_prefix, op.primary_key)
 		}
-		encoded_row := if detailed {
+		mut encoded_row := []u8{}
+		if detailed {
 			mut encode_sw := time.new_stopwatch()
-			row := codec.encode_without_validation(op.row) or { return none }
+			encoded_row = codec.encode_without_validation(op.row) or { return none }
 			ops_encode_us += encode_sw.elapsed().microseconds()
-			row
 		} else {
-			codec.encode_without_validation(op.row) or { return none }
+			encoded_row = codec.encode_without_validation(op.row) or { return none }
 		}
 		if new_row_items.len > 0
 			&& compare_key_bytes(new_row_items[new_row_items.len - 1].key, row_key) > 0 {
@@ -2865,7 +2975,7 @@ fn (view TypedIndexedSchemaView) apply_write_ops_with_map(ops []TypedWriteOp, it
 		}
 		regular_indexes << index
 		regular_index_columns << index.value_column(codec.table)!
-		regular_index_simple_lookup << (!index.is_json_path() && !index.is_field_selector()
+		regular_index_simple_lookup << (!index.is_composite() && !index.is_json_path() && !index.is_field_selector()
 			&& !index.is_fts())
 		index_view := split.index_view(index.name)!
 		prefix := index_view.entry_prefix()
@@ -2920,13 +3030,13 @@ fn (view TypedIndexedSchemaView) apply_write_ops_with_map(ops []TypedWriteOp, it
 		old_row := if had_old { cached.data } else { TypedRowData.new() }
 		match op.delete {
 			false {
-				encoded_row := if detailed {
+				mut encoded_row := []u8{}
+				if detailed {
 					mut encode_sw := time.new_stopwatch()
-					row := codec.encode_without_validation(op.row)!
+					encoded_row = codec.encode_without_validation(op.row)!
 					ops_encode_us += encode_sw.elapsed().microseconds()
-					row
 				} else {
-					codec.encode_without_validation(op.row)!
+					encoded_row = codec.encode_without_validation(op.row)!
 				}
 				if row_key !in item_map && row_key !in is_new_key {
 					row_key_bytes := build_table_row_key(table_row_prefix, op.primary_key)
@@ -3788,7 +3898,7 @@ fn apply_split_index_mutation_batch(base_tree Tree, table_name string, codec Typ
 
 fn is_fixed_width_column(column ColumnDef) bool {
 	return match column.typ {
-		.bool_, .i64_ { true }
+		.bool_, .i64_, .f32_, .f64_ { true }
 		.string_, .bytes_, .enum_, .json_, .datetime_, .markdown_ { false }
 	}
 }
@@ -3821,7 +3931,7 @@ fn rebuild_typed_indexes_for_tables(tree Tree, specs []TypedTableSpec, table_nam
 
 	for spec in target_specs {
 		for index in spec.indexes {
-			prefix := IndexView.new(Tree{}, spec.table.name, index.name).entry_prefix().bytestr()
+			prefix := IndexView.new(Tree{}, spec.table.storage_name(), index.name).entry_prefix().bytestr()
 			for key in item_map.keys() {
 				if key.starts_with(prefix) {
 					item_map.delete(key)
@@ -3832,7 +3942,7 @@ fn rebuild_typed_indexes_for_tables(tree Tree, specs []TypedTableSpec, table_nam
 
 	for spec in target_specs {
 		codec := TypedRowCodec.new(spec.table)
-		table_view := TableView.new(Tree{}, spec.table.name)
+		table_view := TableView.new(Tree{}, spec.table.storage_name())
 		row_prefix := table_view.row_prefix()
 		row_prefix_str := row_prefix.bytestr()
 		row_keys := item_map.keys().filter(it.starts_with(row_prefix_str))
@@ -3849,7 +3959,7 @@ fn rebuild_typed_indexes_for_tables(tree Tree, specs []TypedTableSpec, table_nam
 				}
 				column := index.value_column(spec.table)!
 				index_key := encode_index_value_without_validation(index_value, column)!
-				index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+				index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 				encoded_row := codec.encode(row)!
 				item_map[index_view.key_for(index_key, primary_key).bytestr()] = typed_index_stored_value(index,
 					codec, row, encoded_row)!
@@ -3877,7 +3987,7 @@ pub fn rebuild_typed_aggregates_for_specs(tree Tree, specs []TypedTableSpec, cfg
 			continue
 		}
 		codec := TypedRowCodec.new(spec.table)
-		mut cursor := TableView.new(next_tree, spec.table.name).raw_cursor([]u8{}, 0)!
+		mut cursor := TableView.new(next_tree, spec.table.storage_name()).raw_cursor([]u8{}, 0)!
 		mut sums := map[string]i64{}
 		mut bucket_sums := map[string][]i64{}
 		for column in sum_columns {
@@ -3902,13 +4012,13 @@ pub fn rebuild_typed_aggregates_for_specs(tree Tree, specs []TypedTableSpec, cfg
 		}
 		for column in sum_columns {
 			next_tree = next_tree.put(KVPair{
-				key:   encode_table_sum_aggregate_key(spec.table.name, column.name)
+				key:   encode_table_sum_aggregate_key(spec.table.storage_name(), column.name)
 				value: TypedValueEncoder.encode_value(sums[column.name] or { i64(0) }, .i64_)!
 			}, cfg)!
 			column_buckets := bucket_sums[column.name] or { []i64{len: 256, init: i64(0)} }
 			for bucket := 0; bucket < 256; bucket++ {
 				next_tree = next_tree.put(KVPair{
-					key:   encode_table_sum_bucket_key(spec.table.name, column.name, u8(bucket))
+					key:   encode_table_sum_bucket_key(spec.table.storage_name(), column.name, u8(bucket))
 					value: TypedValueEncoder.encode_value(column_buckets[bucket], .i64_)!
 				}, cfg)!
 			}
@@ -4278,6 +4388,9 @@ fn plan_mutation_key_spans(existing_keys []string, new_keys []string, deleted_ex
 }
 
 fn typed_index_value_lookup(row TypedRowData, index SchemaIndexDef, table TableDef) !(ColumnValue, bool) {
+	if index.is_composite() {
+		return index.composite_index_value(table, row)!, true
+	}
 	if index.is_fts() {
 		return error('fts indexes do not use typed tree value lookup: ${index.name}')
 	}
@@ -4371,10 +4484,10 @@ fn typed_aggregate_deltas_for_ops(view TypedIndexedSchemaView, spec TypedTableSp
 }
 
 fn current_typed_aggregate_sum(tree Tree, spec TypedTableSpec, column ColumnDef) !i64 {
-	aggregate_key := encode_table_sum_aggregate_key(spec.table.name, column.name)
+	aggregate_key := encode_table_sum_aggregate_key(spec.table.storage_name(), column.name)
 	item := tree.get(aggregate_key) or {
 		codec := TypedRowCodec.new(spec.table)
-		mut cursor := TableView.new(tree, spec.table.name).raw_cursor([]u8{}, 0)!
+		mut cursor := TableView.new(tree, spec.table.storage_name()).raw_cursor([]u8{}, 0)!
 		return cursor.sum_i64_column(codec, column.name)
 	}
 	value := TypedValueEncoder.decode_value(item.value, .i64_)!
@@ -4385,7 +4498,7 @@ fn current_typed_aggregate_sum(tree Tree, spec TypedTableSpec, column ColumnDef)
 }
 
 fn current_typed_aggregate_bucket_sum(tree Tree, spec TypedTableSpec, column ColumnDef, bucket u8) !i64 {
-	item := tree.get(encode_table_sum_bucket_key(spec.table.name, column.name, bucket)) or {
+	item := tree.get(encode_table_sum_bucket_key(spec.table.storage_name(), column.name, bucket)) or {
 		return i64(0)
 	}
 	value := TypedValueEncoder.decode_value(item.value, .i64_)!
@@ -4409,14 +4522,14 @@ fn apply_typed_aggregate_deltas(tree_before Tree, tree_after Tree, spec TypedTab
 		}
 		base_sum := current_typed_aggregate_sum(tree_before, spec, column)!
 		next_tree = next_tree.put(KVPair{
-			key:   encode_table_sum_aggregate_key(spec.table.name, column.name)
+			key:   encode_table_sum_aggregate_key(spec.table.storage_name(), column.name)
 			value: TypedValueEncoder.encode_value(base_sum + delta.total, .i64_)!
 		}, cfg)!
 		for bucket, bucket_delta in delta.bucket_deltas {
 			base_bucket_sum :=
 				current_typed_aggregate_bucket_sum(tree_before, spec, column, bucket)!
 			next_tree = next_tree.put(KVPair{
-				key:   encode_table_sum_bucket_key(spec.table.name, column.name, bucket)
+				key:   encode_table_sum_bucket_key(spec.table.storage_name(), column.name, bucket)
 				value: TypedValueEncoder.encode_value(base_bucket_sum + bucket_delta, .i64_)!
 			}, cfg)!
 		}
@@ -4451,7 +4564,7 @@ fn rebuild_typed_indexes_for_changed_rows(tree Tree, specs []TypedTableSpec, cha
 		changed_tables++
 		changed_row_count += changed.len
 		for index in spec.indexes {
-			index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+			index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 			prefix := index_view.entry_prefix()
 			for key, _ in item_map {
 				key_bytes := key.bytes()
@@ -4482,7 +4595,7 @@ fn rebuild_typed_indexes_for_changed_rows(tree Tree, specs []TypedTableSpec, cha
 			continue
 		}
 		codec := TypedRowCodec.new(spec.table)
-		table_view := TableView.new(Tree{}, spec.table.name)
+		table_view := TableView.new(Tree{}, spec.table.storage_name())
 		for _, primary_key in changed {
 			row_key := table_view.key_for(primary_key).bytestr()
 			if row_key !in item_map {
@@ -4500,7 +4613,7 @@ fn rebuild_typed_indexes_for_changed_rows(tree Tree, specs []TypedTableSpec, cha
 				}
 				column := index.value_column(spec.table)!
 				index_key := encode_index_value_without_validation(index_value, column)!
-				index_view := IndexView.new(Tree{}, spec.table.name, index.name)
+				index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
 				index_entry_key := index_view.key_for(index_key, primary_key)
 				stored_index_value := typed_index_stored_value(index, codec, row, encoded_row)!
 				item_map[index_entry_key.bytestr()] = stored_index_value
@@ -4555,12 +4668,15 @@ fn should_patch_reindex(item_count int, changed_rows int, mutation_count int) bo
 pub fn (codec TypedRowCodec) encode(row TypedRowData) ![]u8 {
 	for name, value in row.values {
 		column := codec.table.column(name)!
-		TypedValueEncoder.validate(column, value)!
+		validate_column_value_type(column, value)!
 	}
 	return codec.encode_without_validation(row)
 }
 
 fn (codec TypedRowCodec) encode_without_validation(row TypedRowData) ![]u8 {
+	if codec.table.sql_layout.slots.len > 0 {
+		return codec.encode_sql_layout_row(row, [])
+	}
 	mut total_len := 4 + (codec.table.columns.len * 5)
 	for column in codec.table.columns {
 		value := row.values[column.name] or { continue }
@@ -4590,6 +4706,7 @@ fn (codec TypedRowCodec) encode_without_validation(row TypedRowData) ![]u8 {
 			out.write_u32(0)
 			continue
 		}
+		validate_column_width(column, value)!
 		out.write_u8(1)
 		encoded_len := estimated_encoded_value_len(value, column.typ)
 		out.write_u32(u32(encoded_len))
@@ -4599,6 +4716,9 @@ fn (codec TypedRowCodec) encode_without_validation(row TypedRowData) ![]u8 {
 }
 
 fn (codec TypedRowCodec) encode_projected_without_validation(row TypedRowData, columns []string) ![]u8 {
+	if codec.table.sql_layout.slots.len > 0 {
+		return codec.encode_sql_layout_row(row, columns)
+	}
 	if columns.len == 0 {
 		return codec.encode_without_validation(row)
 	}
@@ -4668,7 +4788,7 @@ fn typed_index_may_change_for_columns(index SchemaIndexDef, changed_columns []st
 	if changed_columns.len == 0 {
 		return false
 	}
-	if index.column in changed_columns {
+	if index.column in changed_columns || index.key_columns.any(it in changed_columns) {
 		return true
 	}
 	if !index.stores_row {
@@ -4690,7 +4810,7 @@ fn estimated_encoded_value_len(value ColumnValue, typ ColumnType) int {
 		.bool_ {
 			1
 		}
-		.i64_ {
+		.i64_, .f32_, .f64_ {
 			8
 		}
 		.string_, .enum_, .json_, .datetime_ {
@@ -4729,6 +4849,12 @@ fn write_encoded_value(mut out ByteWriter, value ColumnValue, typ ColumnType) ! 
 				return
 			}
 		}
+		.f32_, .f64_ {
+			if value is f64 {
+				out.write_u64(sortable_float_bits(value, typ)!)
+				return
+			}
+		}
 		.string_, .enum_, .json_, .datetime_ {
 			if value is string {
 				out.write_bytes(value.bytes())
@@ -4763,6 +4889,9 @@ fn write_encoded_value(mut out ByteWriter, value ColumnValue, typ ColumnType) ! 
 }
 
 pub fn (codec TypedRowCodec) decode(data []u8) !TypedRowData {
+	if codec.table.sql_layout.slots.len > 0 {
+		return codec.decode_sql_layout_row(data, [])
+	}
 	if data.len < 4 {
 		return error('typed row payload too short')
 	}
@@ -4801,6 +4930,9 @@ pub fn (codec TypedRowCodec) decode(data []u8) !TypedRowData {
 }
 
 pub fn (codec TypedRowCodec) decode_projected(data []u8, columns []string) !TypedRowData {
+	if codec.table.sql_layout.slots.len > 0 {
+		return codec.decode_sql_layout_row(data, columns)
+	}
 	if columns.len == 0 {
 		return codec.decode(data)
 	}
@@ -4854,6 +4986,14 @@ pub fn (codec TypedRowCodec) decode_projected(data []u8, columns []string) !Type
 }
 
 pub fn (codec TypedRowCodec) decode_i64_column(data []u8, name string) !i64 {
+	if codec.table.sql_layout.slots.len > 0 {
+		value := codec.decode_sql_layout_row(data, [name])!.get(name)!
+		return match value {
+			i64 { value }
+			NullValue { error('column ${name} is null') }
+			else { error('column ${name} is not i64') }
+		}
+	}
 	column := codec.table.column(name)!
 	if column.typ != .i64_ {
 		return error('column ${name} is not i64')
@@ -4899,6 +5039,11 @@ pub fn (codec TypedRowCodec) decode_i64_column(data []u8, name string) !i64 {
 }
 
 pub fn TypedValueEncoder.validate(column ColumnDef, value ColumnValue) ! {
+	validate_column_value_type(column, value)!
+	validate_column_width(column, value)!
+}
+
+fn validate_column_value_type(column ColumnDef, value ColumnValue) ! {
 	if value is NullValue {
 		if !column.nullable {
 			return error('column is not nullable: ${column.name}')
@@ -4915,6 +5060,12 @@ pub fn TypedValueEncoder.validate(column ColumnDef, value ColumnValue) ! {
 			if value !is i64 {
 				return error('column ${column.name} expects i64')
 			}
+		}
+		.f32_, .f64_ {
+			if value !is f64 {
+				return error('column ${column.name} expects a floating-point value')
+			}
+			_ = sortable_float_bits(value, column.typ)!
 		}
 		.string_ {
 			if value !is string {
@@ -4974,6 +5125,24 @@ pub fn TypedValueEncoder.validate(column ColumnDef, value ColumnValue) ! {
 	}
 }
 
+pub fn parse_float_column_value(column ColumnDef, raw string) !f64 {
+	return TypedValueEncoder.normalize_float(strconv.atof64(raw)!, column.typ)
+}
+
+pub fn TypedValueEncoder.normalize_float(value f64, typ ColumnType) !f64 {
+	canonical := if typ == .f32_ { f64(f32(value)) } else { value }
+	if math.is_nan(canonical) || math.is_inf(canonical, 0) {
+		return error('floating-point value is out of range for ${typ}')
+	}
+	return if canonical == 0.0 { f64(0.0) } else { canonical }
+}
+
+fn sortable_float_bits(value f64, typ ColumnType) !u64 {
+	bits := math.f64_bits(TypedValueEncoder.normalize_float(value, typ)!)
+	sign := u64(0x8000000000000000)
+	return if bits & sign != 0 { ~bits } else { bits ^ sign }
+}
+
 pub fn TypedValueEncoder.encode_value(value ColumnValue, typ ColumnType) ![]u8 {
 	match typ {
 		.bool_ {
@@ -4990,6 +5159,13 @@ pub fn TypedValueEncoder.encode_value(value ColumnValue, typ ColumnType) ![]u8 {
 					out[idx] = u8(sortable & 0xff)
 					sortable >>= 8
 				}
+				return out
+			}
+		}
+		.f32_, .f64_ {
+			if value is f64 {
+				mut out := []u8{len: 8}
+				binary.big_endian_put_u64(mut out, sortable_float_bits(value, typ)!)
 				return out
 			}
 		}
@@ -5040,6 +5216,19 @@ pub fn TypedValueEncoder.decode_value(data []u8, typ ColumnType) !ColumnValue {
 			}
 			return ColumnValue(i64(sortable ^ u64(0x8000000000000000)))
 		}
+		.f32_, .f64_ {
+			if data.len != 8 {
+				return error('floating-point payload must be 8 bytes')
+			}
+			sortable := binary.big_endian_u64(data)
+			sign := u64(0x8000000000000000)
+			bits := if sortable & sign != 0 { sortable ^ sign } else { ~sortable }
+			value := math.f64_from_bits(bits)
+			if sortable_float_bits(value, typ)! != sortable {
+				return error('noncanonical floating-point payload')
+			}
+			return ColumnValue(value)
+		}
 		.string_ {
 			return ColumnValue(data.bytestr())
 		}
@@ -5064,7 +5253,7 @@ pub fn TypedValueEncoder.encode_index_value(value ColumnValue, column ColumnDef)
 		}
 		return [u8(0)]
 	}
-	TypedValueEncoder.validate(column, value)!
+	validate_column_value_type(column, value)!
 	return encode_index_value_without_validation(value, column)
 }
 
@@ -5098,6 +5287,7 @@ fn encode_index_value_without_validation(value ColumnValue, column ColumnDef) ![
 				]
 			}
 		}
+		.f32_, .f64_ {}
 		.string_, .enum_, .json_, .datetime_ {
 			if value is string {
 				mut out := []u8{cap: value.len + 1}
@@ -5154,7 +5344,7 @@ pub fn TypedValueEncoder.encode_index_prefix(value ColumnValue, column ColumnDef
 	if value is NullValue {
 		return error('index prefix scans do not support null prefixes')
 	}
-	TypedValueEncoder.validate(column, value)!
+	validate_column_value_type(column, value)!
 	mut out := []u8{cap: 1}
 	out << u8(1)
 	match value {
@@ -5178,6 +5368,7 @@ fn clone_column_value(value ColumnValue) ColumnValue {
 		NullValue { NullValue{} }
 		bool { value }
 		i64 { value }
+		f64 { value }
 		string { value }
 		[]u8 { value.clone() }
 	}
@@ -5189,6 +5380,7 @@ fn column_values_equal(left ColumnValue, right ColumnValue) bool {
 		NullValue { right is NullValue }
 		bool { right is bool && left == right }
 		i64 { right is i64 && left == right }
+		f64 { right is f64 && left == right }
 		string { right is string && left == right }
 		[]u8 { right is []u8 && left == right }
 	}
