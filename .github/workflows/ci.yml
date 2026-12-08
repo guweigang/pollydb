@@ -195,6 +195,15 @@ jobs:
           rustup default stable
           cargo --version
 
+      - name: Select the MSVC linker for Cargo (Windows)
+        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
+        shell: pwsh
+        run: |
+          # Git Bash also ships a link.exe, which is a different program.
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $linker)) { throw "MSVC linker not found: $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+
       - name: Show toolchain versions
         shell: bash
         run: |
