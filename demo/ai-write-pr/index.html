@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PollyDB · AI 写入 PR</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="placeholderBanner" class="banner hidden">
+    当前是预览数据（非引擎输出）。运行 <code>v run ./cmd/ai_pr_demo</code> 用真实 pollydb 重新生成。
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">⬡</span>
+      <div>
+        <div class="brand-title" id="demoTitle">PollyDB · AI 写入 PR</div>
+        <div class="brand-sub" id="demoTagline">Agent 写数据，人来 review。</div>
+      </div>
+    </div>
+    <nav class="stepper" id="stepper"></nav>
+    <div class="controls">
+      <button id="prevBtn" class="btn ghost">← 上一幕</button>
+      <button id="nextBtn" class="btn">下一幕 →</button>
+      <button id="playBtn" class="btn accent">▶ 自动演示</button>
+    </div>
+  </header>
+
+  <section class="act-intro">
+    <div class="act-num" id="actNum">①</div>
+    <div class="act-text">
+      <h1 id="actTitle"></h1>
+      <p id="actNarration"></p>
+    </div>
+    <div class="takeaway" id="actTakeaway"></div>
+  </section>
+
+  <section class="pr-bar" id="prBar"></section>
+
+  <main class="layout">
+    <aside class="panel graph-panel">
+      <div class="panel-title">Commit Graph</div>
+      <div id="graph"></div>
+    </aside>
+
+    <section class="panel diff-panel">
+      <div class="panel-title">
+        <span>contracts · 字段级 diff</span>
+        <span class="legend">
+          <span class="chip ai">AI 写入</span>
+          <span class="chip human">人工</span>
+          <span class="chip block">策略拦截</span>
+        </span>
+      </div>
+      <div id="diffTable" role="region" tabindex="0" aria-label="合同字段改动"></div>
+      <div id="conflictPanel"></div>
+    </section>
+
+    <aside class="panel evidence-panel">
+      <div class="panel-title">证据与溯源</div>
+      <div id="evidence"><div class="muted">点击表格里的字段查看来源。</div></div>
+    </aside>
+  </main>
+
+  <section class="terminal">
+    <div class="terminal-head"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span>pollydb shell</span></div>
+    <pre id="terminal"></pre>
+  </section>
+
+  <script src="demo-data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

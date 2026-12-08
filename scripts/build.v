@@ -6,6 +6,7 @@ const cli_sources = {
 	'polly':      'cmd/polly'
 	'agentview':  'cmd/agentview_cli'
 	'pollyd':     'cmd/pollyd'
+	'ai_pr_demo': 'cmd/ai_pr_demo'
 }
 const test_paths = [
 	'storage/',
@@ -20,7 +21,7 @@ const test_paths = [
 	'vsql/scan_test.v',
 	'cmd/',
 ]
-const usage = 'Usage: v run scripts/build.v <build|test|polly|agentview|pollyd> [V build flags]'
+const usage = 'Usage: v run scripts/build.v <build|test|polly|agentview|pollyd|ai_pr_demo> [V build flags]'
 
 fn main() {
 	if os.args.len < 2 || os.args[1] == '--help' {
