@@ -12,6 +12,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import zipfile
 
 
 def output(*args):
@@ -177,6 +178,19 @@ def smoke_test(extracted, suffix, pg_config):
     print(f"Extracted binaries passed smoke tests: {extracted.name}", flush=True)
 
 
+def make_archive(output_dir, work, package, suffix):
+    base = output_dir.resolve() / package
+    if not suffix:
+        return shutil.make_archive(str(base), "gztar", work, package)
+    archive = Path(f"{base}.zip")
+    # Cargo registry sources can carry Unix epoch timestamps, before ZIP's minimum date.
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as output_zip:
+        for item in sorted((work / package).rglob("*")):
+            if item.is_file():
+                output_zip.write(item, item.relative_to(work))
+    return archive
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
@@ -221,8 +235,7 @@ def main():
             "These binaries use the default build without optional USearch acceleration.\n",
             encoding="utf-8",
         )
-        archive = shutil.make_archive(str(args.output.resolve() / package),
-                                      "zip" if suffix else "gztar", work, package)
+        archive = make_archive(args.output, work, package, suffix)
         extraction = work / "extracted"
         shutil.unpack_archive(archive, extraction)
         smoke_test(extraction / package, suffix, args.pg_config)
