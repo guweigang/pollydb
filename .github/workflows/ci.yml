@@ -237,4 +237,4 @@ jobs:
           $env:VTMP = 'D:\vtmp'
           New-Item -ItemType Directory -Force $env:VTMP | Out-Null
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
-          v -cc clang-cl -cflags "-llegacy_stdio_definitions" -d usearch -stats agentview/agentview_test.v
+          v -cc msvc -d usearch -stats agentview/agentview_test.v

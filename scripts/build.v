@@ -85,12 +85,20 @@ fn build_cli(target string, flags []string) ! {
 }
 
 fn native_compiler_flags(flags []string) []string {
-	if '-cc' in flags {
-		return flags.clone()
+	mut selected := flags.clone()
+	mut compiler := if os.user_os() == 'windows' { 'clang-cl' } else { 'cc' }
+	index := flags.index('-cc')
+	if index < 0 {
+		selected.prepend(['-cc', compiler])
+	} else if index + 1 < flags.len {
+		compiler = os.file_name(flags[index + 1])
 	}
-	compiler := if os.user_os() == 'windows' { 'clang-cl' } else { 'cc' }
-	mut selected := ['-cc', compiler]
-	selected << flags
+	if os.user_os() == 'windows' && compiler.to_lower() in ['clang-cl', 'clang-cl.exe'] {
+		// Vmarkdown's C callback differs only in const qualification.
+		header := os.quoted_path(os.join_path(@VMODROOT, 'scripts', 'windows_clang_compat.h'))
+		selected << ['-cflags',
+			'-include ${header} /clang:-Wno-error=incompatible-function-pointer-types']
+	}
 	return selected
 }
 
