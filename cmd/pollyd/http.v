@@ -1,0 +1,81 @@
+module main
+
+import net
+import net.http
+import net.urllib
+import pollymeta
+import storage
+
+struct RepositoryEndpoint {
+	root_dir       string
+	default_branch string
+}
+
+struct RepositoryHttpHandler {
+	root_dir       string
+	default_branch string
+	repositories   map[string]RepositoryEndpoint
+	registry       ?pollymeta.Registry
+}
+
+fn (handler RepositoryHttpHandler) handle(req http.Request) http.Response {
+	if handler.repositories.len > 0 || handler.registry != none {
+		path := req.url.all_before('?')
+		if req.method == .get && path == '/health' {
+			return http.new_response(status: .ok, body: '{"status":"ok"}')
+		}
+		parts := path.split('/')
+		if parts.len >= 4 && parts[1] == 'repos' {
+			if name := urllib.path_unescape(parts[3]) {
+				endpoint, found := handler.repository_endpoint(name) or {
+					return http.new_response(
+						status: .service_unavailable
+						body:   '{"message":"Meta unavailable"}'
+					)
+				}
+				if found {
+					return storage.handle_mounted_github_repository_request(endpoint.root_dir,
+						endpoint.default_branch, name, req)
+				}
+			}
+		}
+		mut response := http.new_response(status: .not_found, body: '{"message":"Not Found"}')
+		response.header = http.new_header(key: .content_type, value: 'application/json')
+		return response
+	}
+	if req.url.starts_with('/repos/') {
+		return storage.handle_github_repository_request(handler.root_dir, handler.default_branch, req)
+	}
+	return storage.handle_pollylink_sidecar_request(handler.root_dir, handler.default_branch, req)
+}
+
+fn (handler RepositoryHttpHandler) repository_endpoint(name string) !(RepositoryEndpoint, bool) {
+	if registry := handler.registry {
+		databases := registry.connectable_databases()!
+		entry := databases[name] or { return RepositoryEndpoint{}, false }
+		if entry.engine != 'pollytree' {
+			return RepositoryEndpoint{}, false
+		}
+		return RepositoryEndpoint{
+			root_dir:       entry.location
+			default_branch: detect_default_branch(entry.location)
+		}, true
+	}
+	endpoint := handler.repositories[name] or { return RepositoryEndpoint{}, false }
+	return endpoint, true
+}
+
+fn start_repository_http(root_dir string, default_branch string, addr string) ! {
+	start_http(RepositoryHttpHandler{ root_dir: root_dir, default_branch: default_branch }, addr)!
+}
+
+fn start_http(handler RepositoryHttpHandler, addr string) ! {
+	listener := net.listen_tcp(.ip, addr) or {
+		return error('PollyLink HTTP listen failed on ${addr}: ${err}')
+	}
+	mut server := &http.Server{
+		listener: listener
+		handler:  handler
+	}
+	spawn server.listen_and_serve()
+}

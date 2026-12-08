@@ -1,13 +1,15 @@
 module main
 
 import agentview
-import json
+import json2
 import os
 import memory
 import memorydb
 import pollylink
+import pollysql
 import query as queryapi
 import storage
+import strconv
 import term
 
 struct PollyDbCli {
@@ -215,6 +217,35 @@ fn PollyDbCli.new(args []string) PollyDbCli {
 
 fn cli_repository_metadata_path(root_dir string) string {
 	return os.join_path(root_dir, '.pollydb', 'repo.meta')
+}
+
+fn cli_head_path(root_dir string) string {
+	return os.join_path(root_dir, '.pollydb', 'HEAD')
+}
+
+fn cli_get_current_branch(root_dir string, fallback string) string {
+	head_path := cli_head_path(root_dir)
+	if os.exists(head_path) {
+		content := os.read_file(head_path) or { return fallback }
+		trimmed := content.trim_space()
+		if trimmed.len > 0 {
+			return trimmed
+		}
+	}
+	return fallback
+}
+
+fn cli_set_current_branch(root_dir string, branch string) ! {
+	layout_dir := cli_repository_layout_dir(root_dir)
+	if !os.is_dir(layout_dir) {
+		os.mkdir_all(layout_dir) or {
+			return error('failed to create .pollydb dir: ${err.msg()}')
+		}
+	}
+	head_path := cli_head_path(root_dir)
+	os.write_file(head_path, branch + '\n') or {
+		return error('failed to write current branch to .pollydb/HEAD: ${err.msg()}')
+	}
 }
 
 fn cli_repository_layout_dir(root_dir string) string {
@@ -658,82 +689,138 @@ fn cli_render_merge_report(report storage.RootHashMergeReport) string {
 
 fn (cli PollyDbCli) usage() string {
 	return 'Usage:
-  pollydb init [root_dir] [branch]
-  pollydb checkpoint [root_dir] [branch] [mode]
-  pollydb refresh-index-snapshots [root_dir] [branch]
-  pollydb sync-push [root_dir] [branch] <peer_root_dir> [peer_branch] [policy]
-  pollydb sync-pull [root_dir] [branch] <peer_root_dir> [peer_branch] [policy]
-  pollydb recommend-sync-policy [root_dir] [branch] <peer_root_dir> [peer_branch] [simulated_rtt_ms]
-  pollydb sync-push-sidecar [root_dir] [branch] <sidecar_url> [target_branch] [policy]
-  pollydb sync-pull-sidecar [root_dir] [branch] <sidecar_url> [source_branch] [policy]
-  pollydb sidecar-repos <sidecar_url>
-  pollydb sidecar-repo-summaries <sidecar_url> [limit]
-  pollydb sidecar-global-activity <sidecar_url> [limit]
-  pollydb sidecar-open-repo <sidecar_url> <repo_name> [default_branch]
-  pollydb sidecar-governance-status <sidecar_url>
-  pollydb sidecar-branches <sidecar_url> [repo_name]
-  pollydb sidecar-branch-status <sidecar_url> [repo_name] <branch>
-  pollydb sidecar-init-governance <storage_root> <actor> <token>
-  pollydb sidecar-grant-repo <storage_root> <repo_name> <actor> <role>
-  pollydb sidecar-set-repo-policy <storage_root> <repo_name> <allow_push_to_default> <require_auto_merge> [default_sync_policy]
-  pollydb sidecar-set-branch-policy <storage_root> <repo_name> <branch_name> <allow_push> <require_auto_merge> [default_sync_policy]
-  pollydb sidecar-set-rate-limit <storage_root> <requests_per_minute>
-  pollydb sidecar-audit-log <storage_root> [limit]
-  pollydb sidecar-repo-activity <sidecar_url> [repo_name] [limit]
-  pollydb sidecar-branch-activity <sidecar_url> [repo_name] <branch>
-  pollydb sidecar-branch-log <sidecar_url> [repo_name] <branch> [limit]
-  pollydb status [root_dir] [branch]
-  pollydb inspect [root_dir] [branch]
-  pollydb branches [root_dir] [branch]
-  pollydb create-branch [root_dir] <new_branch> [from_branch]
-  pollydb checkout [root_dir] [branch]
-  pollydb show-branch [root_dir] [branch]
-  pollydb log [root_dir] [branch] [limit]
-  pollydb merge-base [root_dir] <left_branch> <right_branch>
-  pollydb merge-preview [root_dir] <ours_branch> <theirs_branch>
-  pollydb merge-report [root_dir] <ours_branch> <theirs_branch> [conflict_limit]
-  pollydb merge-branch [root_dir] <ours_branch> <theirs_branch> [strategy]
-  pollydb tables [root_dir] [branch]
-  pollydb describe-table [root_dir] [branch] <table_name>
-  pollydb export-catalog [root_dir] [branch]
-  pollydb register-table [root_dir] [branch] <table_name> <primary_key_csv> <columns_csv> [indexes_csv]
-  pollydb create-table [root_dir] [branch] <table_name> <primary_key_csv> <columns_csv> [indexes_csv]
-  pollydb preview-schema-update [root_dir] [branch] <ddl_path> [tables_csv]
-  pollydb plan-schema-update [root_dir] [branch] <ddl_path> [tables_csv]
-  pollydb rebuild-indexes [root_dir] [branch] [tables_csv]
-  pollydb projectors [root_dir] [branch]
-  pollydb register-aggregate-projection [root_dir] [branch] <name> <table_name> <column_name> [json_path] [priority] [cost_hint]
-  pollydb refresh-aggregate-projections [root_dir] [branch] [policy] [limit]
-  pollydb put-row [root_dir] [branch] <table_name> <primary_key> <field_values_csv>
-  pollydb set-json-path [root_dir] [branch] <table_name> <primary_key> <json_column> <json_path> <value_type> <value>
-  pollydb null-json-path [root_dir] [branch] <table_name> <primary_key> <json_column> <json_path>
-  pollydb delete-json-path [root_dir] [branch] <table_name> <primary_key> <json_column> <json_path>
-  pollydb patch-json-paths [root_dir] [branch] <table_name> <primary_key> <json_column> <updates_csv>
-  pollydb get-row [root_dir] [branch] <table_name> <primary_key>
-  pollydb delete-row [root_dir] [branch] <table_name> <primary_key>
-  pollydb count-rows [root_dir] [branch] <table_name>
-  pollydb count-rows-range [root_dir] [branch] <table_name> <start_primary_key> <end_primary_key>
-  pollydb sum-column [root_dir] [branch] <table_name> <column_name>
-  pollydb sum-column-range [root_dir] [branch] <table_name> <column_name> <start_primary_key> <end_primary_key>
-  pollydb scan-table [root_dir] [branch] <table_name> [limit]
-  pollydb lookup-index [root_dir] [branch] <table_name> <index_name> <value> [limit]
-  pollydb scan-index-between [root_dir] [branch] <table_name> <index_name> <start_value> <end_value> [limit]
-  pollydb scan-index-after [root_dir] [branch] <table_name> <index_name> <value> [limit]
-  pollydb scan-index-before [root_dir] [branch] <table_name> <index_name> <value> [limit]
-  pollydb scan-index [root_dir] [branch] <table_name> <index_name> <value> [start_primary_key] [limit]
-  pollydb prefix-index [root_dir] [branch] <table_name> <index_name> <prefix> [limit]
-  pollydb prefix-index-projected [root_dir] [branch] <table_name> <index_name> <prefix> <columns_csv> [limit]
-  pollydb query-fts-preview [root_dir] [branch] <table_name> <column_name> <scope> <kind> <terms_csv> [select_columns_csv] [limit]
-  pollydb query-fts [root_dir] [branch] <table_name> <column_name> <scope> <kind> <terms_csv> [select_columns_csv] [limit]
-  pollydb distill-agentview-memory [root_dir] [branch] [max_jobs] [neighbor_limit] [min_evidence] [recent_sessions] [candidate_limit] [candidate_offset]
-  pollydb extract-agentview-memory [root_dir] [branch] <query_text> [seed_limit] [neighbor_limit] [reflection_limit]
+  # Git-like Porcelain Commands
+  polly sql [--engine pollytree] [root_dir] [branch] <sql>
+  polly sql --engine file <path> [<sql>]
+  polly sql --engine memory [<sql>]
+  polly init [--engine pollytree] [root_dir] [branch]
+  polly init --engine file <path>
+  polly init --engine memory [<sql>]
+  polly meta [path|list|history <database_id>]
+  polly status [root_dir]
+  polly log [root_dir] [branch]
+  polly show [commit|branch]
+  polly branch [create <name> [from]]
+  polly switch <branch> (or switch -b <new_branch>)
+  polly checkout <branch>
+  polly merge <branch>
+
+  polly schema validate <ddl_path>
+  polly schema describe [ddl_path]
+  polly schema plan <ddl_path>
+  polly schema apply <ddl_path>
+  polly schema rebuild-indexes
+
+  polly table list
+  polly table show <table>
+  polly table create <table> <pk> <columns>
+
+  polly row put <table> <pk> <fields>
+  polly row get <table> <pk>
+  polly row delete <table> <pk>
+  polly row scan <table> [limit]
+
+  polly query index <table> <index> <val>
+  polly query prefix <table> <index> <prefix>
+  polly query fts <table> <column> <query>
+  polly query count <table>
+  polly query sum <table> <column>
+
+  polly json set <table> <pk> <col> <path> <type> <val>
+  polly json null <table> <pk> <col> <path>
+  polly json delete <table> <pk> <col> <path>
+  polly json patch <table> <pk> <col> <updates>
+
+  polly projector list
+  polly projector add <name> <table> <column>
+  polly projector refresh
+
+  polly sync push <peer_root>
+  polly sync pull <peer_root>
+  polly sync recommend <peer_root>
+
+  polly remote repos <sidecar_url>
+  polly remote open <sidecar_url> <repo>
+  polly remote branches <sidecar_url> [repo]
+  polly remote log <sidecar_url> [repo] [branch]
+
+  # Engine & Legacy Direct Commands
+  polly init [root_dir] [branch]
+  polly checkpoint [root_dir] [branch] [mode]
+  polly refresh-index-snapshots [root_dir] [branch]
+  polly sync-push [root_dir] [branch] <peer_root_dir> [peer_branch] [policy]
+  polly sync-pull [root_dir] [branch] <peer_root_dir> [peer_branch] [policy]
+  polly recommend-sync-policy [root_dir] [branch] <peer_root_dir> [peer_branch] [simulated_rtt_ms]
+  polly sync-push-sidecar [root_dir] [branch] <sidecar_url> [target_branch] [policy]
+  polly sync-pull-sidecar [root_dir] [branch] <sidecar_url> [source_branch] [policy]
+  polly sidecar-repos <sidecar_url>
+  polly sidecar-repo-summaries <sidecar_url> [limit]
+  polly sidecar-global-activity <sidecar_url> [limit]
+  polly sidecar-open-repo <sidecar_url> <repo_name> [default_branch]
+  polly sidecar-governance-status <sidecar_url>
+  polly sidecar-branches <sidecar_url> [repo_name]
+  polly sidecar-branch-status <sidecar_url> [repo_name] <branch>
+  polly sidecar-init-governance <storage_root> <actor> <token>
+  polly sidecar-grant-repo <storage_root> <repo_name> <actor> <role>
+  polly sidecar-set-repo-policy <storage_root> <repo_name> <allow_push_to_default> <require_auto_merge> [default_sync_policy]
+  polly sidecar-set-branch-policy <storage_root> <repo_name> <branch_name> <allow_push> <require_auto_merge> [default_sync_policy]
+  polly sidecar-set-rate-limit <storage_root> <requests_per_minute>
+  polly sidecar-audit-log <storage_root> [limit]
+  polly sidecar-repo-activity <sidecar_url> [repo_name] [limit]
+  polly sidecar-branch-activity <sidecar_url> [repo_name] <branch>
+  polly sidecar-branch-log <sidecar_url> [repo_name] <branch> [limit]
+  polly status [root_dir] [branch]
+  polly inspect [root_dir] [branch]
+  polly branches [root_dir] [branch]
+  polly create-branch [root_dir] <new_branch> [from_branch]
+  polly checkout [root_dir] [branch]
+  polly show-branch [root_dir] [branch]
+  polly log [root_dir] [branch] [limit]
+  polly merge-base [root_dir] <left_branch> <right_branch>
+  polly merge-preview [root_dir] <ours_branch> <theirs_branch>
+  polly merge-report [root_dir] <ours_branch> <theirs_branch> [conflict_limit]
+  polly merge-branch [root_dir] <ours_branch> <theirs_branch> [strategy]
+  polly tables [root_dir] [branch]
+  polly describe-table [root_dir] [branch] <table_name>
+  polly export-catalog [root_dir] [branch]
+  polly register-table [root_dir] [branch] <table_name> <primary_key_csv> <columns_csv> [indexes_csv]
+  polly create-table [root_dir] [branch] <table_name> <primary_key_csv> <columns_csv> [indexes_csv]
+  polly preview-schema-update [root_dir] [branch] <ddl_path> [tables_csv]
+  polly plan-schema-update [root_dir] [branch] <ddl_path> [tables_csv]
+  polly rebuild-indexes [root_dir] [branch] [tables_csv]
+  polly projectors [root_dir] [branch]
+  polly register-aggregate-projection [root_dir] [branch] <name> <table_name> <column_name> [json_path] [priority] [cost_hint]
+  polly refresh-aggregate-projections [root_dir] [branch] [policy] [limit]
+  polly put-row [root_dir] [branch] <table_name> <primary_key> <field_values_csv>
+  polly set-json-path [root_dir] [branch] <table_name> <primary_key> <json_column> <json_path> <value_type> <value>
+  polly null-json-path [root_dir] [branch] <table_name> <primary_key> <json_column> <json_path>
+  polly delete-json-path [root_dir] [branch] <table_name> <primary_key> <json_column> <json_path>
+  polly patch-json-paths [root_dir] [branch] <table_name> <primary_key> <json_column> <updates_csv>
+  polly get-row [root_dir] [branch] <table_name> <primary_key>
+  polly delete-row [root_dir] [branch] <table_name> <primary_key>
+  polly count-rows [root_dir] [branch] <table_name>
+  polly count-rows-range [root_dir] [branch] <table_name> <start_primary_key> <end_primary_key>
+  polly sum-column [root_dir] [branch] <table_name> <column_name>
+  polly sum-column-range [root_dir] [branch] <table_name> <column_name> <start_primary_key> <end_primary_key>
+  polly scan-table [root_dir] [branch] <table_name> [limit]
+  polly lookup-index [root_dir] [branch] <table_name> <index_name> <value> [limit]
+  polly scan-index-between [root_dir] [branch] <table_name> <index_name> <start_value> <end_value> [limit]
+  polly scan-index-after [root_dir] [branch] <table_name> <index_name> <value> [limit]
+  polly scan-index-before [root_dir] [branch] <table_name> <index_name> <value> [limit]
+  polly scan-index [root_dir] [branch] <table_name> <index_name> <value> [start_primary_key] [limit]
+  polly prefix-index [root_dir] [branch] <table_name> <index_name> <prefix> [limit]
+  polly prefix-index-projected [root_dir] [branch] <table_name> <index_name> <prefix> <columns_csv> [limit]
+  polly query-fts-preview [root_dir] [branch] <table_name> <column_name> <scope> <kind> <terms_csv> [select_columns_csv] [limit]
+  polly query-fts [root_dir] [branch] <table_name> <column_name> <scope> <kind> <terms_csv> [select_columns_csv] [limit]
+  polly distill-agentview-memory [root_dir] [branch] [max_jobs] [neighbor_limit] [min_evidence] [recent_sessions] [candidate_limit] [candidate_offset]
+  polly extract-agentview-memory [root_dir] [branch] <query_text> [seed_limit] [neighbor_limit] [reflection_limit]
 
 Repository:
-  init     Initialize a pollydb repository if needed and print its status.
+  init     Initialize a polly repository if needed and print its status.
   checkpoint  Persist the current durable boundary and print its status.
   refresh-index-snapshots  Publish the latest sidecar index snapshots without forcing a full checkpoint.
-  sync-push  Push one branch into another local pollydb repository using Polly-Sync.
-  sync-pull  Pull one branch from another local pollydb repository using Polly-Sync.
+  sync-push  Push one branch into another local polly repository using Polly-Sync.
+  sync-pull  Pull one branch from another local polly repository using Polly-Sync.
   recommend-sync-policy  Estimate the best Polly-Sync negotiation policy for a peer repository.
   sync-push-sidecar  Push one branch into a Polly-Link Sidecar-backed repository.
   sync-pull-sidecar  Pull one branch from a Polly-Link Sidecar-backed repository.
@@ -753,8 +840,8 @@ Repository:
   sidecar-repo-activity  Show recent branch head activity for one Sidecar repository namespace.
   sidecar-branch-activity  Show one branch head summary from a Sidecar repository namespace.
   sidecar-branch-log  Show recent commits for one branch on a Sidecar repository namespace.
-  status   Open a pollydb repository and print the current status report.
-  inspect  Inspect a pollydb repository directory without keeping it open.
+  status   Open a polly repository and print the current status report.
+  inspect  Inspect a polly repository directory without keeping it open.
 
 Branches and Merge:
   branches  List branches and their head commits.
@@ -819,28 +906,28 @@ Context resolution:
   Explicit command-line root_dir and branch still win over auto-resolved context.
 
 Quick Start:
-  pollydb init
-  pollydb create-table users id "id:string,name:string,email:string?,created_at:datetime:current_timestamp,updated_at:datetime:current_timestamp:auto_update" "email_idx:email"
-  pollydb register-schema ./agentview/codex_schema.yml
-  pollydb preview-schema-update ./agentview/codex_schema.yml
-  pollydb plan-schema-update ./agentview/codex_schema.yml
-  pollydb register-schema ./agentview/codex_schema.yml sessions,entries
-  pollydb put-row users u-001 "id=u-001,name=Ada,email=ada@example.com"
-  pollydb get-row users u-001
-  pollydb describe-table users
+  polly init
+  polly create-table users id "id:string,name:string,email:string?,created_at:datetime:current_timestamp,updated_at:datetime:current_timestamp:auto_update" "email_idx:email"
+  polly register-schema ./agentview/codex_schema.yml
+  polly preview-schema-update ./agentview/codex_schema.yml
+  polly plan-schema-update ./agentview/codex_schema.yml
+  polly register-schema ./agentview/codex_schema.yml sessions,entries
+  polly put-row users u-001 "id=u-001,name=Ada,email=ada@example.com"
+  polly get-row users u-001
+  polly describe-table users
 
 Branch Workflow:
-  pollydb create-branch feature
-  pollydb branches
-  pollydb merge-preview main feature
-  pollydb merge-report main feature
+  polly create-branch feature
+  polly branches
+  polly merge-preview main feature
+  polly merge-report main feature
 
 JSON Workflow:
-  pollydb create-table items id "id:string,meta:json,updated_at:datetime:current_timestamp:auto_update" "kind_idx:meta.kind:string:covering"
-  pollydb set-json-path items 001 meta kind string alpha
-  pollydb patch-json-paths items 001 meta "kind=string:beta,enabled=bool:true,legacy=delete"
-  pollydb prefix-index-projected items kind_idx al "meta" 10
-  pollydb query-fts notes body heading prefix intro title 5
+  polly create-table items id "id:string,meta:json,updated_at:datetime:current_timestamp:auto_update" "kind_idx:meta.kind:string:covering"
+  polly set-json-path items 001 meta kind string alpha
+  polly patch-json-paths items 001 meta "kind=string:beta,enabled=bool:true,legacy=delete"
+  polly prefix-index-projected items kind_idx al "meta" 10
+  polly query-fts notes body heading prefix intro title 5
 
 Formats:
   primary_key_csv: id or id,tenant_id
@@ -879,12 +966,255 @@ Output:
 '
 }
 
+fn (mut cli PollyDbCli) normalize_porcelain_args() {
+	if cli.args.len == 0 {
+		return
+	}
+	cmd := cli.args[0]
+	if cmd == 'switch' {
+		return
+	}
+	if cmd == 'schema' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'validate' {
+				cli.args = ['validate-schema'].clone()
+				cli.args << rest
+			}
+			'describe' {
+				cli.args = ['describe-schema'].clone()
+				cli.args << rest
+			}
+			'plan' {
+				cli.args = ['plan-schema-update'].clone()
+				cli.args << rest
+			}
+			'apply' {
+				cli.args = ['register-schema'].clone()
+				cli.args << rest
+			}
+			'rebuild-indexes' {
+				cli.args = ['rebuild-indexes'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'table' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'list' {
+				cli.args = ['tables'].clone()
+				cli.args << rest
+			}
+			'show' {
+				cli.args = ['describe-table'].clone()
+				cli.args << rest
+			}
+			'create' {
+				cli.args = ['create-table'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'row' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'put' {
+				cli.args = ['put-row'].clone()
+				cli.args << rest
+			}
+			'get' {
+				cli.args = ['get-row'].clone()
+				cli.args << rest
+			}
+			'delete' {
+				cli.args = ['delete-row'].clone()
+				cli.args << rest
+			}
+			'scan' {
+				cli.args = ['scan-table'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'query' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'index' {
+				cli.args = ['lookup-index'].clone()
+				cli.args << rest
+			}
+			'prefix' {
+				cli.args = ['prefix-index'].clone()
+				cli.args << rest
+			}
+			'fts' {
+				cli.args = ['query-fts'].clone()
+				cli.args << rest
+			}
+			'count' {
+				cli.args = ['count-rows'].clone()
+				cli.args << rest
+			}
+			'sum' {
+				cli.args = ['sum-column'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'json' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'set' {
+				cli.args = ['set-json-path'].clone()
+				cli.args << rest
+			}
+			'null' {
+				cli.args = ['null-json-path'].clone()
+				cli.args << rest
+			}
+			'delete' {
+				cli.args = ['delete-json-path'].clone()
+				cli.args << rest
+			}
+			'patch' {
+				cli.args = ['patch-json-paths'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'projector' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'list' {
+				cli.args = ['projectors'].clone()
+				cli.args << rest
+			}
+			'add' {
+				cli.args = ['register-aggregate-projection'].clone()
+				cli.args << rest
+			}
+			'refresh' {
+				cli.args = ['refresh-aggregate-projections'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'sync' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'push' {
+				cli.args = ['sync-push'].clone()
+				cli.args << rest
+			}
+			'pull' {
+				cli.args = ['sync-pull'].clone()
+				cli.args << rest
+			}
+			'recommend' {
+				cli.args = ['recommend-sync-policy'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'remote' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'repos' {
+				cli.args = ['sidecar-repos'].clone()
+				cli.args << rest
+			}
+			'open' {
+				cli.args = ['sidecar-open-repo'].clone()
+				cli.args << rest
+			}
+			'branches' {
+				cli.args = ['sidecar-branches'].clone()
+				cli.args << rest
+			}
+			'branch' {
+				cli.args = ['sidecar-branch-status'].clone()
+				cli.args << rest
+			}
+			'log' {
+				cli.args = ['sidecar-branch-log'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'branch' && cli.args.len > 1 {
+		sub := cli.args[1]
+		rest := cli.args[2..].clone()
+		match sub {
+			'create' {
+				cli.args = ['create-branch'].clone()
+				cli.args << rest
+			}
+			else {}
+		}
+		return
+	}
+	if cmd == 'branch' && cli.args.len == 1 {
+		cli.args = ['branches'].clone()
+		return
+	}
+	if cmd == 'show' && cli.args.len == 1 {
+		cli.args = ['show-branch'].clone()
+		return
+	}
+	if cmd == 'merge' && cli.args.len > 1 {
+		sub := cli.args[1]
+		if sub == 'preview' {
+			cli.args = ['merge-preview'].clone()
+			cli.args << cli.args[2..].clone()
+		} else if sub != 'base' && sub != 'report' && sub != 'branch' {
+			cli.args = ['merge-branch'].clone()
+			cli.args << cli.args[1..].clone()
+		}
+		return
+	}
+}
+
 fn (mut cli PollyDbCli) run() ! {
+	cli.normalize_porcelain_args()
 	if cli.args.len == 0 {
 		println(cli.usage())
 		return
 	}
 	command := cli.args[0]
+	if command == 'sql' {
+		return cli.run_sql()
+	}
+	if command == 'switch' {
+		return cli.run_switch()
+	}
+	if command == 'meta' {
+		return cli.run_meta()
+	}
 	if command == 'init' {
 		return cli.run_init()
 	}
@@ -1136,7 +1466,7 @@ fn (cli PollyDbCli) resolve_root_context(start_idx int, require_repo bool) !CliR
 			}
 		}
 		if require_repo {
-			return error('no .pollydb repository in current directory: ${root_dir}; pass <root_dir> explicitly or run `pollydb init`')
+			return error('no .polly repository in current directory: ${root_dir}; pass <root_dir> explicitly or run `polly init`')
 		}
 		return CliRootContext{
 			root_dir:       root_dir
@@ -1146,9 +1476,10 @@ fn (cli PollyDbCli) resolve_root_context(start_idx int, require_repo bool) !CliR
 		}
 	}
 	repo := cli_open_repository(root_dir)!
+	current_branch := cli_get_current_branch(root_dir, repo.default_branch)
 	return CliRootContext{
 		root_dir:       root_dir
-		default_branch: repo.default_branch
+		default_branch: current_branch
 		branches:       repo.branch_names()
 		next_idx:       next_idx
 	}
@@ -1230,7 +1561,7 @@ fn (cli PollyDbCli) resolve_schema_db_context(start_idx int) !CliDbContext {
 	}
 	if cli_has_repository(root_dir) {
 		repo := cli_open_repository(root_dir)!
-		default_branch = repo.default_branch
+		default_branch = cli_get_current_branch(root_dir, repo.default_branch)
 		known_branches = repo.branch_names()
 	}
 	mut branch := default_branch
@@ -1287,7 +1618,8 @@ fn looks_like_sync_negotiation_policy(value string) bool {
 
 fn open_cli_persistent_repo(root_dir string) !storage.PersistentRepository {
 	default_branch := if cli_has_repository(root_dir) {
-		(cli_open_repository(root_dir)!).default_branch
+		repo := cli_open_repository(root_dir)!
+		cli_get_current_branch(root_dir, repo.default_branch)
 	} else {
 		'main'
 	}
@@ -1378,7 +1710,7 @@ fn cli_render_sidecar_repo_info(info pollylink.RepositoryInfo) string {
 
 fn cli_render_sidecar_repo_summaries(infos []pollylink.RepositoryInfo) string {
 	if infos.len == 0 {
-		return cli_empty('no repositories', 'open one with `pollydb sidecar-open-repo`')
+		return cli_empty('no repositories', 'open one with `polly sidecar-open-repo`')
 	}
 	mut rows := [][]string{cap: infos.len}
 	for info in infos {
@@ -1399,8 +1731,8 @@ fn cli_render_sidecar_repo_summaries(infos []pollylink.RepositoryInfo) string {
 	}
 	mut lines := []string{}
 	lines << cli_title('Sidecar Repository Summaries')
-	lines << cli_render_table(['repo', 'default_branch', 'auth', 'branches', 'branch_count_committed', 'latest_branch',
-		'push_default', 'auto_merge', 'sync_policy', 'protection', 'latest_commit',
+	lines << cli_render_table(['repo', 'default_branch', 'auth', 'branches', 'branch_count_committed',
+		'latest_branch', 'push_default', 'auto_merge', 'sync_policy', 'protection', 'latest_commit',
 		'latest_timestamp'], rows)
 	return lines.join('\n')
 }
@@ -1527,8 +1859,8 @@ fn cli_render_sidecar_global_activity(entries []pollylink.RepoActivityEntry) str
 	}
 	mut lines := []string{}
 	lines << cli_title('Sidecar Global Activity')
-	lines << cli_render_table(['repo', 'branch', 'head_commit', 'root', 'parents', 'author',
-		'message', 'timestamp'], rows)
+	lines << cli_render_table(['repo', 'branch', 'head_commit', 'root', 'parents', 'author', 'message',
+		'timestamp'], rows)
 	return lines.join('\n')
 }
 
@@ -1577,8 +1909,8 @@ fn cli_render_sidecar_branch_statuses(repo_name string, statuses []pollylink.Bra
 	}
 	mut lines := []string{}
 	lines << cli_title('Sidecar Branch Statuses')
-	lines << cli_render_table(['repo', 'branch', 'head_commit', 'merge', 'scope', 'push',
-		'auto_merge', 'sync_policy', 'protection', 'projectors', 'stale_projectors', 'timestamp'], rows)
+	lines << cli_render_table(['repo', 'branch', 'head_commit', 'merge', 'scope', 'push', 'auto_merge',
+		'sync_policy', 'protection', 'projectors', 'stale_projectors', 'timestamp'], rows)
 	return lines.join('\n')
 }
 
@@ -1732,10 +2064,31 @@ fn format_merge_report(report storage.RootHashMergeReport) string {
 }
 
 fn format_column_type(column storage.ColumnDef) string {
+	if column.sql_fixed_kind != .none {
+		return '${column.sql_fixed_kind}(${column.sql_fixed_precision},${column.sql_fixed_scale})'
+	}
+	if column.sql_temporal_kind == .date {
+		return 'date'
+	}
+	if column.sql_temporal_kind != .none {
+		return '${column.sql_temporal_kind}(${column.sql_temporal_precision})'
+	}
 	return match column.typ {
 		.bool_ { 'bool' }
-		.i64_ { 'i64' }
-		.string_ { 'string' }
+		.i64_ {
+			if column.integer_bits == 0 { 'i64' } else { 'i${column.integer_bits}' }
+		}
+		.string_ {
+			if column.character_width == 0 {
+				'string'
+			} else if column.fixed_characters {
+				'char(${column.character_width})'
+			} else {
+				'varchar(${column.character_width})'
+			}
+		}
+		.f32_ { 'f32' }
+		.f64_ { 'f64' }
 		.bytes_ { 'bytes' }
 		.enum_ { 'enum(${column.enum_values.join('|')})' }
 		.json_ { 'json' }
@@ -1785,11 +2138,9 @@ fn format_table_spec(spec storage.TypedTableSpec) string {
 			target := index.target_label()
 			indexes << if index.stores_row {
 				if index.is_field_selector() {
-					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.field_selector(),
-						index.json_field_type, true) or { panic(err) })}:covering'
+					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.field_selector(), index.json_field_type, true) or { panic(err) })}:covering'
 				} else if index.is_json_path() {
-					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.json_field,
-						index.json_field_type, true) or { panic(err) })}:covering'
+					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.json_field, index.json_field_type, true) or { panic(err) })}:covering'
 				} else if index.is_embedding() {
 					'${index.name}:${target}:covering'
 				} else {
@@ -1797,11 +2148,9 @@ fn format_table_spec(spec storage.TypedTableSpec) string {
 				}
 			} else {
 				if index.is_field_selector() {
-					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.field_selector(),
-						index.json_field_type, true) or { panic(err) })}'
+					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.field_selector(), index.json_field_type, true) or { panic(err) })}'
 				} else if index.is_json_path() {
-					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.json_field,
-						index.json_field_type, true) or { panic(err) })}'
+					'${index.name}:${target}:${format_column_type(storage.ColumnDef.new(index.json_field, index.json_field_type, true) or { panic(err) })}'
 				} else if index.is_embedding() {
 					'${index.name}:${target}'
 				} else {
@@ -1924,6 +2273,8 @@ fn parse_column_type(value string) !storage.ColumnType {
 	return match value {
 		'bool' { .bool_ }
 		'i64' { .i64_ }
+		'f32', 'real' { .f32_ }
+		'f64', 'double' { .f64_ }
 		'string' { .string_ }
 		'bytes' { .bytes_ }
 		'json' { .json_ }
@@ -2100,11 +2451,31 @@ fn parse_column_defs(spec string) ![]storage.ColumnDef {
 			}
 			column
 		} else {
-			storage.ColumnDef.new_with_options(name, parse_column_type(typ_name)!, nullable,
-				aggregate, default_current_timestamp, auto_update_current_timestamp)!
+			typ, integer_bits, character_width, fixed_characters := parse_column_width_type(typ_name)!
+			column := storage.ColumnDef.new_with_options(name, typ, nullable, aggregate,
+				default_current_timestamp, auto_update_current_timestamp)!
+			column.with_widths(integer_bits, character_width, fixed_characters)!
 		}
 	}
 	return columns
+}
+
+fn parse_column_width_type(name string) !(storage.ColumnType, u8, int, bool) {
+	match name {
+		'i16' { return .i64_, 16, 0, false }
+		'i32' { return .i64_, 32, 0, false }
+		else {}
+	}
+	if name.ends_with(')') && (name.starts_with('varchar(') || name.starts_with('char(')) {
+		start := if name.starts_with('char(') { 5 } else { 8 }
+		raw_width := name[start..name.len - 1]
+		width := strconv.parse_int(raw_width, 10, 32) or { return error('invalid character width: ${name}') }
+		if width <= 0 {
+			return error('invalid character width: ${name}')
+		}
+		return .string_, 0, int(width), name.starts_with('char(')
+	}
+	return parse_column_type(name)!, 0, 0, false
 }
 
 fn parse_index_defs(spec string) ![]storage.SchemaIndexDef {
@@ -2175,7 +2546,7 @@ fn parse_index_defs(spec string) ![]storage.SchemaIndexDef {
 				else { return error('markdown selector index type must be string or i64: ${part}') }
 			}
 
-			indexes << storage.SchemaIndexDef.field_selector(name, target_parts[0], 'markdown',
+			indexes << storage.SchemaIndexDef.from_field_selector(name, target_parts[0], 'markdown',
 				target_parts[1], value_type, stores_row)!
 			continue
 		}
@@ -2312,6 +2683,7 @@ fn parse_typed_value(column storage.ColumnDef, raw string) !storage.ColumnValue 
 		.i64_ {
 			raw.i64()
 		}
+		.f32_, .f64_ { storage.parse_float_column_value(column, raw)! }
 		.string_ {
 			raw
 		}
@@ -2338,7 +2710,7 @@ fn parse_typed_value(column storage.ColumnDef, raw string) !storage.ColumnValue 
 fn parse_json_scalar_value(type_name string, raw string) !storage.ColumnValue {
 	column := storage.ColumnDef.new('json_path', parse_column_type(type_name)!, true)!
 	match column.typ {
-		.bytes_, .enum_, .json_, .datetime_ {
+		.bytes_, .enum_, .json_, .datetime_, .f32_, .f64_ {
 			return error('json path updates only support bool, i64, string, or null')
 		}
 		else {}
@@ -2491,6 +2863,7 @@ fn format_column_value(value storage.ColumnValue) string {
 		i64 {
 			value.str()
 		}
+		f64 { value.strsci(16) }
 		string {
 			value
 		}
@@ -2542,12 +2915,28 @@ fn branch_exists(mut db storage.PersistentDatabase, branch string) bool {
 }
 
 fn (mut cli PollyDbCli) run_init() ! {
+	engine, args := sql_engine_args(cli.args)!
+	if engine == .memory {
+		return cli.run_memory_sql(args[1..])
+	}
+	if engine == .file {
+		if args.len != 2 {
+			return error('usage: polly init --engine file <path>')
+		}
+		mut connection := pollysql.create_database(args[1], pollysql.CreateOptions{ engine: .file })!
+		connection.close()
+		register_initialized_db('file', args[1], '', true)
+		println('Created file database ${os.real_path(args[1])}')
+		return
+	}
+	cli.args = args
 	ctx := cli.resolve_root_context(1, false)!
 	branch := if cli.args.len > ctx.next_idx { cli.args[ctx.next_idx] } else { ctx.default_branch }
 	status := storage.PersistentDatabase.inspect(ctx.root_dir, branch) or {
 		storage.PersistentDatabaseStatusReport{}
 	}
-	mut db := if status.repository_exists || status.catalog_exists {
+	existing := status.repository_exists || status.catalog_exists
+	mut db := if existing {
 		storage.PersistentDatabase.open(ctx.root_dir, branch)!
 	} else {
 		storage.PersistentDatabase.init(ctx.root_dir, branch)!
@@ -2557,6 +2946,7 @@ fn (mut cli PollyDbCli) run_init() ! {
 	}
 	db.checkpoint()!
 	report := db.status_report()!
+	register_initialized_db('pollytree', ctx.root_dir, branch, !existing)
 	println(cli_render_status_report(report))
 }
 
@@ -2669,7 +3059,11 @@ fn (mut cli PollyDbCli) run_sync_pull() ! {
 fn (mut cli PollyDbCli) run_recommend_sync_policy() ! {
 	ctx := cli.resolve_db_context(1, true)!
 	peer := cli.resolve_sync_peer_context(ctx.next_idx)!
-	simulated_rtt_ms := if cli.args.len > peer.next_idx { cli.args[peer.next_idx].int() } else { 40 }
+	simulated_rtt_ms := if cli.args.len > peer.next_idx {
+		cli.args[peer.next_idx].int()
+	} else {
+		40
+	}
 	mut source_repo := open_cli_persistent_repo(ctx.root_dir)!
 	defer {
 		source_repo.close() or {}
@@ -2787,7 +3181,7 @@ fn (mut cli PollyDbCli) run_sidecar_repos() ! {
 	}
 	repos := client.list_repositories()!
 	if repos.len == 0 {
-		println(cli_empty('no repositories', 'open one with `pollydb sidecar-open-repo`'))
+		println(cli_empty('no repositories', 'open one with `polly sidecar-open-repo`'))
 		return
 	}
 	mut rows := [][]string{cap: repos.len}
@@ -3033,7 +3427,11 @@ fn (mut cli PollyDbCli) run_sidecar_set_repo_policy() ! {
 	repo_name := cli.args[2]
 	allow_push_to_default := cli_parse_bool(cli.args[3])!
 	require_auto_merge := cli_parse_bool(cli.args[4])!
-	default_sync_policy := if cli.args.len > 5 && cli.args[5].len > 0 { cli.args[5] } else { 'auto' }
+	default_sync_policy := if cli.args.len > 5 && cli.args[5].len > 0 {
+		cli.args[5]
+	} else {
+		'auto'
+	}
 	pollylink.set_repo_policy(root_dir, repo_name, allow_push_to_default, require_auto_merge,
 		default_sync_policy)!
 	println(cli_render_field_card('Sidecar Repo Policy', [
@@ -3063,7 +3461,11 @@ fn (mut cli PollyDbCli) run_sidecar_set_branch_policy() ! {
 	branch_name := cli.args[3]
 	allow_push := cli_parse_bool(cli.args[4])!
 	require_auto_merge := cli_parse_bool(cli.args[5])!
-	default_sync_policy := if cli.args.len > 6 && cli.args[6].len > 0 { cli.args[6] } else { 'auto' }
+	default_sync_policy := if cli.args.len > 6 && cli.args[6].len > 0 {
+		cli.args[6]
+	} else {
+		'auto'
+	}
 	pollylink.set_branch_policy(root_dir, repo_name, branch_name, allow_push, require_auto_merge,
 		default_sync_policy)!
 	println(cli_render_field_card('Sidecar Branch Policy', [
@@ -3117,7 +3519,7 @@ fn (mut cli PollyDbCli) run_branches() ! {
 	}
 	names := db.branch_names()
 	if names.len == 0 {
-		println(cli_empty('no branches', 'create one with `pollydb create-branch`'))
+		println(cli_empty('no branches', 'create one with `polly create-branch`'))
 		return
 	}
 	mut rows := [][]string{cap: names.len}
@@ -3153,15 +3555,60 @@ fn (mut cli PollyDbCli) run_create_branch() ! {
 	]))
 }
 
-fn (mut cli PollyDbCli) run_checkout() ! {
-	ctx := cli.resolve_db_context(1, true)!
-	mut db := storage.PersistentDatabase.open(ctx.root_dir, ctx.branch)!
+fn (mut cli PollyDbCli) run_switch() ! {
+	ctx := cli.resolve_root_context(1, true)!
+	if cli.args.len <= ctx.next_idx {
+		return error('switch requires <branch_name>')
+	}
+	mut target_branch := cli.args[ctx.next_idx]
+	mut create_mode := false
+	if target_branch == '-b' || target_branch == '--create' {
+		if cli.args.len <= ctx.next_idx + 1 {
+			return error('switch -b requires <branch_name>')
+		}
+		target_branch = cli.args[ctx.next_idx + 1]
+		create_mode = true
+	}
+	mut db := storage.PersistentDatabase.open(ctx.root_dir, ctx.default_branch)!
 	defer {
 		db.close() or {}
 	}
-	commit := db.checkout(ctx.branch)!
+	if !db.has_branch(target_branch) {
+		if create_mode {
+			source := db.branch(ctx.default_branch)!
+			db.create_branch(target_branch, source.commit_cid)!
+			db.checkpoint()!
+		} else {
+			return error('branch "${target_branch}" does not exist. Use `polly branch create ${target_branch}` or `polly switch -b ${target_branch}`')
+		}
+	}
+	cli_set_current_branch(ctx.root_dir, target_branch)!
+	println(cli_render_field_card('Switched Branch', [
+		CliField{'branch', target_branch},
+		CliField{'status', cli_success('active')},
+	]))
+}
+
+fn (mut cli PollyDbCli) run_checkout() ! {
+	ctx := cli.resolve_root_context(1, true)!
+	if cli.args.len > ctx.next_idx {
+		candidate := cli.args[ctx.next_idx]
+		mut db := storage.PersistentDatabase.open(ctx.root_dir, ctx.default_branch)!
+		defer {
+			db.close() or {}
+		}
+		if db.has_branch(candidate) || candidate == '-b' || candidate == '--create' {
+			return cli.run_switch()
+		}
+	}
+	db_ctx := cli.resolve_db_context(1, true)!
+	mut db := storage.PersistentDatabase.open(db_ctx.root_dir, db_ctx.branch)!
+	defer {
+		db.close() or {}
+	}
+	commit := db.checkout(db_ctx.branch)!
 	println(cli_render_field_card('Branch Head', [
-		CliField{'branch', ctx.branch},
+		CliField{'branch', db_ctx.branch},
 		CliField{'commit', commit.cid},
 		CliField{'root', commit.root_cid},
 		CliField{'parents', commit.parent_cids.len.str()},
@@ -3282,7 +3729,7 @@ fn (mut cli PollyDbCli) run_merge_branch() ! {
 			return error('merge has ${result.conflicts.len} conflicts; rerun with strategy ours or theirs')
 		}
 		update := db.commit_to_branch(ours_branch, result.tree, storage.CommitMeta{
-			author:    'pollydb-cli'
+			author:    'polly-cli'
 			message:   'merge ${theirs_branch} into ${ours_branch}'
 			timestamp: 0
 		})!
@@ -3303,7 +3750,7 @@ fn (mut cli PollyDbCli) run_merge_branch() ! {
 		}
 	}
 	update := db.merge_branch_into(ours_branch, theirs_branch, resolutions, cfg, storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'merge ${theirs_branch} into ${ours_branch} (${strategy})'
 		timestamp: 0
 	})!
@@ -3322,7 +3769,7 @@ fn (mut cli PollyDbCli) run_tables() ! {
 	}
 	names := db.table_names()
 	if names.len == 0 {
-		println(cli_empty('no tables', 'create one with `pollydb create-table`'))
+		println(cli_empty('no tables', 'create one with `polly create-table`'))
 		return
 	}
 	mut rows := [][]string{cap: names.len}
@@ -3395,7 +3842,7 @@ fn (mut cli PollyDbCli) run_export_catalog() ! {
 	}
 	names := db.table_names()
 	if names.len == 0 {
-		println(cli_empty('no tables', 'create one with `pollydb create-table`'))
+		println(cli_empty('no tables', 'create one with `polly create-table`'))
 		return
 	}
 	mut rows := [][]string{cap: names.len}
@@ -3492,7 +3939,7 @@ fn (mut cli PollyDbCli) run_register_schema() ! {
 					blocked_subjects << action.subject_name
 				}
 			}
-			println(json.encode(RegisterSchemaResultDto{
+			println(json2.encode(RegisterSchemaResultDto{
 				ddl_path:       ddl_path
 				tables:         specs.map(it.name())
 				status:         'aborted'
@@ -3510,8 +3957,8 @@ fn (mut cli PollyDbCli) run_register_schema() ! {
 				plan:           cli_plan_json_dto(ddl_path, specs, plan).plan
 				aggregate_projection_actions: cli_plan_json_dto(ddl_path, specs, plan).aggregate_projection_actions
 				memory_capability_actions: cli_plan_json_dto(ddl_path, specs, plan).memory_capability_actions
-			}))
-			return error('schema update aborted; fix blocked schema objects first: ${blocked_subjects.join(",")}')
+			}, escape_unicode: true, time_as_unix: true))
+			return error('schema update aborted; fix blocked schema objects first: ${blocked_subjects.join(',')}')
 		}
 		println(cli_render_field_card('Register Schema', [
 			CliField{'ddl_path', ddl_path},
@@ -3537,7 +3984,7 @@ fn (mut cli PollyDbCli) run_register_schema() ! {
 				blocked_tables << action.subject_name
 			}
 		}
-		return error('schema update aborted; fix blocked schema objects first: ${blocked_tables.join(",")}')
+		return error('schema update aborted; fix blocked schema objects first: ${blocked_tables.join(',')}')
 	}
 	mut changed_tables := []string{}
 	for spec in specs {
@@ -3578,7 +4025,7 @@ fn (mut cli PollyDbCli) run_register_schema() ! {
 	}
 	db.checkpoint()!
 	if cli.json_output {
-		println(json.encode(RegisterSchemaResultDto{
+		println(json2.encode(RegisterSchemaResultDto{
 			ddl_path:       ddl_path
 			tables:         specs.map(it.name())
 			status:         'applied'
@@ -3596,7 +4043,7 @@ fn (mut cli PollyDbCli) run_register_schema() ! {
 			plan:           cli_plan_json_dto(ddl_path, specs, plan).plan
 			aggregate_projection_actions: cli_plan_json_dto(ddl_path, specs, plan).aggregate_projection_actions
 			memory_capability_actions: cli_plan_json_dto(ddl_path, specs, plan).memory_capability_actions
-		}))
+		}, escape_unicode: true, time_as_unix: true))
 		return
 	}
 	println(cli_render_field_card('Register Schema', [
@@ -3610,7 +4057,11 @@ fn (mut cli PollyDbCli) run_register_schema() ! {
 		CliField{'projectors', projector_defs.len.str()},
 		CliField{'memory_caps', memory_defs.len.str()},
 		CliField{'index_rebuild', index_rebuild_status},
-		CliField{'changed', if changed_tables.len > 0 { changed_tables.join(',') } else { cli_dim('(none)') }},
+		CliField{'changed', if changed_tables.len > 0 {
+			changed_tables.join(',')
+		} else {
+			cli_dim('(none)')
+		}},
 	]))
 	println('')
 	println(cli_render_schema_update_plan(plan))
@@ -3648,7 +4099,10 @@ fn (mut cli PollyDbCli) run_preview_schema_update() ! {
 	}
 	preview := db.preview_schema_bundle_update(specs, projector_defs, memory_defs)
 	if cli.json_output {
-		println(json.encode(cli_preview_json_dto(ddl_path, specs, preview)))
+		println(json2.encode(cli_preview_json_dto(ddl_path, specs, preview),
+			escape_unicode: true
+			time_as_unix:   true
+		))
 		return
 	}
 	println(cli_render_field_card('Schema Update Preview', [
@@ -3695,7 +4149,10 @@ fn (mut cli PollyDbCli) run_plan_schema_update() ! {
 	}
 	plan := db.plan_schema_bundle_update(specs, projector_defs, memory_defs)
 	if cli.json_output {
-		println(json.encode(cli_plan_json_dto(ddl_path, specs, plan)))
+		println(json2.encode(cli_plan_json_dto(ddl_path, specs, plan),
+			escape_unicode: true
+			time_as_unix:   true
+		))
 		return
 	}
 	println(cli_render_field_card('Schema Update Plan', [
@@ -3728,13 +4185,13 @@ fn (mut cli PollyDbCli) run_validate_schema() ! {
 	projector_defs := load_cli_yaml_projection_defs(ddl, target_table_names)!
 	memory_defs := load_cli_yaml_memory_capability_defs(ddl, target_table_names)!
 	if cli.json_output {
-		println(json.encode(SchemaValidationDto{
+		println(json2.encode(SchemaValidationDto{
 			ddl_path:              ddl_path
 			tables:                specs.map(it.name())
 			aggregate_projections: projector_defs.len
 			memory_capabilities:   memory_defs.len
 			status:                'ok'
-		}))
+		}, escape_unicode: true, time_as_unix: true))
 		return
 	}
 	println(cli_render_field_card('Schema Validation', [
@@ -3762,7 +4219,10 @@ fn (mut cli PollyDbCli) run_describe_schema() ! {
 	projector_defs := load_cli_yaml_projection_defs(ddl, target_table_names)!
 	memory_defs := load_cli_yaml_memory_capability_defs(ddl, target_table_names)!
 	if cli.json_output {
-		println(json.encode(cli_schema_describe_json_dto(ddl_path, specs, projector_defs, memory_defs)))
+		println(json2.encode(cli_schema_describe_json_dto(ddl_path, specs, projector_defs, memory_defs),
+			escape_unicode: true
+			time_as_unix:   true
+		))
 		return
 	}
 	println(cli_render_field_card('Schema', [
@@ -3859,7 +4319,7 @@ fn cli_render_schema_update_preview(preview storage.TypedSchemaUpdatePreview) st
 				'no schema change'
 			}
 			.additive_indexes {
-				'add indexes: ${table.added_indexes.join(",")}'
+				'add indexes: ${table.added_indexes.join(',')}'
 			}
 			.schema_mismatch {
 				table.mismatch_reasons.join(' | ')
@@ -3886,7 +4346,13 @@ fn cli_render_schema_update_preview(preview storage.TypedSchemaUpdatePreview) st
 			} else {
 				cli_dim('unchanged')
 			},
-			if projection.blocked { projection.reason } else if projection.changed { 'register aggregate projection' } else { 'no schema change' },
+			if projection.blocked {
+				projection.reason
+			} else if projection.changed {
+				'register aggregate projection'
+			} else {
+				'no schema change'
+			},
 		]
 	}
 	for capability in preview.memory_capabilities {
@@ -3899,7 +4365,13 @@ fn cli_render_schema_update_preview(preview storage.TypedSchemaUpdatePreview) st
 			} else {
 				cli_dim('unchanged')
 			},
-			if capability.blocked { capability.reason } else if capability.changed { 'register memory capability' } else { 'no schema change' },
+			if capability.blocked {
+				capability.reason
+			} else if capability.changed {
+				'register memory capability'
+			} else {
+				'no schema change'
+			},
 		]
 	}
 	return cli_render_table(['table', 'result', 'detail'], rows)
@@ -4172,7 +4644,11 @@ fn (mut cli PollyDbCli) run_rebuild_indexes() ! {
 	if !db.branch_has_committed_head(ctx.branch) {
 		println(cli_render_field_card('Rebuild Indexes', [
 			CliField{'branch', ctx.branch},
-			CliField{'tables', if table_names.len > 0 { table_names.join(',') } else { cli_dim('(all)') }},
+			CliField{'tables', if table_names.len > 0 {
+				table_names.join(',')
+			} else {
+				cli_dim('(all)')
+			}},
 			CliField{'status', cli_dim('skipped')},
 			CliField{'reason', 'branch has no committed head yet'},
 		]))
@@ -4182,7 +4658,11 @@ fn (mut cli PollyDbCli) run_rebuild_indexes() ! {
 	db.checkpoint()!
 	mut fields := [
 		CliField{'branch', ctx.branch},
-		CliField{'tables', if table_names.len > 0 { table_names.join(',') } else { cli_dim('(all)') }},
+		CliField{'tables', if table_names.len > 0 {
+			table_names.join(',')
+		} else {
+			cli_dim('(all)')
+		}},
 		CliField{'commit', update.branch.commit_cid},
 		CliField{'root', update.snapshot.commit.root_cid},
 	]
@@ -4198,7 +4678,7 @@ fn (mut cli PollyDbCli) run_projectors() ! {
 	states := db.projection_states_at_branch(ctx.branch)!
 	if states.len == 0 {
 		println(cli_empty('no aggregate projectors',
-			'register one with `pollydb register-aggregate-projection`'))
+			'register one with `polly register-aggregate-projection`'))
 		return
 	}
 	report := db.status_report()!
@@ -4327,7 +4807,7 @@ fn (mut cli PollyDbCli) run_refresh_aggregate_projections() ! {
 		return
 	}
 	commit := db.refresh_aggregate_projections_limited(ctx.branch, storage.ChunkConfig.default(), storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'refresh aggregate projections'
 		timestamp: 0
 	}, effective_limit)!
@@ -4381,13 +4861,13 @@ fn (mut cli PollyDbCli) run_put_row() ! {
 		tree = storage.rebuild_typed_indexes_for_specs(tree, [spec], cfg)!
 		tree = storage.rebuild_typed_aggregates_for_specs(tree, [spec], cfg)!
 		_ = db.commit_to_branch(ctx.branch, tree, storage.CommitMeta{
-			author:    'pollydb-cli'
+			author:    'polly-cli'
 			message:   'init branch ${ctx.branch} with ${table_name}:${primary_key}'
 			timestamp: 0
 		})!
 	} else {
 		_ = session.put_row(mut db, table_name, primary_key.bytes(), row, cfg, storage.CommitMeta{
-			author:    'pollydb-cli'
+			author:    'polly-cli'
 			message:   'put row ${table_name}:${primary_key}'
 			timestamp: 0
 		})!
@@ -4423,7 +4903,7 @@ fn (mut cli PollyDbCli) run_set_json_path() ! {
 	value := parse_json_scalar_value(value_type, raw_value)!
 	_ = session.set_json_path(mut db, table_name, primary_key.bytes(), json_column, json_path,
 		value, storage.ChunkConfig.default(), storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'set json path ${json_column}.${json_path}'
 		timestamp: 0
 	})!
@@ -4448,7 +4928,7 @@ fn (mut cli PollyDbCli) run_null_json_path() ! {
 	spec := session.table_spec(table_name)!
 	_ = session.set_json_path_null(mut db, table_name, primary_key.bytes(), json_column, json_path,
 		storage.ChunkConfig.default(), storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'null json path ${json_column}.${json_path}'
 		timestamp: 0
 	})!
@@ -4473,7 +4953,7 @@ fn (mut cli PollyDbCli) run_delete_json_path() ! {
 	spec := session.table_spec(table_name)!
 	_ = session.delete_json_path(mut db, table_name, primary_key.bytes(), json_column, json_path,
 		storage.ChunkConfig.default(), storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'delete json path ${json_column}.${json_path}'
 		timestamp: 0
 	})!
@@ -4499,7 +4979,7 @@ fn (mut cli PollyDbCli) run_patch_json_paths() ! {
 	updates := parse_json_path_updates(updates_csv)!
 	_ = session.patch_json_paths(mut db, table_name, primary_key.bytes(), json_column, updates,
 		storage.ChunkConfig.default(), storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'patch json paths ${json_column}'
 		timestamp: 0
 	})!
@@ -4538,7 +5018,7 @@ fn (mut cli PollyDbCli) run_delete_row() ! {
 	session := db.begin_session(storage.SessionOptions.for_branch(ctx.branch))!
 	cfg := storage.ChunkConfig.default()
 	_ = session.delete_row(mut db, table_name, primary_key.bytes(), cfg, storage.CommitMeta{
-		author:    'pollydb-cli'
+		author:    'polly-cli'
 		message:   'delete row ${table_name}:${primary_key}'
 		timestamp: 0
 	}) or {
@@ -5185,7 +5665,7 @@ fn (mut cli PollyDbCli) run_distill_agentview_memory() ! {
 			}
 		}
 	} $else {
-		return error('distill-agentview-memory requires a pollydb binary built with `-d llama_cpp`')
+		return error('distill-agentview-memory requires a polly binary built with `-d llama_cpp`')
 	}
 }
 
@@ -5242,8 +5722,8 @@ fn (mut cli PollyDbCli) run_extract_agentview_memory() ! {
 			println('')
 			mut reflection_rows := [][]string{cap: result.reflections.len}
 			for reflection in result.reflections {
-				reflection_rows << [reflection.reflection_id, reflection.reflection_kind, reflection.title,
-					'${reflection.score:.4f}', reflection.topic_key]
+				reflection_rows << [reflection.reflection_id, reflection.reflection_kind,
+					reflection.title, '${reflection.score:.4f}', reflection.topic_key]
 			}
 			println(cli_title('Reflections'))
 			println(cli_render_table(['id', 'kind', 'title', 'score', 'topic'], reflection_rows))
@@ -5284,7 +5764,7 @@ fn (mut cli PollyDbCli) run_extract_agentview_memory() ! {
 			}
 		}
 	} $else {
-		return error('extract-agentview-memory requires a pollydb binary built with `-d llama_cpp`')
+		return error('extract-agentview-memory requires a polly binary built with `-d llama_cpp`')
 	}
 }
 

@@ -7,6 +7,9 @@
 thirdparty/native/
 
 # Local build outputs and copied binaries.
+/build/
+/scripts/build
+/scripts/build.exe
 bin/agentview
 bin/agentview_cli
 cmd/agentview_cli/agentview_cli
@@ -16,3 +19,6 @@ cmd/pollydb/main
 llm_preview_result.txt
 preview_result.txt
 screenshot_*.png
+
+# Temporary V toolchain copies (never track).
+.vtmp_tmp/

@@ -41,7 +41,7 @@ One important CLI rule:
 Initialize a database in a directory:
 
 ```sh
-v run ./cmd/pollydb -- init /tmp/pollydb-demo main
+v run ./cmd/polly -- init /tmp/pollydb-demo main
 cd /tmp/pollydb-demo
 ```
 
@@ -55,8 +55,8 @@ This creates a `.pollydb/` directory under the target root with files such as:
 Useful inspection commands:
 
 ```sh
-v run ./cmd/pollydb -- status /tmp/pollydb-demo
-v run ./cmd/pollydb -- inspect /tmp/pollydb-demo
+v run ./cmd/polly -- status /tmp/pollydb-demo
+v run ./cmd/polly -- inspect /tmp/pollydb-demo
 ```
 
 ## 2. Create Tables
@@ -64,7 +64,7 @@ v run ./cmd/pollydb -- inspect /tmp/pollydb-demo
 Register a typed table:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-table users id \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- register-table users id \
   "id:string,name:string,email:string?,active:bool" \
   "email_idx:email,email_cover:email:covering"
 ```
@@ -73,9 +73,9 @@ Inspect the catalog:
 
 ```sh
 cd /tmp/pollydb-demo
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- tables
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- describe-table users
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- export-catalog
+v run /Users/guweigang/Source/pollytree/cmd/polly -- tables
+v run /Users/guweigang/Source/pollytree/cmd/polly -- describe-table users
+v run /Users/guweigang/Source/pollytree/cmd/polly -- export-catalog
 ```
 
 ### Supported Column Types
@@ -219,21 +219,21 @@ Use general FTS for lexical retrieval.
 ### Inspect Branches
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- branches
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- show-branch
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- log 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- branches
+v run /Users/guweigang/Source/pollytree/cmd/polly -- show-branch
+v run /Users/guweigang/Source/pollytree/cmd/polly -- log 10
 ```
 
 ### Create a Branch
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- create-branch feature
+v run /Users/guweigang/Source/pollytree/cmd/polly -- create-branch feature
 ```
 
 ### Read a Branch Head
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- checkout feature
+v run /Users/guweigang/Source/pollytree/cmd/polly -- checkout feature
 ```
 
 ### Merge
@@ -241,17 +241,17 @@ v run /Users/guweigang/Source/pollytree/cmd/pollydb -- checkout feature
 Preview and report:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- merge-base main feature
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- merge-preview main feature
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- merge-report main feature 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- merge-base main feature
+v run /Users/guweigang/Source/pollytree/cmd/polly -- merge-preview main feature
+v run /Users/guweigang/Source/pollytree/cmd/polly -- merge-report main feature 10
 ```
 
 Merge:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- merge-branch main feature
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- merge-branch main feature ours
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- merge-branch main feature theirs
+v run /Users/guweigang/Source/pollytree/cmd/polly -- merge-branch main feature
+v run /Users/guweigang/Source/pollytree/cmd/polly -- merge-branch main feature ours
+v run /Users/guweigang/Source/pollytree/cmd/polly -- merge-branch main feature theirs
 ```
 
 Conceptually:
@@ -285,11 +285,11 @@ Current control-plane endpoints are:
 Examples:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sidecar-repos http://127.0.0.1:8765
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sidecar-open-repo http://127.0.0.1:8765 team-a main
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sidecar-repo-activity http://127.0.0.1:8765 team-a 10
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sync-push-sidecar http://127.0.0.1:8765 team-a main auto
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sync-pull-sidecar http://127.0.0.1:8765 team-a main auto
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sidecar-repos http://127.0.0.1:8765
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sidecar-open-repo http://127.0.0.1:8765 team-a main
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sidecar-repo-activity http://127.0.0.1:8765 team-a 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sync-push-sidecar http://127.0.0.1:8765 team-a main auto
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sync-pull-sidecar http://127.0.0.1:8765 team-a main auto
 ```
 
 This transport will likely evolve later, but the current HTTP form is the reference implementation for Polly-Link and Polly-Hub M1.
@@ -299,26 +299,26 @@ This transport will likely evolve later, but the current HTTP form is the refere
 ### Insert or Update a Row
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- put-row users 001 \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- put-row users 001 \
   "id=001,name=Ada,email=ada@example.com,active=true"
 ```
 
 ### Read One Row
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- get-row users 001
+v run /Users/guweigang/Source/pollytree/cmd/polly -- get-row users 001
 ```
 
 ### Delete One Row
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- delete-row users 001
+v run /Users/guweigang/Source/pollytree/cmd/polly -- delete-row users 001
 ```
 
 ### Scan a Table
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- scan-table users 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- scan-table users 10
 ```
 
 ## 7. Query by Index
@@ -326,25 +326,25 @@ v run /Users/guweigang/Source/pollytree/cmd/pollydb -- scan-table users 10
 ### Exact Lookup
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- lookup-index users email_idx ada@example.com 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- lookup-index users email_idx ada@example.com 10
 ```
 
 ### Continue Scanning the Same Index Value
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- scan-index users email_idx ada@example.com 001 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- scan-index users email_idx ada@example.com 001 10
 ```
 
 ### Prefix Lookup
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- prefix-index users email_cover ada 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- prefix-index users email_cover ada 10
 ```
 
 ### Prefix Lookup with Projection
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- prefix-index-projected users email_cover ada "email" 10
+v run /Users/guweigang/Source/pollytree/cmd/polly -- prefix-index-projected users email_cover ada "email" 10
 ```
 
 This is especially useful for covering indexes and low-latency projected reads.
@@ -452,7 +452,7 @@ special-purpose FTS endpoints.
 A richer schema:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-table items id \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- register-table items id \
   "id:string,status:enum(active|draft),meta:json,enabled:bool" \
   "status_idx:status,kind_idx:meta.kind:string,kind_cover:meta.kind:string:covering,enabled_idx:meta.enabled:bool:covering"
 ```
@@ -460,57 +460,57 @@ v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-table items id \
 For timestamped rows:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- create-table events id \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- create-table events id \
   "id:string,title:string,created_at:datetime:current_timestamp,updated_at:datetime:current_timestamp:auto_update" \
   "-"
 
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- put-row events 001 \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- put-row events 001 \
   "id=001,title=Draft"
 ```
 
 On insert, `created_at` and `updated_at` are filled automatically. On later updates, `updated_at` is refreshed automatically:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- put-row events 001 \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- put-row events 001 \
   "title=Published"
 ```
 
 You can also provide a timestamp explicitly:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- put-row events 002 \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- put-row events 002 \
   "id=002,title=Imported,created_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP"
 ```
 
 Insert a row:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- put-row items 001 \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- put-row items 001 \
   "id=001,status=active,enabled=true,meta={\"kind\":{\"code\":\"alpha\"},\"enabled\":true}"
 ```
 
 ### Update One JSON Path
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- set-json-path items 001 meta kind.code string beta
+v run /Users/guweigang/Source/pollytree/cmd/polly -- set-json-path items 001 meta kind.code string beta
 ```
 
 ### Set a JSON Path to `null`
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- null-json-path items 001 meta enabled
+v run /Users/guweigang/Source/pollytree/cmd/polly -- null-json-path items 001 meta enabled
 ```
 
 ### Delete a JSON Path
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- delete-json-path items 001 meta legacy
+v run /Users/guweigang/Source/pollytree/cmd/polly -- delete-json-path items 001 meta legacy
 ```
 
 ### Patch Multiple JSON Paths
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- patch-json-paths items 001 meta \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- patch-json-paths items 001 meta \
   "kind.code=string:beta,enabled=null,legacy=delete"
 ```
 
@@ -523,7 +523,7 @@ JSON-path indexes are maintained automatically when these updates touch indexed 
 If a column is declared as `i64:sum`, `pollydb` can maintain aggregate metadata:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-table metrics id \
+v run /Users/guweigang/Source/pollytree/cmd/polly -- register-table metrics id \
   "id:i64:sum,name:string" \
   "-"
 ```
@@ -531,10 +531,10 @@ v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-table metrics id
 Fast aggregate reads:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- count-rows metrics
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- count-rows-range metrics 100 500
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sum-column metrics id
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- sum-column-range metrics id 100 500
+v run /Users/guweigang/Source/pollytree/cmd/polly -- count-rows metrics
+v run /Users/guweigang/Source/pollytree/cmd/polly -- count-rows-range metrics 100 500
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sum-column metrics id
+v run /Users/guweigang/Source/pollytree/cmd/polly -- sum-column-range metrics id 100 500
 ```
 
 Current behavior:
@@ -551,27 +551,27 @@ For aggregates you do not want to push deeper into the main data tree, use aggre
 Register one:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-aggregate-projection sum_metrics metrics id "" 500 low
+v run /Users/guweigang/Source/pollytree/cmd/polly -- register-aggregate-projection sum_metrics metrics id "" 500 low
 ```
 
 For JSON numeric paths:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- register-aggregate-projection sum_payload metrics payload amount.total 500 medium
+v run /Users/guweigang/Source/pollytree/cmd/polly -- register-aggregate-projection sum_payload metrics payload amount.total 500 medium
 ```
 
 Inspect projector state:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- projectors
+v run /Users/guweigang/Source/pollytree/cmd/polly -- projectors
 ```
 
 Refresh projector roots:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- refresh-aggregate-projections stale_one
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- refresh-aggregate-projections stale_up_to 2
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- refresh-aggregate-projections stale_all
+v run /Users/guweigang/Source/pollytree/cmd/polly -- refresh-aggregate-projections stale_one
+v run /Users/guweigang/Source/pollytree/cmd/polly -- refresh-aggregate-projections stale_up_to 2
+v run /Users/guweigang/Source/pollytree/cmd/polly -- refresh-aggregate-projections stale_all
 ```
 
 Current refresh policies:
@@ -597,13 +597,13 @@ When budget is limited, `pollydb` refreshes:
 ### Full Checkpoint
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- checkpoint
+v run /Users/guweigang/Source/pollytree/cmd/polly -- checkpoint
 ```
 
 ### Data-Only Checkpoint
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- checkpoint data_only
+v run /Users/guweigang/Source/pollytree/cmd/polly -- checkpoint data_only
 ```
 
 `data_only` makes the main data durable while allowing some derived state such as sidecar index snapshots to catch up later.
@@ -611,7 +611,7 @@ v run /Users/guweigang/Source/pollytree/cmd/pollydb -- checkpoint data_only
 You can publish index sidecars explicitly:
 
 ```sh
-v run /Users/guweigang/Source/pollytree/cmd/pollydb -- refresh-index-snapshots
+v run /Users/guweigang/Source/pollytree/cmd/polly -- refresh-index-snapshots
 ```
 
 ## 12. What PollyDB Already Feels Like
@@ -627,4 +627,4 @@ Today, `pollydb` already behaves like a small versioned database engine:
 - aggregate metadata
 - aggregate projectors with independent refresh policy
 
-What it does not have yet is a SQL frontend. The underlying storage/database model is already there; SQL parsing and `vsql` integration are the next layer on top.
+Use [polly sql](sql.md) to query and update typed tables through vsql.

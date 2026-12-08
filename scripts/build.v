@@ -1,0 +1,111 @@
+module main
+
+import os
+
+const cli_sources = {
+	'polly':      'cmd/polly'
+	'agentview':  'cmd/agentview_cli'
+	'pollyd':     'cmd/pollyd'
+}
+const test_paths = [
+	'storage/',
+	'memory/',
+	'query/',
+	'agentview/',
+	'pollysql/',
+	'pollylink/',
+	'pollypg/',
+	'pollymeta/',
+	'vsql/sql_test.v',
+	'vsql/scan_test.v',
+	'cmd/',
+]
+const usage = 'Usage: v run scripts/build.v <build|test|polly|agentview|pollyd> [V build flags]'
+
+fn main() {
+	if os.args.len < 2 || os.args[1] == '--help' {
+		println(usage)
+		return
+	}
+	os.chdir(@VMODROOT) or {
+		eprintln(err)
+		exit(1)
+	}
+	run_target(os.args[1], os.args[2..]) or {
+		eprintln(err)
+		exit(1)
+	}
+}
+
+fn run_target(target string, flags []string) ! {
+	match target {
+		'test' {
+			build_pgwire()!
+			mut args := native_compiler_flags(flags)
+			args << 'test'
+			args << test_paths
+			run_v(args)!
+		}
+		'build' {
+			build_cli('polly', flags)!
+			build_cli('agentview', flags)!
+			build_cli('pollyd', flags)!
+		}
+		else {
+			if target !in cli_sources {
+				return error('Unknown target ${target}\n${usage}')
+			}
+			build_cli(target, flags)!
+		}
+	}
+}
+
+fn build_cli(target string, flags []string) ! {
+	os.mkdir_all('build')!
+	suffix := if os.user_os() == 'windows' { '.exe' } else { '' }
+	output := os.join_path('build', target + suffix)
+	mut args := flags.clone()
+	if target == 'pollyd' {
+		build_pgwire()!
+		args = native_compiler_flags(flags)
+	}
+	args << ['-o', output, cli_sources[target]]
+	run_v(args)!
+}
+
+fn native_compiler_flags(flags []string) []string {
+	if '-cc' in flags {
+		return flags.clone()
+	}
+	compiler := if os.user_os() == 'windows' { 'msvc' } else { 'cc' }
+	mut selected := ['-cc', compiler]
+	selected << flags
+	return selected
+}
+
+fn build_pgwire() ! {
+	cargo := os.find_abs_path_of_executable('cargo') or {
+		return error('Cargo is required to build the PostgreSQL server: ${err.msg()}')
+	}
+	run_tool(cargo, ['build', '--locked', '--release', '--manifest-path',
+		'thirdparty/pgwire_bridge/Cargo.toml', '--target-dir', 'build/pgwire'])!
+}
+
+fn run_v(args []string) ! {
+	run_tool(@VEXE, args)!
+}
+
+fn run_tool(path string, args []string) ! {
+	mut compiler := os.new_process(path)
+	defer {
+		compiler.close()
+	}
+	compiler.set_args(args)
+	compiler.wait()
+	if compiler.err != '' {
+		return error(compiler.err)
+	}
+	if compiler.code != 0 {
+		return error('${os.file_name(path)} exited with status ${compiler.code}')
+	}
+}

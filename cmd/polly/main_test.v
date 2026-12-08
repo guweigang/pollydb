@@ -1,6 +1,9 @@
 module main
 
 import os
+import math
+import strconv
+import vsql
 import storage
 import term
 import time
@@ -605,4 +608,57 @@ fn test_format_merge_report() {
 	assert formatted.contains('table=users')
 	assert formatted.contains('row_changes=2')
 	assert formatted.contains('conflict_key=t|users|001')
+}
+
+fn test_normalize_porcelain_args() {
+	mut cli_schema := PollyDbCli{ args: ['schema', 'validate', 'schema.sql'] }
+	cli_schema.normalize_porcelain_args()
+	assert cli_schema.args == ['validate-schema', 'schema.sql']
+
+	mut cli_table := PollyDbCli{ args: ['table', 'list'] }
+	cli_table.normalize_porcelain_args()
+	assert cli_table.args == ['tables']
+
+	mut cli_row := PollyDbCli{ args: ['row', 'put', 'users', 'u1', 'name=Alice'] }
+	cli_row.normalize_porcelain_args()
+	assert cli_row.args == ['put-row', 'users', 'u1', 'name=Alice']
+
+	mut cli_query := PollyDbCli{ args: ['query', 'fts', 'articles', 'content', 'hello'] }
+	cli_query.normalize_porcelain_args()
+	assert cli_query.args == ['query-fts', 'articles', 'content', 'hello']
+
+	mut cli_remote := PollyDbCli{ args: ['remote', 'repos', 'http://localhost:8080'] }
+	cli_remote.normalize_porcelain_args()
+	assert cli_remote.args == ['sidecar-repos', 'http://localhost:8080']
+}
+
+fn test_current_branch_persistence() {
+	tmp_dir := os.join_path(os.temp_dir(), 'polly_head_test_${time.now().unix_milli()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+
+	assert cli_get_current_branch(tmp_dir, 'main') == 'main'
+
+	cli_set_current_branch(tmp_dir, 'dev') or { panic(err) }
+	assert cli_get_current_branch(tmp_dir, 'main') == 'dev'
+}
+
+fn test_native_cli_parses_and_displays_column_widths() ! {
+	spec := parse_register_table_spec('typed_values', 'id', 'id:i16,amount:i32,tag:char(3),note:varchar(8)?', '-')!
+	assert spec.table.column('id')!.integer_bits == 16
+	assert spec.table.column('amount')!.integer_bits == 32
+	assert spec.table.column('tag')!.fixed_characters
+	assert spec.table.column('note')!.character_width == 8
+	assert format_table_spec(spec).contains('columns=id:i16,amount:i32,tag:char(3),note:varchar(8)?')
+}
+
+fn test_sql_output_preserves_float_precision() ! {
+	double := 1.000000000000001
+	real := f32(0.12345678)
+	double_text := render_sql_value(vsql.new_double_precision_value(double))
+	real_text := render_sql_value(vsql.new_real_value(real))
+	assert math.f64_bits(strconv.atof64(double_text)!) == math.f64_bits(double)
+	assert f32(strconv.atof64(real_text)!) == real
 }

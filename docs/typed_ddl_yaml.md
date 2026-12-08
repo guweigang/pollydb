@@ -13,7 +13,7 @@ source for:
 
 - typed table registration
 - sidecar and CLI tooling
-- future `vsql` schema discovery
+- SQL schema discovery
 
 ## Scope
 
@@ -82,6 +82,13 @@ Optional fields:
 - `enum_values: [active, draft, done]`
 - `default_current_timestamp: true`
 - `auto_update_current_timestamp: true`
+
+For an `i64` column, `integer_bits` can be `16` or `32` to enforce the
+corresponding signed range. For a `string` column, `character_width` sets
+the maximum number of Unicode code points. Set `fixed_characters: true`
+with a positive width to require exactly that many characters. In SQL
+the constrained columns appear as `SMALLINT`, `INTEGER`, `VARCHAR(n)`,
+or `CHAR(n)`.
 
 ## Index fields
 
@@ -192,11 +199,11 @@ The current CLI loop is:
 Examples:
 
 ```bash
-pollydb validate-schema ./agentview/codex_schema.yml
-pollydb describe-schema ./agentview/codex_schema.yml entries
-pollydb preview-schema-update ./agentview/codex_schema.yml
-pollydb plan-schema-update ./agentview/codex_schema.yml
-pollydb register-schema ./agentview/codex_schema.yml
+polly validate-schema ./agentview/codex_schema.yml
+polly describe-schema ./agentview/codex_schema.yml entries
+polly preview-schema-update ./agentview/codex_schema.yml
+polly plan-schema-update ./agentview/codex_schema.yml
+polly register-schema ./agentview/codex_schema.yml
 ```
 
 `register-schema` now runs a preflight preview first. If any table would hit

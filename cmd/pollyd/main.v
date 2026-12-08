@@ -1,0 +1,229 @@
+module main
+
+import os
+import pollypg
+import pollysql
+import storage
+import strconv
+import vsql
+
+const usage = 'Usage:
+  pollyd [--pg-port PORT] [--http-addr ADDR]
+  pollyd [--pg-port PORT] REPOSITORY [BRANCH [HTTP_ADDR]]
+  pollyd --engine file [--pg-port PORT] PATH
+  pollyd --engine memory [--pg-port PORT]
+  pollyd --db NAME=ENGINE[:PATH] [--db NAME=ENGINE[:PATH] ...]
+         [--pg-port PORT] [--http-addr ADDR]
+
+PostgreSQL listens on 127.0.0.1:5432 by default.
+PollyTree also provides the PollyLink HTTP API on 127.0.0.1:19191 by default.
+In named mode, connect with dbname=NAME. Use a repository or file path
+for the pollytree and file engines. Memory databases use NAME=memory.
+Without a database argument, pollyd discovers durable databases from Meta.'
+
+struct DaemonOptions {
+	engine             pollysql.Engine
+	database           string
+	branch             string
+	http_addr          string
+	pg_port            int
+	databases          []NamedDatabase
+	discover_from_meta bool
+}
+
+fn parse_daemon_options(args []string) !DaemonOptions {
+	mut engine := pollysql.Engine.pollytree
+	mut pg_port := 5432
+	mut http_addr := ''
+	mut explicit_engine := false
+	mut databases := []NamedDatabase{}
+	mut names := map[string]bool{}
+	mut positional := []string{}
+	mut i := 0
+	for i < args.len {
+		arg := args[i]
+		i++
+		match arg {
+			'--engine', '--pg-port', '--db', '--http-addr' {
+				if i == args.len {
+					return error('${arg} requires a value')
+				}
+				value := args[i]
+				i++
+				match arg {
+					'--engine' {
+						explicit_engine = true
+						engine = pollysql.parse_engine(value)!
+					}
+					'--pg-port' {
+						pg_port = strconv.atoi(value) or { return error('invalid PostgreSQL port: ${value}') }
+						if pg_port < 0 || pg_port > 65535 {
+							return error('invalid PostgreSQL port: ${value}')
+						}
+					}
+					'--db' {
+						config := parse_named_database(value)!
+						if config.name in names {
+							return error('duplicate database name: ${config.name}')
+						}
+						names[config.name] = true
+						databases << config
+					}
+					'--http-addr' {
+						if value == '' {
+							return error('--http-addr requires a listen address')
+						}
+						http_addr = value
+					}
+					else {}
+				}
+			}
+			else {
+				if arg.starts_with('-') {
+					return error('unknown option: ${arg}')
+				}
+				positional << arg
+			}
+		}
+	}
+	if databases.len > 0 {
+		if positional.len != 0 || explicit_engine {
+			return error('--db cannot be combined with --engine or positional database arguments')
+		}
+		return DaemonOptions{
+			databases: databases
+			pg_port:   pg_port
+			http_addr: if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
+		}
+	}
+	if !explicit_engine && positional.len == 0 {
+		return DaemonOptions{
+			discover_from_meta: true
+			pg_port:            pg_port
+			http_addr:          if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
+		}
+	}
+	if http_addr != '' && (engine != .pollytree || positional.len > 2) {
+		return error('--http-addr requires a PollyTree HTTP service without a positional HTTP address')
+	}
+	match engine {
+		.pollytree {
+			if positional.len > 3 {
+				return error('expected at most a repository, branch, and HTTP address')
+			}
+			return DaemonOptions{
+				engine:    engine
+				database:  if positional.len > 0 { os.real_path(positional[0]) } else { os.getwd() }
+				branch:    if positional.len > 1 { positional[1] } else { '' }
+				http_addr: if positional.len > 2 {
+					positional[2]
+				} else if http_addr != '' {
+					http_addr
+				} else {
+					'127.0.0.1:19191'
+				}
+				pg_port:   pg_port
+			}
+		}
+		.file {
+			if positional.len != 1 {
+				return error('the file engine requires one .pollydb path')
+			}
+			return DaemonOptions{
+				engine:   engine
+				database: os.abs_path(positional[0])
+				pg_port:  pg_port
+			}
+		}
+		.memory {
+			if positional.len != 0 {
+				return error('the memory engine does not take a database path')
+			}
+			return DaemonOptions{
+				engine:  engine
+				pg_port: pg_port
+			}
+		}
+	}
+}
+
+fn detect_default_branch(root_dir string) string {
+	path := os.join_path(root_dir, '.pollydb', 'repo.meta')
+	if os.exists(path) {
+		repo := storage.Repository.open(path) or { return 'main' }
+		return repo.default_branch
+	}
+	return 'main'
+}
+
+fn sql_connections(options DaemonOptions, default_branch string) !pollypg.PgConnectionFactory {
+	path := options.database
+	match options.engine {
+		.pollytree {
+			branch := if options.branch == '' { default_branch } else { options.branch }
+			return fn [path, default_branch, branch] () !&vsql.Connection {
+				return pollysql.open(path, default_branch, branch)
+			}
+		}
+		.file {
+			return fn [path] () !&vsql.Connection {
+				return pollysql.open_file_database(path)
+			}
+		}
+		.memory {
+			mut database := storage.MemoryDatabase.new('main')!
+			return fn [mut database] () !&vsql.Connection {
+				return pollysql.open_memory(mut database, 'main')
+			}
+		}
+	}
+}
+
+fn run_daemon(options DaemonOptions) ! {
+	if options.discover_from_meta {
+		run_meta_databases(options)!
+		return
+	}
+	if options.databases.len > 0 {
+		run_named_databases(options)!
+		return
+	}
+
+	default_branch := if options.engine == .pollytree {
+		detect_default_branch(options.database)
+	} else {
+		'main'
+	}
+	connections := sql_connections(options, default_branch)!
+	mut connection := connections()!
+	connection.close()
+
+	mut pg_listener := pollypg.listen_pg(options.pg_port) or {
+		return error('PostgreSQL listen failed on 127.0.0.1:${options.pg_port}: ${err}')
+	}
+	defer {
+		pg_listener.close() or {}
+	}
+
+	if options.engine == .pollytree {
+		start_repository_http(options.database, default_branch, options.http_addr)!
+	}
+	pollypg.serve_pg_listener(mut pg_listener, connections, false)!
+}
+
+fn main() {
+	args := if os.args.len > 1 && os.args[1] == '--' { os.args[2..] } else { os.args[1..] }
+	if args.len > 0 && args[0] in ['-h', '--help', 'help'] {
+		println(usage)
+		return
+	}
+	options := parse_daemon_options(args) or {
+		eprintln('pollyd: ${err}')
+		eprintln(usage)
+		exit(1)
+	}
+	run_daemon(options) or {
+		eprintln('pollyd: ${err}')
+		exit(1)
+	}
+}

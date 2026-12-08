@@ -93,27 +93,16 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p "${VMODULES}"
-          cp -R .ci-deps/vmarkdown/. "${VMODULES}"
+          mkdir -p "${VMODULES}/vmarkdown"
+          cp -R .ci-deps/vmarkdown/. "${VMODULES}/vmarkdown/"
 
       - name: Stage vmarkdown module (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force $env:VMODULES | Out-Null
-          Copy-Item -Recurse -Force .ci-deps/vmarkdown/* $env:VMODULES
-
-      - name: Patch vmarkdown callback exports (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bridgeHeader = Join-Path $env:VMODULES 'vmarkdown\c\md4c_bridge.h'
-          $bridgeContent = Get-Content -Raw $bridgeHeader
-          $exportFallback = "#include `"md4c.h`"`r`n`r`n#ifndef VV_EXP`r`n#define VV_EXP`r`n#endif"
-          $bridgeContent = $bridgeContent.Replace('#include "md4c.h"', $exportFallback)
-          $bridgeContent = $bridgeContent.Replace('int vmarkdown_', 'VV_EXP int vmarkdown_')
-          $bridgeContent = $bridgeContent.Replace('void vmarkdown_debug_log', 'VV_EXP void vmarkdown_debug_log')
-          Set-Content -NoNewline -Path $bridgeHeader -Value $bridgeContent
+          $moduleDir = Join-Path $env:VMODULES 'vmarkdown'
+          New-Item -ItemType Directory -Force $moduleDir | Out-Null
+          Copy-Item -Recurse -Force .ci-deps/vmarkdown/* $moduleDir
 
       - name: Check out USearch ${{ env.USEARCH_VERSION }}
         uses: actions/checkout@v7
@@ -185,6 +174,14 @@ jobs:
           if (-not $usearchLib) { throw "USearch static C library was not produced" }
           Copy-Item $usearchLib.FullName thirdparty/native/lib/libusearch_static_c.lib
 
+      - name: Set up Rust for pgwire
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview'
+        shell: bash
+        run: |
+          rustup update stable
+          rustup default stable
+          cargo --version
+
       - name: Show toolchain versions
         shell: bash
         run: |
@@ -196,13 +193,19 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview'
         shell: bash
         run: |
-          v ${{ matrix.v_flags }} -d usearch -o pollydb-ci cmd/pollydb
-          v ${{ matrix.v_flags }} -d usearch -o agentview-ci cmd/agentview_cli
+          v ${{ matrix.v_flags }} run scripts/build.v build ${{ matrix.v_flags }} -d usearch
+
+      - name: Compare pollyd against PostgreSQL
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install --yes postgresql libpq-dev
+          python3 scripts/pgwire_compare.py
 
       - name: Run test suite with USearch enabled (Linux and macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: v ${{ matrix.v_flags }} -d usearch test storage/ memory/ query/ agentview/ cmd/
+        run: v run scripts/build.v test -d usearch
 
       - name: Run test suite with USearch enabled (Windows)
         if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
@@ -211,7 +214,7 @@ jobs:
           $env:VTMP = 'D:\vtmp'
           New-Item -ItemType Directory -Force $env:VTMP | Out-Null
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
-          v -cc msvc -d usearch test storage/ memory/ query/ agentview/ cmd/
+          v -cc msvc run scripts/build.v test -cc msvc -d usearch
 
       - name: Run AgentView test with USearch enabled (Windows diagnostic)
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-agentview'

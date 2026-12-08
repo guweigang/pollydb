@@ -564,7 +564,7 @@ Projector freshness is now visible through:
 - `projection_states_at_branch(...)`
 - `status_report()`
 - `inspect(...)`
-- `pollydb projectors`
+- `polly projectors`
 
 Projector definitions now also carry scheduling hints:
 
@@ -592,12 +592,12 @@ These policies are exposed through `GroupCommitOptions.aggregate_projection_refr
 
 CLI projector registration now supports:
 
-- `pollydb register-aggregate-projection <root_dir> <branch> <name> <table_name> <column_name> [json_path] [priority] [cost_hint]`
+- `polly register-aggregate-projection <root_dir> <branch> <name> <table_name> <column_name> [json_path] [priority] [cost_hint]`
 
 Example:
 
-- `pollydb register-aggregate-projection /tmp/mydb main sum_metrics metrics id "" 500 low`
-- `pollydb register-aggregate-projection /tmp/mydb main sum_payload events payload amount.total 200 high`
+- `polly register-aggregate-projection /tmp/mydb main sum_metrics metrics id "" 500 low`
+- `polly register-aggregate-projection /tmp/mydb main sum_payload events payload amount.total 200 high`
 
 ## Durability Modes
 

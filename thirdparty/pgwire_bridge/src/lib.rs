@@ -1,0 +1,572 @@
+use std::ffi::c_void;
+use std::fmt::Debug;
+use std::io;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
+#[cfg(windows)]
+use std::os::windows::io::{BorrowedSocket, RawSocket};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::{Sink, SinkExt, stream};
+use pgwire::api::auth::StartupHandler;
+use pgwire::api::portal::{Format, Portal};
+use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler, send_ready_for_query};
+use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::stmt::QueryParser;
+use pgwire::api::store::PortalStore;
+use pgwire::api::{
+    ClientInfo, ClientPortalStore, ErrorHandler, NoopHandler, PgWireServerHandlers, Type,
+};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::extendedquery::{Execute, Sync as PgSync};
+use pgwire::messages::response::TransactionStatus;
+use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+
+mod numeric;
+use numeric::ExactNumeric;
+
+type Emit = extern "C" fn(*mut c_void, *const u8, u64);
+type Dispatch = extern "C" fn(*mut c_void, *const u8, u64, *mut c_void, Emit);
+
+#[derive(Clone, Copy)]
+struct Bridge {
+    context: usize,
+    dispatch: Dispatch,
+}
+
+#[derive(Default, Serialize)]
+struct Request<'a> {
+    operation: &'a str,
+    session: i64,
+    database: &'a str,
+    sql: &'a str,
+    statement: i32,
+    parameter_oids: Vec<u32>,
+    values: Vec<Cell>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cell {
+    is_null: bool,
+    value: String,
+}
+
+impl Cell {
+    fn new(value: Option<String>) -> Self {
+        Self {
+            is_null: value.is_none(),
+            value: value.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Field {
+    name: String,
+    oid: u32,
+    size: i16,
+    modifier: i32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Reply {
+    sqlstate: String,
+    message: String,
+    statement: i32,
+    parameter_oids: Vec<u32>,
+    fields: Vec<Field>,
+    rows: Vec<Vec<Cell>>,
+    tag: String,
+    transaction: String,
+}
+
+fn error(severity: &str, state: &str, message: impl Into<String>) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        severity.into(),
+        state.into(),
+        message.into(),
+    )))
+}
+
+fn api_error(err: impl std::error::Error + Send + Sync + 'static) -> PgWireError {
+    PgWireError::ApiError(Box::new(err))
+}
+
+extern "C" fn receive(output: *mut c_void, bytes: *const u8, len: u64) {
+    // Dispatch calls receive synchronously. PollyDB owns the reply only for this call.
+    unsafe { &mut *output.cast::<Vec<u8>>() }
+        .extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len as usize) });
+}
+
+#[derive(Clone)]
+struct Session {
+    id: i64,
+    bridge: Bridge,
+}
+
+impl Session {
+    fn request(&self, mut request: Request<'_>) -> PgWireResult<Reply> {
+        request.session = self.id;
+        let input = serde_json::to_vec(&request).map_err(api_error)?;
+        let mut reply = Vec::<u8>::new();
+        (self.bridge.dispatch)(
+            self.bridge.context as *mut c_void,
+            input.as_ptr(),
+            input.len() as u64,
+            (&mut reply as *mut Vec<u8>).cast(),
+            receive,
+        );
+        let reply: Reply = serde_json::from_slice(&reply).map_err(|err| {
+            error(
+                "ERROR",
+                "XX000",
+                format!("invalid PollyDB bridge reply: {err}"),
+            )
+        })?;
+        if !reply.sqlstate.is_empty() {
+            let severity = if request.operation == "open" {
+                "FATAL"
+            } else {
+                "ERROR"
+            };
+            return Err(error(severity, &reply.sqlstate, reply.message));
+        }
+        Ok(reply)
+    }
+}
+
+struct Prepared {
+    session: Session,
+    id: i32,
+    parameters: Vec<Type>,
+    fields: Vec<Field>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let _ = self.session.request(Request {
+            operation: "forget",
+            statement: self.id,
+            ..Default::default()
+        });
+    }
+}
+
+fn pg_type(oid: u32) -> PgWireResult<Type> {
+    Type::from_oid(oid).ok_or_else(|| {
+        error(
+            "ERROR",
+            "0A000",
+            format!("unsupported PostgreSQL type OID {oid}"),
+        )
+    })
+}
+
+impl Field {
+    fn describe(&self, format: FieldFormat) -> PgWireResult<FieldInfo> {
+        Ok(
+            FieldInfo::new(self.name.clone(), None, None, pg_type(self.oid)?, format)
+                .with_type_size(self.size)
+                .with_type_modifier(self.modifier),
+        )
+    }
+}
+
+fn fields(columns: &[Field], format: &Format) -> PgWireResult<Vec<FieldInfo>> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| column.describe(format.format_for(i)))
+        .collect()
+}
+
+#[async_trait]
+impl StartupHandler for Session {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if let PgWireFrontendMessage::Startup(startup) = &message {
+            let database = startup
+                .parameters
+                .get("database")
+                .or_else(|| startup.parameters.get("user"))
+                .map(String::as_str)
+                .unwrap_or("postgres");
+            self.request(Request {
+                operation: "open",
+                database,
+                ..Default::default()
+            })?;
+        }
+        NoopHandler.on_startup(client, message).await
+    }
+}
+
+// Errors can arrive before Execute (for example, while parsing or binding).
+// pgwire handles discarding through Sync; mark the SQL transaction failed here.
+impl ErrorHandler for Session {
+    fn on_error<C: ClientInfo>(&self, _client: &C, _error: &mut PgWireError) {
+        let _ = self.request(Request {
+            operation: "abort",
+            ..Default::default()
+        });
+    }
+}
+
+struct Handlers(Arc<Session>);
+
+impl PgWireServerHandlers for Handlers {
+    fn error_handler(&self) -> Arc<impl ErrorHandler> {
+        self.0.clone()
+    }
+
+    fn startup_handler(&self) -> Arc<impl StartupHandler> {
+        self.0.clone()
+    }
+
+    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+        self.0.clone()
+    }
+
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        self.0.clone()
+    }
+}
+
+#[async_trait]
+impl QueryParser for Session {
+    type Statement = Arc<Prepared>;
+
+    async fn parse_sql<C>(
+        &self,
+        _client: &C,
+        sql: &str,
+        types: &[Option<Type>],
+    ) -> PgWireResult<Arc<Prepared>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        let reply = self.request(Request {
+            operation: "prepare",
+            sql,
+            parameter_oids: types
+                .iter()
+                .map(|ty| ty.as_ref().map_or(0, Type::oid))
+                .collect(),
+            ..Default::default()
+        })?;
+        let parameters = reply
+            .parameter_oids
+            .into_iter()
+            .map(pg_type)
+            .collect::<PgWireResult<_>>()?;
+        Ok(Arc::new(Prepared {
+            session: self.clone(),
+            id: reply.statement,
+            parameters,
+            fields: reply.fields,
+        }))
+    }
+
+    fn get_parameter_types(&self, stmt: &Arc<Prepared>) -> PgWireResult<Vec<Type>> {
+        Ok(stmt.parameters.clone())
+    }
+
+    fn get_result_schema(
+        &self,
+        stmt: &Arc<Prepared>,
+        format: Option<&Format>,
+    ) -> PgWireResult<Vec<FieldInfo>> {
+        fields(&stmt.fields, format.unwrap_or(&Format::UnifiedText))
+    }
+}
+
+fn decode_parameter(portal: &Portal<Arc<Prepared>>, index: usize, ty: &Type) -> PgWireResult<Cell> {
+    macro_rules! parse {
+        ($typ:ty) => {
+            portal.parameter::<$typ>(index, ty)?.map(|v| v.to_string())
+        };
+    }
+    let value = match *ty {
+        Type::BOOL => parse!(bool),
+        Type::INT2 => parse!(i16),
+        Type::INT4 => parse!(i32),
+        Type::INT8 => parse!(i64),
+        Type::FLOAT4 => parse!(f32),
+        Type::FLOAT8 => parse!(f64),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR => portal.parameter::<String>(index, ty)?,
+        Type::NUMERIC => portal
+            .parameter::<ExactNumeric>(index, ty)?
+            .map(ExactNumeric::into_plain)
+            .transpose()
+            .map_err(|err| error("ERROR", "0A000", err.to_string()))?,
+        _ => {
+            return Err(error(
+                "ERROR",
+                "0A000",
+                format!("unsupported parameter type {ty}"),
+            ));
+        }
+    };
+    Ok(Cell::new(value))
+}
+
+fn encode_cell(encoder: &mut DataRowEncoder, field: &FieldInfo, cell: Cell) -> PgWireResult<()> {
+    if cell.is_null {
+        return encoder.encode_field(&None::<String>);
+    }
+    let value = cell.value;
+    macro_rules! encode {
+        ($typ:ty) => {
+            encoder.encode_field(&value.parse::<$typ>().map_err(api_error)?)
+        };
+    }
+    match field.datatype() {
+        &Type::BOOL => encoder.encode_field(&value.eq_ignore_ascii_case("true")),
+        &Type::INT2 => encode!(i16),
+        &Type::INT4 => encode!(i32),
+        &Type::INT8 => encode!(i64),
+        &Type::FLOAT4 => encode!(f32),
+        &Type::FLOAT8 => encode!(f64),
+        &Type::NUMERIC => encoder.encode_field(
+            &ExactNumeric::parse(&value).map_err(|err| error("ERROR", "22003", err.to_string()))?,
+        ),
+        &Type::TEXT | &Type::VARCHAR | &Type::BPCHAR => encoder.encode_field(&value),
+        _ if field.format() == FieldFormat::Text => encoder.encode_field(&value),
+        ty => Err(error(
+            "ERROR",
+            "0A000",
+            format!("unsupported binary result type {ty}"),
+        )),
+    }
+}
+
+fn response(reply: Reply, format: &Format) -> PgWireResult<Response> {
+    if reply.fields.is_empty() {
+        return Ok(match reply.tag.as_str() {
+            "" => Response::EmptyQuery,
+            "START TRANSACTION" => Response::TransactionStart(Tag::new("BEGIN")),
+            "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(&reply.tag)),
+            _ => Response::Execution(Tag::new(&reply.tag)),
+        });
+    }
+    let schema = Arc::new(fields(&reply.fields, format)?);
+    // Keep row encodings lazy so pgwire can resume a suspended portal.
+    let mut encoder = DataRowEncoder::new(schema.clone());
+    let row_schema = schema.clone();
+    let rows = stream::iter(reply.rows.into_iter().map(move |row| {
+        if row.len() != row_schema.len() {
+            return Err(error("ERROR", "XX000", "invalid PollyDB row width"));
+        }
+        for (field, cell) in row_schema.iter().zip(row) {
+            encode_cell(&mut encoder, field, cell)?;
+        }
+        Ok(encoder.take_row())
+    }));
+    let mut result = QueryResponse::new(schema, rows);
+    // pgwire appends the number of rows. INSERT includes the legacy OID field.
+    if let Some((command, _)) = reply.tag.rsplit_once(' ') {
+        result.set_command_tag(command);
+    }
+    Ok(Response::Query(result))
+}
+
+#[async_trait]
+impl SimpleQueryHandler for Session {
+    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        if query
+            .trim_matches(|c: char| c.is_whitespace() || c == ';')
+            .is_empty()
+        {
+            return Ok(vec![Response::EmptyQuery]);
+        }
+        let reply = self.request(Request {
+            operation: "query",
+            sql: query,
+            ..Default::default()
+        })?;
+        Ok(vec![response(reply, &Format::UnifiedText)?])
+    }
+}
+
+#[async_trait]
+impl ExtendedQueryHandler for Session {
+    type Statement = Arc<Prepared>;
+    type QueryParser = Session;
+
+    fn query_parser(&self) -> Arc<Session> {
+        Arc::new(self.clone())
+    }
+
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let previous = client.transaction_status();
+        self._on_execute(client, message).await?;
+        if previous != TransactionStatus::Idle
+            && client.transaction_status() == TransactionStatus::Idle
+        {
+            client.portal_store().clear_portals();
+        }
+        Ok(())
+    }
+
+    async fn on_sync<C>(&self, client: &mut C, _message: PgSync) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let status = match self.request(Request {
+            operation: "sync",
+            ..Default::default()
+        }) {
+            Ok(reply) => match reply.transaction.as_str() {
+                "T" => TransactionStatus::Transaction,
+                "E" => TransactionStatus::Error,
+                _ => TransactionStatus::Idle,
+            },
+            Err(err) => {
+                // A commit error belongs to this Sync. Send it before ReadyForQuery;
+                // returning it would make pgwire wait for another Sync.
+                let info: ErrorInfo = err.into();
+                client
+                    .feed(PgWireBackendMessage::ErrorResponse(info.into()))
+                    .await?;
+                TransactionStatus::Idle
+            }
+        };
+        if status == TransactionStatus::Idle {
+            client.portal_store().clear_portals();
+        }
+        client.set_transaction_status(status);
+        send_ready_for_query(client, status).await
+    }
+
+    async fn do_query<C>(
+        &self,
+        _client: &mut C,
+        portal: &Portal<Arc<Prepared>>,
+        _max_rows: usize,
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        let prepared = &portal.statement.statement;
+        if portal.parameter_len() != prepared.parameters.len() {
+            return Err(error(
+                "ERROR",
+                "08P01",
+                "incorrect number of PostgreSQL parameters",
+            ));
+        }
+        let values = prepared
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| decode_parameter(portal, i, ty))
+            .collect::<PgWireResult<_>>()?;
+        let reply = self.request(Request {
+            operation: "execute",
+            statement: prepared.id,
+            values,
+            ..Default::default()
+        })?;
+        response(reply, &portal.result_column_format)
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_listener(handle: i32) -> io::Result<std::net::TcpListener> {
+    unsafe { BorrowedFd::borrow_raw(handle) }
+        .try_clone_to_owned()
+        .map(std::net::TcpListener::from)
+}
+
+#[cfg(windows)]
+fn duplicate_listener(handle: i32) -> io::Result<std::net::TcpListener> {
+    // V stores its Winsock handle in an int.
+    unsafe { BorrowedSocket::borrow_raw(handle as u32 as RawSocket) }
+        .try_clone_to_owned()
+        .map(std::net::TcpListener::from)
+}
+
+fn serve(fd: i32, bridge: Bridge, verbose: bool) -> io::Result<()> {
+    // V owns the original listener. The current-thread runtime also keeps all
+    // calls into the V SQL engine on the thread that entered the bridge.
+    let listener = duplicate_listener(fd)?;
+    listener.set_nonblocking(true)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let listener = TcpListener::from_std(listener)?;
+            let mut id = 0;
+            loop {
+                let (socket, _) = listener.accept().await?;
+                id += 1;
+                let session = Arc::new(Session { id, bridge });
+                tokio::spawn(async move {
+                    if let Err(err) = pgwire::tokio::process_socket(
+                        socket,
+                        None,
+                        Arc::new(Handlers(session.clone())),
+                    )
+                    .await
+                    {
+                        if verbose {
+                            eprintln!("pgwire: {err}");
+                        }
+                    }
+                    let _ = session.request(Request {
+                        operation: "close",
+                        ..Default::default()
+                    });
+                });
+            }
+        })
+}
+
+/// # Safety
+/// The listener and callback context must stay valid until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polly_pgwire_serve(
+    fd: i32,
+    context: *mut c_void,
+    dispatch: Dispatch,
+    verbose: bool,
+) -> i32 {
+    match serve(
+        fd,
+        Bridge {
+            context: context as usize,
+            dispatch,
+        },
+        verbose,
+    ) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("pgwire: {err}");
+            1
+        }
+    }
+}
