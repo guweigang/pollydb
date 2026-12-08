@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && (inputs.scope == 'windows-agentview' || inputs.scope == 'windows-full') && '[{"name":"Windows x64","os":"windows-latest","v_flags":"-cc msvc"}]' || '[{"name":"Linux x64","os":"ubuntu-latest","v_flags":""},{"name":"macOS","os":"macos-latest","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc msvc"}]') }}
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && (inputs.scope == 'windows-agentview' || inputs.scope == 'windows-full') && '[{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' || '[{"name":"Linux x64","os":"ubuntu-latest","v_flags":""},{"name":"macOS","os":"macos-latest","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]') }}
 
     steps:
       - name: Check out PollyTree
@@ -174,6 +174,19 @@ jobs:
           if (-not $usearchLib) { throw "USearch static C library was not produced" }
           Copy-Item $usearchLib.FullName thirdparty/native/lib/libusearch_static_c.lib
 
+      - name: Set up clang-cl (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) {
+            $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+            if (-not (Test-Path (Join-Path $llvmBin 'clang-cl.exe'))) {
+              choco install llvm --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            $llvmBin >> $env:GITHUB_PATH
+          }
+
       - name: Set up Rust for pgwire
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview'
         shell: bash
@@ -214,7 +227,8 @@ jobs:
           $env:VTMP = 'D:\vtmp'
           New-Item -ItemType Directory -Force $env:VTMP | Out-Null
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
-          v -cc msvc run scripts/build.v test -cc msvc -d usearch
+          $env:VJOBS = '2'
+          v -cc clang-cl run scripts/build.v test -cc clang-cl -d usearch
 
       - name: Run AgentView test with USearch enabled (Windows diagnostic)
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-agentview'
@@ -223,4 +237,4 @@ jobs:
           $env:VTMP = 'D:\vtmp'
           New-Item -ItemType Directory -Force $env:VTMP | Out-Null
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
-          v -cc msvc -d usearch -stats agentview/agentview_test.v
+          v -cc clang-cl -d usearch -stats agentview/agentview_test.v

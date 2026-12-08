@@ -32,9 +32,10 @@ make test V_ARGS='-d usearch'              # test with USearch, as in CI
 
 Binaries go to `build/`. The `pollyd` build and the full test suite require
 Rust and Cargo to build the PostgreSQL listener. For a build without Make, run
-`v run scripts/build.v build` or `v run scripts/build.v test`. On Windows with
-MSVC, run `v -cc msvc run scripts/build.v build -cc msvc` and add
-`thirdparty/native/bin` to `PATH` before running executables or tests.
+`v run scripts/build.v build` or `v run scripts/build.v test`. On Windows,
+use `clang-cl` with the MSVC SDK and libraries. Run
+`v -cc clang-cl run scripts/build.v build` and add `thirdparty/native/bin` to
+`PATH` before running executables or tests.
 Flags after the target are forwarded to the V commands that build or test PollyTree.
 
 ## Project focus

@@ -68,6 +68,8 @@ fn build_cli(target string, flags []string) ! {
 	mut args := flags.clone()
 	if target == 'pollyd' {
 		build_pgwire()!
+	}
+	if target == 'pollyd' || os.user_os() == 'windows' {
 		args = native_compiler_flags(flags)
 	}
 	args << ['-o', output, cli_sources[target]]
@@ -78,7 +80,7 @@ fn native_compiler_flags(flags []string) []string {
 	if '-cc' in flags {
 		return flags.clone()
 	}
-	compiler := if os.user_os() == 'windows' { 'msvc' } else { 'cc' }
+	compiler := if os.user_os() == 'windows' { 'clang-cl' } else { 'cc' }
 	mut selected := ['-cc', compiler]
 	selected << flags
 	return selected
