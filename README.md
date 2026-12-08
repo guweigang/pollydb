@@ -24,6 +24,7 @@ described in [thirdparty/README.md](thirdparty/README.md). SQLite3 must support 
 ```sh
 make                                      # build polly, pollyd, and AgentView
 make pollyd                               # build the server
+make ai_pr_demo                            # build the AI PR demo
 make test                                 # run the CI test selection
 make build V_ARGS='-prod -d usearch'       # build with USearch
 make test V_ARGS='-d usearch'              # test with USearch, as in CI
@@ -55,6 +56,7 @@ If you are orienting to the current PollyDB surface, start here:
 - planner/query capability introspection: [docs/query_planner_introspection.md](/Users/guweigang/Source/pollytree/docs/query_planner_introspection.md)
 - memory reflector roadmap: [docs/memory_reflector_roadmap.md](/Users/guweigang/Source/pollytree/docs/memory_reflector_roadmap.md)
 - memory schema capabilities: [docs/memory_schema_capabilities.md](/Users/guweigang/Source/pollytree/docs/memory_schema_capabilities.md)
+- cross-platform build retrospective: [docs/cross_platform_build_retrospective.md](docs/cross_platform_build_retrospective.md)
 - CLI-first walkthrough: [docs/tutorial.md](/Users/guweigang/Source/pollytree/docs/tutorial.md)
 
 The current recommended query model is:
