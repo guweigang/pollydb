@@ -163,7 +163,6 @@ jobs:
           Copy-Item -Recurse -Force .ci-deps/vmarkdown/* $moduleDir
 
       - name: Check out USearch ${{ env.USEARCH_VERSION }}
-        if: inputs.scope != 'release-binaries'
         uses: actions/checkout@v7
         with:
           repository: unum-cloud/usearch
@@ -199,9 +198,13 @@ jobs:
           Resolve-Path thirdparty/native/bin | ForEach-Object { $_.Path | Out-File -FilePath $env:GITHUB_PATH -Append }
 
       - name: Build USearch C library (Linux and macOS)
-        if: runner.os != 'Windows' && inputs.scope != 'release-binaries'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
+          if [[ "$RUNNER_OS" == Linux && "${{ inputs.scope }}" == release-binaries ]]; then
+            # Do not limit release packages to the GitHub runner's CPU instruction set.
+            sed -i 's/-march=native/-march=x86-64/g' .ci-deps/usearch/CMakeLists.txt
+          fi
           cmake -S .ci-deps/usearch -B .ci-deps/usearch-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DUSEARCH_BUILD_LIB_C=ON \
@@ -217,7 +220,7 @@ jobs:
           test -f thirdparty/native/lib/libusearch_c.so || test -f thirdparty/native/lib/libusearch_c.dylib
 
       - name: Build USearch C library (Windows)
-        if: runner.os == 'Windows' && inputs.scope != 'release-binaries'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cmake -S .ci-deps/usearch -B .ci-deps/usearch-build -A x64 `
@@ -232,6 +235,11 @@ jobs:
           $usearchLib = Get-ChildItem .ci-deps/usearch-build -Recurse -Filter *usearch_static_c.lib | Select-Object -First 1
           if (-not $usearchLib) { throw "USearch static C library was not produced" }
           Copy-Item $usearchLib.FullName thirdparty/native/lib/libusearch_static_c.lib
+          if ('${{ inputs.scope }}' -eq 'release-binaries') {
+            $usearchDll = Get-ChildItem .ci-deps/usearch-build -Recurse -Filter '*usearch_c.dll' | Select-Object -First 1
+            if (-not $usearchDll) { throw "USearch DLL was not produced" }
+            Copy-Item $usearchDll.FullName thirdparty/native/bin/libusearch_c.dll
+          }
 
       - name: Set up clang-cl (Windows)
         if: runner.os == 'Windows'
@@ -322,8 +330,8 @@ jobs:
             macOS) flags=(-cc cc -cflags '-Wl,-headerpad_max_install_names') ;;
             Windows) flags=(-cc clang-cl) ;;
           esac
-          v "${flags[@]}" run scripts/build.v polly "${flags[@]}"
-          v "${flags[@]}" run scripts/build.v pollyd "${flags[@]}"
+          v "${flags[@]}" run scripts/build.v polly "${flags[@]}" -d usearch
+          v "${flags[@]}" run scripts/build.v pollyd "${flags[@]}" -d usearch
 
       - name: Package and verify the release binaries
         if: inputs.scope == 'release-binaries'

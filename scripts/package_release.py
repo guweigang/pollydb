@@ -2,6 +2,7 @@
 """Package and smoke-test the native polly and pollyd binaries built in CI."""
 
 import argparse
+import ctypes as c
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ def copy_license_files(source, destination):
 
 def copy_notices(notices, system):
     copy_license_files(Path("vsql"), notices / "vsql")
+    copy_license_files(Path(".ci-deps/usearch"), notices / "usearch")
     copy_license_files(Path(os.environ["VMODULES"]) / "vmarkdown", notices / "vmarkdown")
     copy_license_files(Path(shutil.which("v")).resolve().parent, notices / "vlang")
     host = next(line.split()[1] for line in output("rustc", "-vV").splitlines()
@@ -71,6 +73,7 @@ def copy_notices(notices, system):
 
 def bundle_linux(binaries, library):
     library.mkdir()
+    shutil.copy2(Path("thirdparty/native/lib/libusearch_c.so"), library)
     for binary in binaries:
         for line in output("ldd", binary).splitlines():
             name, separator, found = line.strip().partition(" => ")
@@ -78,7 +81,7 @@ def bundle_linux(binaries, library):
                 continue
             if found == "not found":
                 raise RuntimeError(f"{binary.name}: dependency {name} is missing")
-            if name.startswith(("libsqlite3.so.", "libxxhash.so.", "libgc.so.")):
+            if name.startswith(("libsqlite3.so.", "libxxhash.so.", "libgc.so.", "libusearch_c.so")):
                 path = Path(found.split(" (", 1)[0])
                 shutil.copy2(path, library / name)
         subprocess.run(["patchelf", "--set-rpath", "$ORIGIN/lib", binary], check=True)
@@ -97,7 +100,12 @@ def macho_rpaths(path):
 def bundle_macos(binaries, library):
     library.mkdir()
     pending = [(binary, Path("build") / binary.name) for binary in binaries]
-    staged = {}
+    usearch = Path("thirdparty/native/lib/libusearch_c.dylib")
+    bundled_usearch = library / usearch.name
+    shutil.copy2(usearch, bundled_usearch)
+    bundled_usearch.chmod(0o755)
+    pending.append((bundled_usearch, usearch))
+    staged = {usearch.name: usearch}
     for target, original in pending:
         edits = []
         for dependency in macho_dependencies(original):
@@ -130,6 +138,63 @@ def bundle_macos(binaries, library):
             subprocess.run(["install_name_tool", *edits, target], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", target], check=True)
         subprocess.run(["codesign", "--verify", target], check=True)
+
+
+def smoke_test_usearch(extracted):
+    library_name = {
+        "Linux": "lib/libusearch_c.so",
+        "Darwin": "lib/libusearch_c.dylib",
+        "Windows": "libusearch_c.dll",
+    }[platform.system()]
+    library = c.CDLL(str(extracted / library_name))
+
+    class Options(c.Structure):
+        _fields_ = [
+            ("metric_kind", c.c_int), ("metric", c.c_void_p), ("quantization", c.c_int),
+            ("dimensions", c.c_size_t), ("connectivity", c.c_size_t),
+            ("expansion_add", c.c_size_t), ("expansion_search", c.c_size_t), ("multi", c.c_bool),
+        ]
+
+    err_ptr = c.POINTER(c.c_char_p)
+    handle = c.c_void_p
+    key = c.c_uint64
+    signatures = {
+        "usearch_init": (handle, (c.POINTER(Options), err_ptr)),
+        "usearch_reserve": (None, (handle, c.c_size_t, err_ptr)),
+        "usearch_add": (None, (handle, key, c.c_void_p, c.c_int, err_ptr)),
+        "usearch_search": (c.c_size_t, (
+            handle, c.c_void_p, c.c_int, c.c_size_t, c.POINTER(key), c.POINTER(c.c_float), err_ptr,
+        )),
+        "usearch_free": (None, (handle, err_ptr)),
+    }
+    for name, (result_type, arg_types) in signatures.items():
+        function = getattr(library, name)
+        function.restype = result_type
+        function.argtypes = arg_types
+
+    def call(name, *args):
+        error = c.c_char_p()
+        result = getattr(library, name)(*args, c.byref(error))
+        if error.value:
+            raise RuntimeError(f"{name}: {error.value.decode(errors='replace')}")
+        return result
+
+    cosine, f32 = 1, 1
+    index = call("usearch_init", c.byref(Options(metric_kind=cosine, quantization=f32, dimensions=2)))
+    if not index:
+        raise RuntimeError("USearch failed to create index")
+    try:
+        call("usearch_reserve", index, 2)
+        vector = c.c_float * 2
+        call("usearch_add", index, 1, vector(1, 0), f32)
+        call("usearch_add", index, 2, vector(0, 1), f32)
+        keys, distances = (key * 2)(), vector()
+        count = call("usearch_search", index, vector(0.95, 0.05), f32, 2, keys, distances)
+        if count != 2 or list(keys) != [1, 2] or not distances[0] < distances[1]:
+            raise RuntimeError(f"unexpected USearch ranking: {count}, {list(keys)}, {list(distances)}")
+    finally:
+        call("usearch_free", index)
+    print(f"Extracted USearch library passed the nearest-neighbor check: {library_name}", flush=True)
 
 
 def smoke_test(extracted, suffix, pg_config):
@@ -175,6 +240,7 @@ def smoke_test(extracted, suffix, pg_config):
     if pg_config:
         subprocess.run(["python3", "scripts/pgwire_compare.py", "--pollyd", daemon,
                         "--pg-config", pg_config], env=env, check=True)
+    smoke_test_usearch(extracted)
     print(f"Extracted binaries passed smoke tests: {extracted.name}", flush=True)
 
 
@@ -221,7 +287,7 @@ def main():
         elif system == "Darwin":
             bundle_macos(binaries, stage / "lib")
         else:
-            for name in ("sqlite3.dll", "xxhash.dll"):
+            for name in ("sqlite3.dll", "xxhash.dll", "libusearch_c.dll"):
                 shutil.copy2(Path("thirdparty/native/bin") / name, stage / name)
 
         notices = stage / "licenses"
@@ -232,7 +298,7 @@ def main():
             f"PollyDB {args.tag} ({revision})\n{requirements[system]}\n"
             "Keep the bundled libraries alongside the executables.\n"
             "Start with polly --help and pollyd --help.\n"
-            "These binaries use the default build without optional USearch acceleration.\n",
+            "These binaries are built with USearch support. Its shared library is bundled.\n",
             encoding="utf-8",
         )
         archive = make_archive(args.output, work, package, suffix)
