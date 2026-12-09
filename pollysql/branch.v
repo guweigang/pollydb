@@ -23,6 +23,7 @@ fn (backend PollyBackend) check_branch_write_permission() ! {
 }
 
 fn (mut backend PollyBackend) switch_branch(name string) ! {
+	backend.refresh_s3_snapshot()!
 	mut guard := backend.acquire_storage()!
 	defer {
 		release_storage(mut guard)
@@ -44,6 +45,10 @@ fn branch_lookup(mut db storage.PersistentDatabase, name string) !storage.Branch
 fn (mut backend PollyBackend) stage_branch_change(change vsql.BranchChange) ! {
 	if change.action == .switch_branch {
 		return backend.switch_branch(change.target)
+	}
+	if backend.s3_repository != none && change.action in [.push_branch, .pull_branch] {
+		return error_with_code('external branch synchronization is not supported for S3 databases yet',
+			vsql.sqlstate_to_int('0A000'))
 	}
 	if backend.branch_change != none || backend.tx.has_changes() || backend.sequence_used {
 		return branch_transaction_error()
@@ -91,9 +96,6 @@ fn (mut backend PollyBackend) publish_branch_change(change vsql.BranchChange) ! 
 	}
 	backend.apply_branch_change(mut current, change) or {
 		return branch_publication_error(err)
-	}
-	if change.action == .rename && backend.branch == change.source {
-		backend.branch = change.target
 	}
 }
 

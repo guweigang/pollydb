@@ -313,7 +313,7 @@ pub fn (registry Registry) record_daemon_sql(entry Database, branch string, writ
 }
 
 fn (registry Registry) record_sql(entry Database, branch string, writes_committed i64, close_memory bool) ! {
-	if entry.engine == 'pollytree' {
+	if entry.engine == 'pollytree' && !entry.is_s3() {
 		return registry.sync_pollytree(entry)
 	}
 	if writes_committed == 0 && (!close_memory || entry.engine != 'memory') {

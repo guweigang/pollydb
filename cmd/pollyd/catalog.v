@@ -20,6 +20,8 @@ struct DaemonCatalog {
 mut:
 	maintenance &storage.MemoryDatabase
 	memory      map[string]LiveDatabase
+	s3_config   S3Options
+	s3_mounts   map[string]S3Mount
 }
 
 fn new_daemon_catalog(registry pollymeta.Registry) !&DaemonCatalog {
@@ -31,7 +33,12 @@ fn new_daemon_catalog(registry pollymeta.Registry) !&DaemonCatalog {
 }
 
 fn (mut catalog DaemonCatalog) database_names() ![]string {
-	mut names := catalog.registry.connectable_databases()!.keys()
+	mut names := []string{}
+	for name, entry in catalog.registry.connectable_databases()! {
+		if catalog.database_available(name, entry) {
+			names << name
+		}
+	}
 	mut mutex := catalog.mutex
 	mutex.@lock()
 	names << catalog.memory.keys()
@@ -39,6 +46,13 @@ fn (mut catalog DaemonCatalog) database_names() ![]string {
 	names << pollymeta.maintenance_database
 	names.sort()
 	return names
+}
+
+fn (catalog DaemonCatalog) database_available(name string, entry pollymeta.Database) bool {
+	if entry.is_s3() || (entry.engine == 'pollytree' && catalog.s3_config.selects(name)) {
+		return name in catalog.s3_mounts
+	}
+	return true
 }
 
 fn (mut catalog DaemonCatalog) local_database(name string) ?LiveDatabase {
@@ -60,6 +74,9 @@ fn (mut catalog DaemonCatalog) create_database_as(name string, engine_name strin
 	}
 	if !pollymeta.valid_database_name(name) {
 		return error_with_code('invalid database name: ${name}', vsql.sqlstate_to_int('42602'))
+	}
+	if engine == .pollytree && catalog.s3_config.selects(name) {
+		return error_with_code('creating S3 databases over SQL is not available yet', vsql.sqlstate_to_int('0A000'))
 	}
 	initialize := fn [engine] (location string) ! {
 		mut connection := pollysql.create_database(location, pollysql.CreateOptions{ engine: engine })!
@@ -115,9 +132,17 @@ fn (mut catalog DaemonCatalog) open_session_as(name string, actor ?pollyhub.User
 		mut db := pollysql.open_memory(mut store, 'main')!
 		return catalog.session_as(mut db, local.entry, actor)
 	}
+	if mount := catalog.s3_mounts[name] {
+		catalog.require_connect(actor, mount.entry)!
+		mut db := mount.open(if user := actor { user.name } else { '' })!
+		return catalog.session_as(mut db, mount.entry, actor)
+	}
 	databases := catalog.registry.connectable_databases()!
 	entry := databases[name] or {
 		return error_with_code('database "${name}" does not exist', vsql.sqlstate_to_int('3D000'))
+	}
+	if entry.is_s3() || (entry.engine == 'pollytree' && catalog.s3_config.selects(name)) {
+		return error_with_code('S3 database ${name} is not mounted', vsql.sqlstate_to_int('3D000'))
 	}
 	catalog.require_connect(actor, entry)!
 	engine := pollysql.parse_engine(entry.engine)!
@@ -190,7 +215,8 @@ fn (mut catalog DaemonCatalog) visible_database_names(actor ?pollyhub.User) ![]s
 		if !current.sysadmin {
 			mut names := [pollymeta.maintenance_database]
 			for entry in catalog.registry.databases()! {
-				if entry.connection_name != '' && hub_can_connect(state, current, entry.id) {
+				if entry.connection_name != '' && catalog.database_available(entry.connection_name, entry)
+					&& hub_can_connect(state, current, entry.id) {
 					names << entry.connection_name
 				}
 			}

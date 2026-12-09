@@ -18,6 +18,7 @@ struct MountedDatabases {
 	router       pollypg.PgDatabaseRouter
 	repositories map[string]RepositoryEndpoint
 	entries      map[string]pollymeta.Database
+	s3_mounts    map[string]S3Mount
 }
 
 fn parse_named_database(argument string) !NamedDatabase {
@@ -25,36 +26,43 @@ fn parse_named_database(argument string) !NamedDatabase {
 	if parts.len != 2 || parts[0] == '' || parts[0].len > 63 {
 		return error('expected --db NAME=ENGINE[:PATH]')
 	}
-	name := parts[0]
-	for b in name.bytes() {
-		if !((b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
-			|| b == `_` || b == `-`) {
-			return error('invalid database name: ${name}')
-		}
-	}
 	target := parts[1].split_nth(':', 2)
-	engine := pollysql.parse_engine(target[0])!
-	if engine == .memory {
-		if target.len != 1 {
-			return error('memory database ${name} does not take a path')
-		}
-		return NamedDatabase{ name: name, engine: engine }
+	return new_named_database(parts[0], target[0], if target.len == 2 { target[1] } else { '' },
+		target.len == 2, os.getwd())
+}
+
+fn new_named_database(name string, engine_name string, path string, has_path bool, base string) !NamedDatabase {
+	if !pollymeta.valid_database_name(name) {
+		return error('invalid database name: ${name}')
 	}
-	if target.len != 2 || target[1] == '' {
-		return error('database ${name} requires a path')
+	engine := pollysql.parse_engine(engine_name)!
+	if engine == .memory && has_path {
+		return error('memory database ${name} does not take a path')
+	}
+	if has_path && path == '' {
+		return error('database ${name} has an empty path')
 	}
 	return NamedDatabase{
 		name:     name
 		engine:   engine
-		location: os.abs_path(target[1])
+		location: resolve_daemon_path(base, path)
 	}
 }
 
-fn mount_named_databases(configs []NamedDatabase, registry ?pollymeta.Registry) !MountedDatabases {
+fn mount_named_databases(configs []NamedDatabase, registry ?pollymeta.Registry, s3_options ...S3Options) !MountedDatabases {
 	mut factories := map[string]pollypg.PgConnectionFactory{}
 	mut repositories := map[string]RepositoryEndpoint{}
 	mut entries := map[string]pollymeta.Database{}
+	s3_config := s3_options[0] or { S3Options{} }
+	s3_mounts := if meta := registry { load_s3_mounts(s3_config, configs, meta)! } else { map[string]S3Mount{} }
 	for cfg in configs {
+		if cfg.engine == .pollytree && s3_config.selects(cfg.name) {
+			if mount := s3_mounts[cfg.name] {
+				factories[cfg.name] = fn [mount] () !&vsql.Connection { return mount.open('') }
+				entries[cfg.name] = mount.entry
+			}
+			continue
+		}
 		branch := if cfg.engine == .pollytree {
 			detect_default_branch(cfg.location)
 		} else {
@@ -106,6 +114,7 @@ fn mount_named_databases(configs []NamedDatabase, registry ?pollymeta.Registry) 
 		}
 		entries:      entries
 		repositories: repositories
+		s3_mounts:    s3_mounts
 	}
 }
 
@@ -118,7 +127,7 @@ fn run_named_databases(options DaemonOptions, secured bool) ! {
 		?pollymeta.Registry(none)
 	} else {
 		?pollymeta.Registry(registry)
-	})!
+	}, options.s3)!
 	mut listener := pollypg.listen_pg(options.pg_port) or {
 		return error('PostgreSQL listen failed on 127.0.0.1:${options.pg_port}: ${err}')
 	}
@@ -138,7 +147,9 @@ fn run_named_databases(options DaemonOptions, secured bool) ! {
 			entry := mounts.entries[database] or { return error_with_code('unknown database', vsql.sqlstate_to_int('3D000')) }
 			session := HubSession{ registry: registry, user: user, database: entry }
 			session.authorize_pg(vsql.SqlAccess{ operation: 'connect' })!
-			mut db := if entry.engine == 'pollytree' {
+			mut db := if mount := mounts.s3_mounts[database] {
+				mount.open(user.name)!
+			} else if entry.engine == 'pollytree' {
 				branch := detect_default_branch(entry.location)
 				pollysql.open_managed(entry.location, branch, branch, user.name)!
 			} else {
@@ -171,6 +182,8 @@ fn run_meta_databases(options DaemonOptions, secured bool) ! {
 		registry.unlock_daemon(mut daemon_guard)
 	}
 	mut catalog := new_daemon_catalog(registry)!
+	catalog.s3_config = options.s3
+	catalog.s3_mounts = load_s3_mounts(options.s3, [], registry)!
 	restored := restore_daemon_memory(mut catalog)!
 	if !restored {
 		registry.close_daemon_memory()!
@@ -183,7 +196,7 @@ fn run_meta_databases(options DaemonOptions, secured bool) ! {
 		listener.close() or {}
 	}
 	start_backup_service(mut catalog, gate)!
-	start_http(RepositoryHttpHandler{ request_gate: gate, registry: registry, security: if secured {
+	start_http(RepositoryHttpHandler{ request_gate: gate, registry: registry, s3_config: options.s3, security: if secured {
 		?pollymeta.Registry(registry)
 	} else {
 		none

@@ -81,7 +81,7 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	} else {
 		return hub_http_response(.not_found, 'unknown repository')
 	}
-	if database.engine != 'pollytree' {
+	if database.engine != 'pollytree' || database.is_s3() || handler.s3_config.selects(name) {
 		return hub_http_response(.not_found, 'unknown repository')
 	}
 	state := registry.read_security() or { return hub_http_response(.service_unavailable, 'authorization unavailable') }

@@ -1,0 +1,211 @@
+module main
+
+import os
+import pollymeta
+import storage
+import toml
+
+struct DaemonConfig {
+mut:
+	pg_port     int = 5432
+	http_addr   string
+	trust_local bool
+	databases   []NamedDatabase
+	s3          S3Options
+}
+
+struct S3Options {
+mut:
+	uri       string
+	region    string
+	selector  []string
+	cache_dir string
+	endpoint  string
+}
+
+fn split_daemon_config_argument(args []string) !(string, []string) {
+	mut path := ''
+	mut overrides := []string{cap: args.len}
+	mut index := 0
+	for index < args.len {
+		arg := args[index]
+		index++
+		if arg == '--config' {
+			if path != '' {
+				return error('--config can only be supplied once')
+			}
+			if index == args.len || args[index] == '' || args[index].starts_with('--') {
+				return error('--config requires a path')
+			}
+			path = args[index]
+			index++
+			continue
+		}
+		overrides << arg
+		if arg in ['--engine', '--pg-port', '--db', '--http-addr', '--s3-uri', '--s3-region',
+			'--s3-databases', '--s3-cache-dir', '--s3-endpoint'] && index < args.len {
+			overrides << args[index]
+			index++
+		}
+	}
+	return path, overrides
+}
+
+fn load_daemon_config(path string) !DaemonConfig {
+	if path == '' {
+		return DaemonConfig{}
+	}
+	config_path := os.abs_path(path)
+	return read_daemon_config(config_path) or { return error('${path}: ${err.msg()}') }
+}
+
+fn read_daemon_config(path string) !DaemonConfig {
+	doc := toml.parse_file(path)!
+	base := os.dir(path)
+	mut config := DaemonConfig{}
+	for field, value in toml.ast_to_any(doc.ast.table).as_map() {
+		match field {
+			'pg_port' {
+				if value !is int && value !is i64 {
+					return error('pg_port must be an integer')
+				}
+				port := value.i64()
+				config.pg_port = if port >= 0 && port <= 65535 { int(port) } else { -1 }
+			}
+			'http_addr' { config.http_addr = config_string(value, field)! }
+			'trust_local' {
+				if value is bool {
+					config.trust_local = value
+				} else {
+					return error('trust_local must be a boolean')
+				}
+			}
+			'databases' { config.databases = read_config_mounts(value, base)! }
+			's3' { config.s3 = read_s3_config(value, base)! }
+			else { return error('unknown field ${field}') }
+		}
+	}
+	return config
+}
+
+fn config_string(value toml.Any, field string) !string {
+	if value is string {
+		return value.clone()
+	}
+	return error('${field} must be a string')
+}
+
+fn read_config_mounts(value toml.Any, base string) ![]NamedDatabase {
+	if value !is []toml.Any {
+		return error('databases must be an array of tables')
+	}
+	mut databases := []NamedDatabase{cap: value.len}
+	for entry in value {
+		if entry !is map[string]toml.Any {
+			return error('databases entries must be tables')
+		}
+		for key, _ in entry {
+			if key !in ['name', 'engine', 'path'] {
+				return error('unknown databases field ${key}')
+			}
+		}
+		name := config_string(entry['name'] or { return error('database name is required') }, 'databases.name')!
+		engine := config_string(entry['engine'] or { return error('database engine is required') }, 'databases.engine')!
+		path := if path_value := entry['path'] {
+			config_string(path_value, 'databases.path')!
+		} else {
+			''
+		}
+		databases << new_named_database(name, engine, path, 'path' in entry, base)!
+	}
+	return databases
+}
+
+fn read_s3_config(value toml.Any, base string) !S3Options {
+	if value !is map[string]toml.Any {
+		return error('s3 must be a table')
+	}
+	mut s3 := S3Options{}
+	for field, item in value {
+		match field {
+			'uri' { s3.uri = config_string(item, 's3.uri')! }
+			'endpoint' { s3.endpoint = config_string(item, 's3.endpoint')! }
+			'region' { s3.region = config_string(item, 's3.region')! }
+			'cache_dir' {
+				s3.cache_dir = resolve_daemon_path(base, config_string(item, 's3.cache_dir')!)
+			}
+			'databases' {
+				match item {
+					string {
+						if item != '*' {
+							return error('s3.databases must be a database name array or "*"')
+						}
+						s3.selector = ['*']
+					}
+					[]toml.Any {
+						for entry in item {
+							s3.selector << config_string(entry, 's3.databases entry')!
+						}
+					}
+					else { return error('s3.databases must be a database name array or "*"') }
+				}
+			}
+			else { return error('unknown s3 field ${field}') }
+		}
+	}
+	return s3
+}
+
+fn resolve_daemon_path(base string, path string) string {
+	if path == '' || os.is_abs_path(path) {
+		return path
+	}
+	return os.abs_path(os.join_path(base, path))
+}
+
+fn (mut s3 S3Options) validate() ! {
+	if s3.selector.len == 0 {
+		return
+	}
+	mut names := map[string]bool{}
+	for index, entry in s3.selector {
+		name := entry.trim_space()
+		s3.selector[index] = name
+		if name == '*' {
+			if s3.selector.len != 1 {
+				return error('S3 wildcard cannot be combined with database names')
+			}
+		} else if !pollymeta.valid_database_name(name) {
+			return error('invalid S3 database name: "${name}"')
+		}
+		if name in names {
+			return error('duplicate S3 database name: ${name}')
+		}
+		names[name] = true
+	}
+	storage.parse_s3_location(s3.uri)!
+	if s3.region.trim_space() == '' || s3.cache_dir == '' {
+		return error('S3 storage requires a region and a cache directory')
+	}
+}
+
+fn (s3 S3Options) selects(name string) bool {
+	return s3.selector == ['*'] || name in s3.selector
+}
+
+fn validate_database_mounts(databases []NamedDatabase, s3 S3Options) ! {
+	mut names := map[string]bool{}
+	for database in databases {
+		if database.name in names {
+			return error('duplicate database name: ${database.name}')
+		}
+		names[database.name] = true
+		if s3.selector != ['*'] && s3.selects(database.name) && database.engine != .pollytree {
+			return error('S3 database ${database.name} must use the pollytree engine')
+		}
+		if database.location == '' && database.engine != .memory
+			&& !(database.engine == .pollytree && s3.selects(database.name)) {
+			return error('database ${database.name} requires a path')
+		}
+	}
+}

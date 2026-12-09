@@ -21,6 +21,7 @@ struct RepositoryHttpHandler {
 	security       ?pollymeta.Registry
 	single_entry   ?pollymeta.Database
 	entries        map[string]pollymeta.Database
+	s3_config      S3Options
 }
 
 fn (handler RepositoryHttpHandler) handle(req http.Request) http.Response {
@@ -70,7 +71,7 @@ fn (handler RepositoryHttpHandler) repository_endpoint(name string) !(Repository
 	if registry := handler.registry {
 		databases := registry.connectable_databases()!
 		entry := databases[name] or { return RepositoryEndpoint{}, false }
-		if entry.engine != 'pollytree' {
+		if entry.engine != 'pollytree' || entry.is_s3() || handler.s3_config.selects(name) {
 			return RepositoryEndpoint{}, false
 		}
 		return RepositoryEndpoint{

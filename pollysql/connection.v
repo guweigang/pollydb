@@ -13,12 +13,16 @@ const sql_io_mutex = sync.new_mutex()
 
 @[heap]
 struct PollyBackend {
-	root_dir              string
 	managed_authorization bool
 	actor                 string
 	default_branch        string
 	local                 ?&storage.MemoryDatabase
 mut:
+	root_dir       string
+	s3_repository  ?storage.S3MountedRepository
+	s3_snapshot    ?storage.S3RepositorySnapshot
+	s3_cache_root  string
+	s3_checkout    string
 	connection     &vsql.Connection = unsafe { nil }
 	branch         string
 	db             storage.PersistentDatabase
@@ -70,6 +74,22 @@ pub fn open_managed(root_dir string, default_branch string, branch string, actor
 }
 
 fn open_repository(root_dir string, default_branch string, branch string, actor string, managed_authorization bool) !&vsql.Connection {
+	mut backend := open_repository_backend(root_dir, default_branch, branch, actor,
+		managed_authorization)!
+	return open_sql_backend(mut backend)
+}
+
+pub fn open_s3(mut repository storage.S3MountedRepository, actor string) !&vsql.Connection {
+	snapshot, root := repository.refresh(none)!
+	branch := snapshot.manifest.default_branch
+	mut backend := open_repository_backend(root, branch, branch, actor, actor != '')!
+	backend.s3_repository = repository
+	backend.s3_snapshot = snapshot
+	backend.s3_cache_root = root
+	return open_sql_backend(mut backend)
+}
+
+fn open_repository_backend(root_dir string, default_branch string, branch string, actor string, managed_authorization bool) !&PollyBackend {
 	mut backend := &PollyBackend{
 		root_dir:              os.real_path(root_dir)
 		actor:                 actor
@@ -86,7 +106,7 @@ fn open_repository(root_dir string, default_branch string, branch string, actor 
 		db.close_without_checkpoint()
 	}
 	db.branch(branch)!
-	return open_sql_backend(mut backend)
+	return backend
 }
 
 fn (backend PollyBackend) acquire_storage() !filelock.FileLock {
@@ -127,6 +147,29 @@ fn (mut backend PollyBackend) begin_access(read_only bool) ! {
 		backend.active = true
 		return
 	}
+	backend.refresh_s3_snapshot()!
+	if repository := backend.s3_repository {
+		if !read_only {
+			backend.s3_checkout = repository.checkout(backend.root_dir)!
+			backend.root_dir = backend.s3_checkout
+		}
+	}
+	backend.begin_repository_access(read_only) or {
+		backend.rollback()
+		return err
+	}
+}
+
+fn (mut backend PollyBackend) refresh_s3_snapshot() ! {
+	if mut repository := backend.s3_repository {
+		snapshot, root := repository.refresh(backend.s3_snapshot)!
+		backend.s3_snapshot = snapshot
+		backend.s3_cache_root = root
+		backend.root_dir = root
+	}
+}
+
+fn (mut backend PollyBackend) begin_repository_access(read_only bool) ! {
 	mut guard := backend.acquire_storage()!
 	defer {
 		release_storage(mut guard)
@@ -134,10 +177,7 @@ fn (mut backend PollyBackend) begin_access(read_only bool) ! {
 	backend.db = storage.open_database(backend.root_dir, backend.default_branch)!
 	backend.active = true
 	backend.read_only = read_only
-	backend.open_session() or {
-		backend.rollback()
-		return err
-	}
+	backend.open_session()!
 }
 
 fn (mut backend PollyBackend) open_session() ! {
@@ -167,11 +207,20 @@ fn (mut backend PollyBackend) rollback() {
 		backend.read_session = storage.DatabaseSession{}
 		backend.shared_snapshot = none
 	}
+	if backend.s3_checkout != '' {
+		os.rmdir_all(backend.s3_checkout) or {}
+		backend.s3_checkout = ''
+		backend.root_dir = backend.s3_cache_root
+	}
 }
 
 fn (mut backend PollyBackend) commit() ! {
 	if change := backend.branch_change {
 		backend.publish_branch_change(change)!
+		backend.publish_s3_checkout(map[string][]u8{})!
+		if change.action == .rename && backend.branch == change.source {
+			backend.branch = change.target
+		}
 		backend.rollback()
 		return
 	}
@@ -184,6 +233,28 @@ fn (mut backend PollyBackend) commit() ! {
 		backend.rollback()
 		return
 	}
+	checks := backend.tx.sql_sequence_counter_checks().clone()
+	backend.commit_repository()!
+	backend.publish_s3_checkout(checks)!
+	backend.rollback()
+}
+
+fn (mut backend PollyBackend) publish_s3_checkout(checks map[string][]u8) ! {
+	if mut repository := backend.s3_repository {
+		snapshot := backend.s3_snapshot or { return error('missing S3 transaction snapshot') }
+		repository.publish_checkout(backend.s3_checkout, snapshot, checks) or { return s3_sql_error(err) }
+	}
+}
+
+fn s3_sql_error(err IError) IError {
+	return match err.code() {
+		40001 { error_with_code(err.msg(), vsql.sqlstate_to_int('40001')) }
+		40003 { error_with_code(err.msg(), vsql.sqlstate_to_int('40003')) }
+		else { err }
+	}
+}
+
+fn (mut backend PollyBackend) commit_repository() ! {
 	mut guard := backend.acquire_storage()!
 	defer {
 		release_storage(mut guard)
@@ -197,7 +268,6 @@ fn (mut backend PollyBackend) commit() ! {
 		message:   backend.commit_message or { 'SQL transaction' }
 		timestamp: time.now().unix()
 	})!
-	backend.rollback()
 }
 
 fn (backend PollyBackend) tables() ![]vsql.Table {

@@ -103,6 +103,10 @@ fn (backend PollyBackend) transfer_branch(change vsql.BranchChange) ! {
 			return error_with_code('database remotes do not take an HTTP token', 22023)
 		}
 		peer := lookup_repository_database(remote.location)!
+		if peer.is_s3() {
+			return error_with_code('external branch synchronization is not supported for S3 databases yet',
+				vsql.sqlstate_to_int('0A000'))
+		}
 		if os.real_path(peer.location) == backend.root_dir {
 			return error_with_code('synchronization requires distinct repositories', 22023)
 		}

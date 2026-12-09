@@ -30,6 +30,65 @@ fn test_pollyd_options_select_the_database_and_listener() ! {
 	}
 }
 
+fn test_pollyd_toml_and_cli_merge_values_and_named_mounts() ! {
+	dir := os.join_path(os.temp_dir(), 'pollyd-config-${rand.uuid_v4()}')
+	os.mkdir_all(dir)!
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	path := os.join_path(dir, 'pollyd.toml')
+	os.write_file(path, '
+pg_port = 15432
+http_addr = "127.0.0.1:19199"
+trust_local = true
+[s3]
+uri = "s3://polly-test/production"
+region = "ap-southeast-1"
+databases = ["orders"]
+cache_dir = "cache"
+[[databases]]
+name = "orders"
+engine = "pollytree"
+[[databases]]
+name = "archive"
+engine = "file"
+path = "data/archive.pollydb"
+')!
+	config := parse_daemon_options(['--config', path])!
+	assert config.pg_port == 15432
+	assert config.http_addr == '127.0.0.1:19199'
+	assert config.trust_local
+	assert config.s3.selects('orders')
+	assert !config.s3.selects('archive')
+	assert config.s3.cache_dir == os.join_path(dir, 'cache')
+	assert config.databases[0].location == ''
+	assert config.databases[1].location == os.join_path(dir, 'data', 'archive.pollydb')
+
+	override := parse_daemon_options(['--pg-port', '0', '--s3-databases', '*', '--config', path,
+		'--db', 'scratch=memory', '--s3-cache-dir', './local-cache'])!
+	assert override.pg_port == 0
+	assert override.s3.selector == ['*']
+	assert override.s3.region == 'ap-southeast-1'
+	assert override.s3.cache_dir == os.abs_path('./local-cache')
+	assert override.databases.len == 1
+	assert override.databases[0].name == 'scratch'
+}
+
+fn test_pollyd_cli_s3_selector_validates_against_named_engines() ! {
+	s3_args := ['--s3-uri', 's3://polly-test/production', '--s3-region', 'ap-southeast-1',
+		'--s3-cache-dir', 'local-cache', '--s3-databases']
+	mut args := s3_args.clone()
+	args << ['orders, inventory', '--db', 'orders=pollytree', '--db', 'scratch=memory']
+	options := parse_daemon_options(args)!
+	assert options.s3.selector == ['orders', 'inventory']
+	for selector in ['orders,*', 'orders,orders', 'orders,', 'scratch'] {
+		mut invalid := s3_args.clone()
+		invalid << [selector, '--db', 'scratch=memory']
+		parse_daemon_options(invalid) or { continue }
+		assert false, 'accepted invalid S3 selector ${selector}'
+	}
+}
+
 fn test_pollyd_memory_connections_share_one_database() ! {
 	options := parse_daemon_options(['--engine', 'memory'])!
 	connections := sql_connections(options, 'main')!

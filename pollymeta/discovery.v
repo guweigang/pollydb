@@ -87,6 +87,9 @@ fn stable_database_name(entry Database) string {
 }
 
 fn database_present(entry Database) bool {
+	if entry.is_s3() {
+		return true
+	}
 	if entry.engine == 'file' {
 		return os.is_file(entry.location)
 	}

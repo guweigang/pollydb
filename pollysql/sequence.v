@@ -103,6 +103,14 @@ fn (mut backend PollyBackend) next_sequence_value(name vsql.Identifier) !i64 {
 	if name.schema_name !in backend.schema_names()! {
 		return error_with_code('invalid schema name: ${name.schema_name}', vsql.sqlstate_to_int('3F000'))
 	}
+	if mut repository := backend.s3_repository {
+		if backend.read_only {
+			return backend.read_session.next_s3_sequence_value(mut repository, name.schema_name,
+				name.entity_name) or { return s3_sql_error(sequence_access_error(err)) }
+		}
+		return backend.tx.next_s3_sequence_value(mut repository, name.schema_name,
+			name.entity_name) or { return s3_sql_error(sequence_access_error(err)) }
+	}
 	if backend.read_only {
 		return backend.read_session.next_sql_sequence_value(name.schema_name, name.entity_name) or {
 			return sequence_access_error(err)

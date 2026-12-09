@@ -18,6 +18,8 @@ const usage = 'Usage:
   pollyd --engine memory [--pg-port PORT]
   pollyd --db NAME=ENGINE[:PATH] [--db NAME=ENGINE[:PATH] ...]
          [--pg-port PORT] [--http-addr ADDR]
+  pollyd --config PATH [OPTIONS]
+  pollyd s3-import --config PATH --database NAME --from REPOSITORY
 
 PostgreSQL listens on 127.0.0.1:5432 by default.
 PollyTree also provides the PollyLink HTTP API on 127.0.0.1:19191 by default.
@@ -34,26 +36,32 @@ struct DaemonOptions {
 	databases          []NamedDatabase
 	discover_from_meta bool
 	trust_local        bool
+	s3                 S3Options
 }
 
 fn parse_daemon_options(args []string) !DaemonOptions {
+	config_path, overrides := split_daemon_config_argument(args)!
+	config := load_daemon_config(config_path)!
 	mut engine := pollysql.Engine.pollytree
-	mut pg_port := 5432
-	mut http_addr := ''
+	mut pg_port := config.pg_port
+	mut http_addr := config.http_addr
+	mut s3 := config.s3
+	mut trust_local := config.trust_local
 	mut explicit_engine := false
 	mut databases := []NamedDatabase{}
-	mut names := map[string]bool{}
 	mut positional := []string{}
 	mut i := 0
-	for i < args.len {
-		arg := args[i]
+	for i < overrides.len {
+		arg := overrides[i]
 		i++
 		match arg {
-			'--engine', '--pg-port', '--db', '--http-addr' {
-				if i == args.len {
+			'--trust-local' { trust_local = true }
+			'--engine', '--pg-port', '--db', '--http-addr', '--s3-uri', '--s3-region',
+			'--s3-databases', '--s3-cache-dir', '--s3-endpoint' {
+				if i == overrides.len {
 					return error('${arg} requires a value')
 				}
-				value := args[i]
+				value := overrides[i]
 				i++
 				match arg {
 					'--engine' {
@@ -62,17 +70,9 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 					}
 					'--pg-port' {
 						pg_port = strconv.atoi(value) or { return error('invalid PostgreSQL port: ${value}') }
-						if pg_port < 0 || pg_port > 65535 {
-							return error('invalid PostgreSQL port: ${value}')
-						}
 					}
 					'--db' {
-						config := parse_named_database(value)!
-						if config.name in names {
-							return error('duplicate database name: ${config.name}')
-						}
-						names[config.name] = true
-						databases << config
+						databases << parse_named_database(value)!
 					}
 					'--http-addr' {
 						if value == '' {
@@ -80,6 +80,11 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 						}
 						http_addr = value
 					}
+					'--s3-uri' { s3.uri = value }
+					'--s3-endpoint' { s3.endpoint = value }
+					'--s3-region' { s3.region = value }
+					'--s3-databases' { s3.selector = value.split(',') }
+					'--s3-cache-dir' { s3.cache_dir = resolve_daemon_path(os.getwd(), value) }
 					else {}
 				}
 			}
@@ -91,22 +96,37 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 			}
 		}
 	}
+	if pg_port < 0 || pg_port > 65535 {
+		return error('invalid PostgreSQL port: ${pg_port}')
+	}
+	if databases.len == 0 {
+		databases = config.databases.clone()
+	}
+	s3.validate()!
+	validate_database_mounts(databases, s3)!
 	if databases.len > 0 {
 		if positional.len != 0 || explicit_engine {
 			return error('--db cannot be combined with --engine or positional database arguments')
 		}
 		return DaemonOptions{
-			databases: databases
-			pg_port:   pg_port
-			http_addr: if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
+			databases:   databases
+			pg_port:     pg_port
+			trust_local: trust_local
+			s3:          s3
+			http_addr:   if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
 		}
 	}
 	if !explicit_engine && positional.len == 0 {
 		return DaemonOptions{
 			discover_from_meta: true
 			pg_port:            pg_port
+			trust_local:        trust_local
+			s3:                 s3
 			http_addr:          if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
 		}
+	}
+	if s3.selector.len > 0 {
+		return error('S3 database selection requires Meta discovery or named databases')
 	}
 	if http_addr != '' && (engine != .pollytree || positional.len > 2) {
 		return error('--http-addr requires a PollyTree HTTP service without a positional HTTP address')
@@ -117,17 +137,22 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				return error('expected at most a repository, branch, and HTTP address')
 			}
 			return DaemonOptions{
-				engine:    engine
-				database:  if positional.len > 0 { os.real_path(positional[0]) } else { os.getwd() }
-				branch:    if positional.len > 1 { positional[1] } else { '' }
-				http_addr: if positional.len > 2 {
+				engine:      engine
+				database:    if positional.len > 0 {
+					os.real_path(positional[0])
+				} else {
+					os.getwd()
+				}
+				branch:      if positional.len > 1 { positional[1] } else { '' }
+				http_addr:   if positional.len > 2 {
 					positional[2]
 				} else if http_addr != '' {
 					http_addr
 				} else {
 					'127.0.0.1:19191'
 				}
-				pg_port:   pg_port
+				pg_port:     pg_port
+				trust_local: trust_local
 			}
 		}
 		.file {
@@ -135,9 +160,10 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				return error('the file engine requires one .pollydb path')
 			}
 			return DaemonOptions{
-				engine:   engine
-				database: os.abs_path(positional[0])
-				pg_port:  pg_port
+				engine:      engine
+				database:    os.abs_path(positional[0])
+				pg_port:     pg_port
+				trust_local: trust_local
 			}
 		}
 		.memory {
@@ -145,8 +171,9 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				return error('the memory engine does not take a database path')
 			}
 			return DaemonOptions{
-				engine:  engine
-				pg_port: pg_port
+				engine:      engine
+				pg_port:     pg_port
+				trust_local: trust_local
 			}
 		}
 	}
@@ -244,6 +271,13 @@ fn main() {
 		println(usage)
 		return
 	}
+	if args.len > 0 && args[0] == 's3-import' {
+		run_s3_import(args[1..]) or {
+			eprintln('pollyd: ${err}')
+			exit(1)
+		}
+		return
+	}
 	if args.len > 0 && args[0] == 'auth-import' {
 		if args.len != 2 {
 			eprintln('usage: pollyd auth-import DATABASE')
@@ -270,12 +304,12 @@ fn main() {
 		println('PollyHub system administrator initialized')
 		return
 	}
-	parsed := parse_daemon_options(args.filter(it != '--trust-local')) or {
+	parsed := parse_daemon_options(args) or {
 		eprintln('pollyd: ${err}')
 		eprintln(usage)
 		exit(1)
 	}
-	run_daemon(DaemonOptions{ ...parsed, trust_local: '--trust-local' in args }) or {
+	run_daemon(parsed) or {
 		eprintln('pollyd: ${err}')
 		exit(1)
 	}
