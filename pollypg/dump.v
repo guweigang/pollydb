@@ -54,24 +54,26 @@ fn (mut session PgwireSession) dump_query(mut db vsql.Connection, statement stri
 				if sequence.pending { 'f' } else { 't' }]])
 		}
 	}
+	if q == "select seqrelid, format_type(seqtypid, null), seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle, null, 'f' from pg_catalog.pg_sequence order by seqrelid" {
+		mut rows := [][]string{}
+		for sequence in db.catalog().sequence_definitions()! {
+			mut row := [pg_sequence_oid(sequence.name).str()]
+			row << pg_dump_sequence_fields(sequence)!
+			row << [pg_dump_null, 'f']
+			rows << row
+		}
+		rows.sort(a[0].i64() < b[0].i64())
+		return dump_result('seqrelid format_type seqstart seqincrement seqmax seqmin seqcache seqcycle last_value is_called', rows)
+	}
 	if q.starts_with('select format_type(seqtypid, null), seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle from pg_catalog.pg_sequence where seqrelid = ') {
 		oid := q.all_after_last(' = ').all_before('::').trim("'").i64()
+		fields := 'format_type seqstart seqincrement seqmax seqmin seqcache seqcycle'
 		for sequence in db.catalog().sequence_definitions()! {
 			if pg_sequence_oid(sequence.name) == oid {
-				ascending := sequence.increment_by > 0
-				if sequence.cycle && ((ascending && !sequence.has_min_value)
-					|| (!ascending && !sequence.has_max_value)) {
-					return pg_error('0A000', 'pg_dump cannot preserve the wrap value of sequence ${sequence.name} without an explicit cycle bound')
-				}
-				return dump_result('format_type seqstart seqincrement seqmax seqmin seqcache seqcycle',
-					[['bigint', (sequence.start_value or { sequence.current_value }).str(),
-						sequence.increment_by.str(),
-						(if sequence.has_max_value { sequence.max_value } else { max_i64 }).str(),
-						(if sequence.has_min_value { sequence.min_value } else { min_i64 }).str(),
-						'1', if sequence.cycle { 't' } else { 'f' }]])
+				return dump_result(fields, [pg_dump_sequence_fields(sequence)!])
 			}
 		}
-		return dump_result('format_type seqstart seqincrement seqmax seqmin seqcache seqcycle', [])
+		return dump_result(fields, [])
 	}
 	if q.starts_with('select tableoid, oid, datname, datdba, pg_encoding_to_char(encoding) as encoding,')
 		&& q.ends_with(' from pg_database where datname = current_database()') {
@@ -107,6 +109,19 @@ fn (mut session PgwireSession) dump_query(mut db vsql.Connection, statement stri
 		return pg_dump_view(mut db, q)!
 	}
 	return pg_dump_empty_catalog(q) or { PgwireReply{} }
+}
+
+fn pg_dump_sequence_fields(sequence vsql.Sequence) ![]string {
+	ascending := sequence.increment_by > 0
+	if sequence.cycle && ((ascending && !sequence.has_min_value)
+		|| (!ascending && !sequence.has_max_value)) {
+		return pg_error('0A000', 'pg_dump cannot preserve the wrap value of sequence ${sequence.name} without an explicit cycle bound')
+	}
+	return ['bigint', (sequence.start_value or { sequence.current_value }).str(),
+		sequence.increment_by.str(),
+		(if sequence.has_max_value { sequence.max_value } else { max_i64 }).str(),
+		(if sequence.has_min_value { sequence.min_value } else { min_i64 }).str(),
+		'1', if sequence.cycle { 't' } else { 'f' }]
 }
 
 fn pg_dump_setting(q string) bool {
@@ -187,9 +202,9 @@ fn pg_dump_relations(mut db vsql.Connection) !PgwireReply {
 			dump_bool(row.get('RELHASTRIGGERS')!), 'p', '0', pg_dump_null, pg_dump_null, '0', '0',
 			'0', '0', '0', pg_dump_null, '0', '0', pg_dump_null, 'f', 't', 'd', 'f', 'f', '0',
 			'0', pg_dump_null, pg_dump_null, if kind == 'r' { 'heap' } else { pg_dump_null }, 'f',
-			'f']
+			'f', '-1', '0', '0']
 	}
-	return dump_result('tableoid oid relname relnamespace relkind reltype relowner relchecks relhasindex relhasrules relpages relhastriggers relpersistence reloftype relacl acldefault foreignserver relfrozenxid tfrozenxid toid toastpages toast_reloptions owning_tab owning_col reltablespace relhasoids relispopulated relreplident relrowsecurity relforcerowsecurity relminmxid tminmxid reloptions checkoption amname is_identity_sequence ispartition', rows)
+	return dump_result('tableoid oid relname relnamespace relkind reltype relowner relchecks relhasindex relhasrules relpages relhastriggers relpersistence reloftype relacl acldefault foreignserver relfrozenxid tfrozenxid toid toastpages toast_reloptions owning_tab owning_col reltablespace relhasoids relispopulated relreplident relrowsecurity relforcerowsecurity relminmxid tminmxid reloptions checkoption amname is_identity_sequence ispartition reltuples relallvisible relallfrozen', rows)
 }
 
 fn dump_bool(value vsql.Value) string {
@@ -266,11 +281,13 @@ fn pg_dump_attributes(mut db vsql.Connection, oids map[i64]bool) !PgwireReply {
 		type_oid := row.get('ATTTYPID')!
 		size := row.get('ATTTYPMOD')!
 		type_name := pg_format_catalog_type([type_oid, size])!.str()
+		not_null := dump_bool(row.get('ATTNOTNULL')!)
 		rows << [oid.str(), row.get_string('ATTNUM')!, row.get_string('ATTNAME')!, '-1', 'p', 'p',
-			dump_bool(row.get('ATTNOTNULL')!), dump_bool(row.get('ATTHASDEF')!), 'f', '-1', 'i',
-			't', type_name, '', pg_dump_null, '0', '', pg_dump_null, '', pg_dump_null, '']
+			not_null, dump_bool(row.get('ATTHASDEF')!), 'f', '-1', 'i',
+			't', type_name, '', pg_dump_null, '0', '', pg_dump_null, '', pg_dump_null, '',
+			if not_null == 't' { '' } else { pg_dump_null }, pg_dump_null, pg_dump_null, 'f', not_null]
 	}
-	return dump_result('attrelid attnum attname attstattarget attstorage typstorage attnotnull atthasdef attisdropped attlen attalign attislocal atttypname attoptions attversion attcollation attfdwoptions attcompression attidentity attmissingval attgenerated', rows)
+	return dump_result('attrelid attnum attname attstattarget attstorage typstorage attnotnull atthasdef attisdropped attlen attalign attislocal atttypname attoptions attversion attcollation attfdwoptions attcompression attidentity attmissingval attgenerated notnull_name notnull_comment notnull_invalidoid notnull_noinherit notnull_islocal', rows)
 }
 
 fn pg_dump_relations_by_oid(mut db vsql.Connection) ![]PgRelation {
@@ -306,10 +323,10 @@ fn pg_dump_indexes(mut db vsql.Connection, oids map[i64]bool) !PgwireReply {
 				}, if has_constraint { index.name } else { pg_dump_null }, 'f', 'f',
 				if has_constraint { '2606' } else { '0' }, index.constraint_oid.str(), definition,
 				pg_dump_null, pg_dump_null, 'f', '0', count, count, pg_dump_null, pg_dump_null,
-				'f']
+				'f', '0', '-1', '0', '0', pg_dump_null, pg_dump_null]
 		}
 	}
-	return dump_result('tableoid oid indrelid indexname indexdef indkey indisclustered contype conname condeferrable condeferred contableoid conoid condef tablespace indreloptions indisreplident parentidx indnkeyatts indnatts indstatcols indstatvals indnullsnotdistinct', rows)
+	return dump_result('tableoid oid indrelid indexname indexdef indkey indisclustered contype conname condeferrable condeferred contableoid conoid condef tablespace indreloptions indisreplident parentidx indnkeyatts indnatts indstatcols indstatvals indnullsnotdistinct relpages reltuples relallvisible relallfrozen indattnames conperiod', rows)
 }
 
 fn pg_dump_view(mut db vsql.Connection, query string) !PgwireReply {

@@ -177,7 +177,7 @@ unique, check and foreign-key constraints, ordinary B-tree indexes, and
 sequence definitions and counters. Views included in the dump need
 schema-qualified relation references. The `--no-owner` and `--no-privileges`
 options leave ownership and grants under PollyHub management. The tested
-client is PostgreSQL 17.12.
+clients are PostgreSQL 17.12 and 18.7.
 Cycling sequences need an explicit minimum when ascending or an explicit
 maximum when descending to preserve their wrap value in this format.
 Specialized PollyDB indexes, repository history, and the global Meta database
