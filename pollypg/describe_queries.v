@@ -3,6 +3,7 @@ module pollypg
 struct PgDescriptionProbe {
 	statement string
 	lowered   string
+	period_projection bool
 }
 
 // These PostgreSQL description queries use catalog-specific expressions.
@@ -48,12 +49,29 @@ from pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
   left join pg_catalog.pg_constraint con on (conrelid = i.indrelid and conindid = i.indexrelid and contype in ('p','u','x'))
 where c.oid = @oid@ and c.oid = i.indrelid and i.indexrelid = c2.oid
 order by i.indisprimary desc, c2.relname"
+		period_projection: true
 		lowered:   'SELECT c.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid,
     pg_catalog.pg_get_indexdef(i.indexrelid, 0, TRUE), pg_catalog.pg_get_constraintdef(con.oid, TRUE),
     con.contype, con.condeferrable, con.condeferred, i.indisreplident, c.reltablespace
     FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
     LEFT JOIN pg_catalog.pg_constraint con ON con.conrelid = i.indrelid AND con.conindid = i.indexrelid
     WHERE i.indrelid = @OID@ ORDER BY i.indisprimary DESC, c.relname'
+	},
+	PgDescriptionProbe{
+		statement: "select c.conname, a.attname, c.connoinherit,
+  c.conislocal, c.coninhcount <> 0,
+  c.convalidated
+from pg_catalog.pg_constraint c join
+  pg_catalog.pg_attribute a on
+    (a.attrelid = c.conrelid and a.attnum = c.conkey[1])
+where c.contype = 'n' and
+  c.conrelid = @oid@::pg_catalog.regclass
+order by a.attnum"
+		// PollyDB reports nullability through pg_attribute and has no named
+		// NOT NULL constraint objects for this verbose footer.
+		lowered:   "SELECT c.conname, a.attname, FALSE, TRUE, FALSE, c.convalidated
+    FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid
+    WHERE c.contype = 'n' AND c.conrelid = @OID@"
 	},
 	PgDescriptionProbe{
 		statement: "select true as sametable, conname,
@@ -383,9 +401,17 @@ fn pg_lower_table_description(query string) string {
 		i++
 	}
 	if oid != '' {
+		actual := signature.bytestr()
 		for probe in pg_table_description_queries {
-			if probe.statement.fields().join(' ') == signature.bytestr() {
+			expected := probe.statement.fields().join(' ')
+			if expected == actual {
 				return probe.lowered.replace('@OID@', oid)
+			}
+			// Newer psql clients request the period flag even when connected
+			// to a server that has no temporal keys.
+			if probe.period_projection
+				&& expected.replace_once('c2.reltablespace from', 'c2.reltablespace, false as conperiod from') == actual {
+				return probe.lowered.replace_once('c.reltablespace\n', 'c.reltablespace, FALSE AS conperiod\n').replace('@OID@', oid)
 			}
 		}
 	}
