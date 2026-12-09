@@ -1,6 +1,7 @@
 module storage
 
 import json2
+import pollyhub
 import net.http
 import net.urllib
 import os
@@ -279,6 +280,10 @@ fn (handler PollyLinkSidecarHandler) github_read_repo(mut repo PersistentReposit
 }
 
 fn (handler PollyLinkSidecarHandler) github_branch(repo_name string, base string, default_branch string, branch Branch) GitHubBranch {
+	if handler.authorized_identity != none {
+		mode := handler.managed_branch_modes[branch.name] or { pollyhub.WriteMode.open }
+		return GitHubBranch{ name: branch.name, commit: github_commit_ref(base, branch.commit_cid), protected: mode != .open }
+	}
 	policy := pollyhub_repo_policy(handler.root_dir, repo_name) or { PollyHubRepoPolicy{ allow_push_to_default: true } }
 	protected_branch := if branch_policy := find_pollyhub_branch_policy(handler.root_dir, repo_name, branch.name) {
 		!branch_policy.allow_push || branch_policy.require_auto_merge
@@ -351,7 +356,7 @@ fn (handler PollyLinkSidecarHandler) github_create_ref(mut repo PersistentReposi
 		return github_error(.unprocessable_entity, 'Expected a branch ref and commit sha')
 	}
 	branch_name := payload.ref.all_after('refs/heads/')
-	if !github_valid_branch(branch_name) || repo.repo.has_branch(branch_name) {
+	if !valid_branch_name(branch_name) || repo.repo.has_branch(branch_name) {
 		return github_error(.unprocessable_entity, 'Invalid reference or reference already exists')
 	}
 	if handler.github_branch(repo_name, base, repo.repo.default_branch, Branch{ name: branch_name }).protected {
@@ -369,23 +374,6 @@ struct GitHubUpdateReference {
 	force bool
 }
 
-fn github_valid_branch(name string) bool {
-	if name == '' || name == '@' || name.ends_with('.') || name.contains('..')
-		|| name.contains('@{') || name.contains_any(' ~^:?*[\\') {
-		return false
-	}
-	for ch in name.bytes() {
-		if ch < 32 || ch == 127 {
-			return false
-		}
-	}
-	for part in name.split('/') {
-		if part == '' || part.starts_with('.') || part.ends_with('.lock') {
-			return false
-		}
-	}
-	return true
-}
 
 fn (handler PollyLinkSidecarHandler) github_update_ref(mut repo PersistentRepository, repo_name string, base string, branch_name string, body string) http.Response {
 	payload := json2.decode[GitHubUpdateReference](body) or {
@@ -401,7 +389,7 @@ fn (handler PollyLinkSidecarHandler) github_update_ref(mut repo PersistentReposi
 		return github_error(.unprocessable_entity, 'Unknown commit sha')
 	}
 	if !payload.force {
-		ancestor := github_commit_is_ancestor(mut repo, branch.commit_cid, head) or {
+		ancestor := commit_is_ancestor(mut repo, branch.commit_cid, head) or {
 			return github_error(.internal_server_error, 'Unable to read commit history')
 		}
 		if !ancestor {
@@ -414,7 +402,7 @@ fn (handler PollyLinkSidecarHandler) github_update_ref(mut repo PersistentReposi
 	return github_json(.ok, json2.encode(github_reference(base, updated)))
 }
 
-fn github_commit_is_ancestor(mut repo PersistentRepository, ancestor string, head Commit) !bool {
+fn commit_is_ancestor(mut repo PersistentRepository, ancestor string, head Commit) !bool {
 	if ancestor == '' {
 		return true
 	}

@@ -1,13 +1,18 @@
 %%
 
 create_view_statement:
-  CREATE VIEW table_name AS query_expression {
-    $$.v = Stmt(CreateViewStatement{name: $3.v as Identifier, query: $5.v as QueryExpression})
+  create_view_prefix table_name AS query_expression {
+    $$.v = Stmt(CreateViewStatement{name: $2.v as Identifier, query: $4.v as QueryExpression,
+      replace: $1.v as bool})
   }
-| CREATE VIEW table_name parenthesized_derived_column_list AS query_expression {
-    $$.v = Stmt(CreateViewStatement{name: $3.v as Identifier, columns: $4.v as []Identifier,
-      query: $6.v as QueryExpression})
+| create_view_prefix table_name parenthesized_derived_column_list AS query_expression {
+    $$.v = Stmt(CreateViewStatement{name: $2.v as Identifier, columns: $3.v as []Identifier,
+      query: $5.v as QueryExpression, replace: $1.v as bool})
   }
+
+create_view_prefix:
+  CREATE VIEW { $$.v = false }
+| CREATE OR REPLACE VIEW { $$.v = true }
 
 drop_view_statement:
   DROP VIEW table_name {

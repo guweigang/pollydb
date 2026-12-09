@@ -1,5 +1,6 @@
 module vsql
 
+import strconv
 import time
 
 // ISO/IEC 9075-2:2016(E), 7.17, <query expression>
@@ -228,22 +229,29 @@ fn row_cmp(mut conn Connection, params map[string]Value, r1 Row, r2 Row, specs [
 	//       <sort specification>s are said to be peers of each other. The
 	//       relative ordering of peers is implementation-dependent.
 	for spec in specs {
-		left := spec.expr.compile(mut c)!.run(mut conn, r1, params)!
-		right := spec.expr.compile(mut c)!.run(mut conn, r2, params)!
+		key := spec.key_expr().compile(mut c)!
+		left := key.run(mut conn, r1, params)!
+		right := key.run(mut conn, r2, params)!
 
 		if left.is_null && right.is_null {
 			continue
 		}
 
-		if left.is_null && !right.is_null {
-			return if spec.is_asc { -1 } else { 1 }
+		if left.is_null || right.is_null {
+			nulls_first := match spec.null_order {
+				.first { true }
+				.last { false }
+				.default_order { spec.is_asc != spec.nulls_last_ascending }
+			}
+			return if left.is_null == nulls_first { -1 } else { 1 }
 		}
 
-		if !left.is_null && right.is_null {
-			return if spec.is_asc { 1 } else { -1 }
+		cmp := if spec.nulls_last_ascending && left.typ.typ == .is_varchar && right.typ.typ == .is_varchar {
+			x, y := left.string_value(), right.string_value()
+			if x < y { CompareResult.is_less } else if x > y { CompareResult.is_greater } else { CompareResult.is_equal }
+		} else {
+			compare(left, right)!
 		}
-
-		cmp := compare(left, right)!
 		if cmp == .is_equal {
 			continue
 		}
@@ -293,6 +301,22 @@ fn (o &LimitOperation) columns() Columns {
 	return o.columns
 }
 
+fn pagination_integer(value Value, clause string) !i64 {
+	if value.typ.typ in [.is_smallint, .is_integer, .is_bigint] {
+		return value.int_value()
+	}
+	// Existing embedded callers can supply numeric host variables for OFFSET/FETCH.
+	if value.typ.typ in [.is_real, .is_double_precision, .is_numeric] {
+		return value.as_int()
+	}
+	if value.typ.typ == .is_character {
+		return strconv.parse_int(value.string_value().trim_space(), 10, 64) or {
+			return error_with_code('invalid integer for ${clause}', sqlstate_to_int('22P02'))
+		}
+	}
+	return error_with_code('${clause} requires an integer', sqlstate_to_int('42804'))
+}
+
 fn (mut o LimitOperation) bounds() !(i64, ?i64) {
 	mut c := Compiler{
 		conn:   o.conn
@@ -300,15 +324,20 @@ fn (mut o LimitOperation) bounds() !(i64, ?i64) {
 	}
 	mut offset := i64(0)
 	if off := o.offset {
-		offset = (off.compile(mut c)!.run(mut o.conn, Row{}, o.params)!).as_int()
+		value := off.compile(mut c)!.run(mut o.conn, Row{}, o.params)!
+		offset = if value.is_null { i64(0) } else { pagination_integer(value, 'OFFSET')! }
 		if offset < 0 {
-			return sqlstate_22003()
+			return error_with_code('OFFSET must not be negative', sqlstate_to_int('2201X'))
 		}
 	}
 	if fetch := o.fetch {
-		count := (fetch.compile(mut c)!.run(mut o.conn, Row{}, o.params)!).as_int()
+		value := fetch.compile(mut c)!.run(mut o.conn, Row{}, o.params)!
+		if value.is_null {
+			return offset, none
+		}
+		count := pagination_integer(value, 'LIMIT')!
 		if count < 0 {
-			return sqlstate_22003()
+			return error_with_code('LIMIT must not be negative', sqlstate_to_int('2201W'))
 		}
 		return offset, count
 	}

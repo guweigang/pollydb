@@ -62,6 +62,7 @@ const ruleinc = 50 // increase for max rule length y.prodptr[i]
 const prodinc = 100 // increase for productions     y.prodptr
 const wsetinc = 50 // increase for working sets    y.wsets
 const stateinc = 200 // increase for states          y.statemem
+const actions_per_group = 64
 
 const private = 0xE000 // unicode private use
 
@@ -163,6 +164,7 @@ mut:
 	stderr  os.File // Writer
 	ftable  os.File // Writer: y.v file
 	fcode   strings.Builder = strings.new_builder(0) // saved code
+	action_groups []int
 	foutput ?os.File // Writer: y.output file
 
 	fmt_imported bool // output file has recorded an import of "fmt"
@@ -560,8 +562,6 @@ fn (mut y Vyacc) setup() ! {
 		y.errorf('unexpected EOF before %')
 	}
 
-	y.fcode.write_string('match ${y.prefix}nt {\n')
-
 	y.moreprod()
 	y.prdptr[0] = [int(ntbase), y.start, 1, 0]
 
@@ -632,8 +632,19 @@ fn (mut y Vyacc) setup() ! {
 				break
 			}
 			y.levprd[y.nprod] |= actflag
+			group := y.nprod / actions_per_group
+			if y.action_groups.len == 0 || y.action_groups.last() != group {
+				if y.action_groups.len != 0 {
+					y.fcode.write_string('\n\telse {}\n\t}\n}\n')
+				}
+				y.action_groups << group
+				p := y.prefix
+				y.fcode.write_string('\nfn (mut ${p}rcvr YYParserImpl) reduce_${group}(mut ${p}_val YYSymType, ${p}_s []YYSymType, ${p}pt int, ${p}nt int) ! {\n')
+				y.fcode.write_string('\tmatch ${p}nt {\n')
+			}
 			y.fcode.write_string('\n\t${y.nprod} {')
-			y.fcode.write_string('\n\t\t${y.prefix}_dollar = ${y.prefix}_s[${y.prefix}pt-${mem - 1}..${y.prefix}pt+1].clone()')
+			y.fcode.write_string('\n\t\t${y.prefix}_dollar := ${y.prefix}_s[${y.prefix}pt-${mem - 1}..${y.prefix}pt+1]')
+			y.fcode.write_string('\n\t\t_ = ${y.prefix}_dollar')
 			y.cpyact(curprod, mem)!
 			y.fcode.write_string('\n\t}')
 
@@ -699,8 +710,6 @@ fn (mut y Vyacc) setup() ! {
 		y.moreprod()
 		y.levprd[y.nprod] = 0
 	}
-	y.fcode.write_string('\n\telse {}')
-
 	if tempsize < y.ntokens + y.nnonter + 1 {
 		y.errorf('too many tokens (${y.ntokens}) or non-terminals (${y.nnonter})')
 	}
@@ -710,7 +719,9 @@ fn (mut y Vyacc) setup() ! {
 	// dump out the prefix code
 	//
 
-	y.fcode.write_string('\n\t}')
+	if y.action_groups.len != 0 {
+		y.fcode.write_string('\n\telse {}\n\t}\n}\n')
+	}
 
 	// put out non-literal terminals
 	for i2 := tokstart; i2 <= y.ntokens; i2++ {
@@ -2949,10 +2960,17 @@ fn (mut y Vyacc) others() ! {
 		y.ftable.write_string('\n//line yaccpar:1\n')!
 	}
 
-	parts := y.yaccpar.split_n(y.prefix + 'run()', 2)
-	y.ftable.write_string('${parts[0]}')!
+	y.ftable.write_string(y.yaccpar)!
+	// A single match containing all production actions can exhaust a worker's stack
+	// in an unoptimized build because each branch constructs large AST values.
+	p := y.prefix
+	y.ftable.write_string('\nfn (mut ${p}rcvr YYParserImpl) reduce(mut value YYSymType, stack []YYSymType, top int, rule int) ! {\n')!
+	y.ftable.write_string('\tmatch rule / ${actions_per_group} {\n')!
+	for group in y.action_groups {
+		y.ftable.write_string('\t\t${group} { ${p}rcvr.reduce_${group}(mut value, stack, top, rule)! }\n')!
+	}
+	y.ftable.write_string('\t\telse {}\n\t}\n}\n')!
 	y.ftable.write_string(y.fcode.str())!
-	y.ftable.write_string('${parts[1]}')!
 }
 
 fn (mut y Vyacc) run_machine(tokens []string) (int, int) {
@@ -3464,8 +3482,6 @@ fn $\$_parse(mut $\$lex YYLexer) !int {
 fn (mut $\$rcvr YYParserImpl) parse(mut $\$lex YYLexer) !int {
 	mut $\$n := 0
 	mut $\$_val := YYSymType{}
-	mut $\$_dollar := []YYSymType{}
-	_ = $\$_dollar // silence set and not used
 	mut $\$_s := $\$rcvr.stack[..]
 
 	mut n_errs := 0   // number of errors
@@ -3668,8 +3684,7 @@ $\$default:
 			$\$state = int($\$_act[$\$g])
 		}
 	}
-	// dummy call; replaced with literal code
-	$\$run()
+	$\$rcvr.reduce(mut $\$_val, $\$_s, $\$pt, $\$nt)!
 	unsafe {
 		goto $\$stack
 		// stack new state and value

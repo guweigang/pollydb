@@ -91,6 +91,14 @@ datetime_type:
 | TIME left_paren time_precision right_paren with_or_without_time_zone {
     $$.v = parse_time_prec_tz_type($3.v as string, $5.v as bool)!
   }
+| TIMETZ { $$.v = parse_time_prec_tz_type('6', true)! }
+| TIMETZ left_paren time_precision right_paren {
+    $$.v = parse_time_prec_tz_type($3.v as string, true)!
+  }
+| TIMESTAMPTZ { $$.v = parse_timestamp_prec_tz_type('6', true)! }
+| TIMESTAMPTZ left_paren timestamp_precision right_paren {
+    $$.v = parse_timestamp_prec_tz_type($3.v as string, true)!
+  }
 | TIMESTAMP { $$.v = parse_timestamp_prec_tz_type('0', false)! }
 | TIMESTAMP left_paren timestamp_precision right_paren {
     $$.v = parse_timestamp_prec_tz_type($3.v as string, false)!

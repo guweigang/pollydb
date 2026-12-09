@@ -16,9 +16,15 @@ struct RepositoryHttpHandler {
 	default_branch string
 	repositories   map[string]RepositoryEndpoint
 	registry       ?pollymeta.Registry
+	security       ?pollymeta.Registry
+	single_entry   ?pollymeta.Database
+	entries        map[string]pollymeta.Database
 }
 
 fn (handler RepositoryHttpHandler) handle(req http.Request) http.Response {
+	if security := handler.security {
+		return handler.handle_secured(security, req)
+	}
 	if handler.repositories.len > 0 || handler.registry != none {
 		path := req.url.all_before('?')
 		if req.method == .get && path == '/health' {
@@ -70,6 +76,9 @@ fn start_repository_http(root_dir string, default_branch string, addr string) ! 
 }
 
 fn start_http(handler RepositoryHttpHandler, addr string) ! {
+	if handler.security == none && !addr.starts_with('127.0.0.1:') && !addr.starts_with('[::1]:') {
+		return error('trusted local HTTP requires a loopback address')
+	}
 	listener := net.listen_tcp(.ip, addr) or {
 		return error('PollyLink HTTP listen failed on ${addr}: ${err}')
 	}

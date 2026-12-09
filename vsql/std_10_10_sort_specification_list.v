@@ -5,14 +5,32 @@ module vsql
 // Specify a sort order.
 
 struct SortSpecification {
-	expr   ValueExpression
-	is_asc bool
+	expr                 ValueExpression
+	is_asc               bool
+	nulls_last_ascending bool
+	null_order           NullOrder
+	bound_expr           ?&ValueExpression
+}
+
+fn (e SortSpecification) key_expr() ValueExpression {
+	if bound := e.bound_expr {
+		return *bound
+	}
+	return e.expr
+}
+
+enum NullOrder {
+	default_order
+	first
+	last
 }
 
 fn (e SortSpecification) pstr(params map[string]Value) string {
-	if e.is_asc {
-		return '${e.expr.pstr(params)} ASC'
+	direction := if e.is_asc { 'ASC' } else { 'DESC' }
+	nulls := match e.null_order {
+		.first { ' NULLS FIRST' }
+		.last { ' NULLS LAST' }
+		.default_order { '' }
 	}
-
-	return '${e.expr.pstr(params)} DESC'
+	return '${e.expr.pstr(params)} ${direction}${nulls}'
 }

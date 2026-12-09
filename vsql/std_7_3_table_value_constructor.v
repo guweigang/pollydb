@@ -4,12 +4,18 @@ module vsql
 //
 // Specify a set of <row value expression>s to be constructed into a table.
 
-type SimpleTable = QuerySpecification | []RowValueConstructor
+type SimpleTable = ParenthesizedQuery | QuerySpecification | SetQuery | []RowValueConstructor
 
 fn (e SimpleTable) pstr(params map[string]Value) string {
 	match e {
 		QuerySpecification {
 			return '<subquery>'
+		}
+		SetQuery {
+			return '${e.left.pstr(params)} ${e.kind.label(e.all)} ${e.right.pstr(params)}'
+		}
+		ParenthesizedQuery {
+			return '(${e.query.pstr(params)})'
 		}
 		[]RowValueConstructor {
 			mut elements := []string{}

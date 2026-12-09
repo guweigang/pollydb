@@ -17,5 +17,6 @@ join_type:
 outer_join_type:
   LEFT { $$.v = $1.v as string }
 | RIGHT { $$.v = $1.v as string }
+| FULL { $$.v = $1.v as string }
 
 %%

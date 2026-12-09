@@ -24,6 +24,18 @@ fn (stmt InsertStatement) execute(mut conn Connection, params map[string]Value, 
 		return sqlstate_3d000(table_name.catalog_name)
 	}
 	table := catalog.lookup_table(table_name)!
+	target := if conflict := stmt.conflict {
+		mut backend := catalog.backend or {
+			return error_with_code('ON CONFLICT requires an external storage backend', sqlstate_to_int('0A000'))
+		}
+		if conflict.constraint_name != '' {
+			backend.conflict_constraint_columns(table, conflict.constraint_name)!
+		} else {
+			conflict.target_columns(table)!
+		}
+	} else {
+		[]string{}
+	}
 	defaults := catalog.write_defaults(table, conn)!
 	mut columns := stmt.columns.clone()
 	if columns.len == 0 {
@@ -49,7 +61,6 @@ fn (stmt InsertStatement) execute(mut conn Connection, params map[string]Value, 
 		mut backend := catalog.backend or {
 			return error_with_code('ON CONFLICT requires an external storage backend', sqlstate_to_int('0A000'))
 		}
-		target := conflict.target_columns(table)!
 		update := if conflict.do_update {
 			?ConflictUpdate(conflict.compile_update(table, defaults, params, mut conn)!)
 		} else {

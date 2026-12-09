@@ -82,6 +82,7 @@ pub struct TableDef {
 	sql_entity string
 	sql_layout SQLRowLayout
 	sql_column_aliases []string
+	sql_primary_constraint string
 pub:
 	name        string
 	columns     []ColumnDef
@@ -513,6 +514,14 @@ fn validate_column_width(column ColumnDef, value ColumnValue) ! {
 }
 
 pub fn TableDef.new(name string, columns []ColumnDef, primary_key []string) !TableDef {
+	if primary_key.len == 0 {
+		return error('table requires at least one primary key column')
+	}
+	return TableDef.new_sql(name, columns, primary_key)
+}
+
+// SQL tables can use opaque physical row keys until a primary key is declared.
+pub fn TableDef.new_sql(name string, columns []ColumnDef, primary_key []string) !TableDef {
 	if name.len == 0 {
 		return error('table name cannot be empty')
 	}
@@ -526,9 +535,6 @@ pub fn TableDef.new(name string, columns []ColumnDef, primary_key []string) !Tab
 			return error('duplicate column: ${column.name}')
 		}
 		seen[column.name] = true
-	}
-	if primary_key.len == 0 {
-		return error('table requires at least one primary key column')
 	}
 	for key in primary_key {
 		if key !in seen {
@@ -1724,10 +1730,13 @@ fn (view TypedIndexedSchemaView) apply_fast_write_ops(ops []TypedWriteOp, cfg Ch
 		path := current_view.schema.table.tree.path_to_leaf(group.anchor_key)!
 		leaf := path[path.len - 1].node
 		mut leaf_items := leaf.leaf_items()!
-		row_prefix_len := current_view.schema.table.row_prefix().len
+		row_prefix := current_view.schema.table.row_prefix()
 		mut encode_sw := time.new_stopwatch()
 		for idx, item in leaf_items {
-			key_id := item.key[row_prefix_len..].hex()
+			if !bytes_has_prefix(item.key, row_prefix) {
+				continue
+			}
+			key_id := item.key[row_prefix.len..].hex()
 			if key_id !in op_by_key {
 				continue
 			}

@@ -1,6 +1,7 @@
 module main
 
 import pollypg
+import pollyhub
 import pollymeta
 import pollysql
 import storage
@@ -50,6 +51,10 @@ fn (mut catalog DaemonCatalog) local_database(name string) ?LiveDatabase {
 }
 
 fn (mut catalog DaemonCatalog) create_database(name string, engine_name string) ! {
+	catalog.create_database_as(name, engine_name, none)!
+}
+
+fn (mut catalog DaemonCatalog) create_database_as(name string, engine_name string, owner ?pollyhub.User) ! {
 	engine := pollysql.parse_engine(engine_name) or {
 		return error_with_code(err.msg(), vsql.sqlstate_to_int('22023'))
 	}
@@ -67,15 +72,22 @@ fn (mut catalog DaemonCatalog) create_database(name string, engine_name string) 
 		defer {
 			mutex.unlock()
 		}
-		entry := catalog.registry.create_managed_database(name, engine.str(), initialize) or {
+		entry := catalog.publish_managed_database(name, engine.str(), owner, initialize) or {
 			return daemon_creation_error(err)
 		}
 		catalog.memory[name] = LiveDatabase{ entry: entry, store: store }
 		return
 	}
-	catalog.registry.create_managed_database(name, engine.str(), initialize) or {
+	catalog.publish_managed_database(name, engine.str(), owner, initialize) or {
 		return daemon_creation_error(err)
 	}
+}
+
+fn (catalog DaemonCatalog) publish_managed_database(name string, engine string, owner ?pollyhub.User, initialize pollymeta.ManagedDatabaseCreator) !pollymeta.Database {
+	if user := owner {
+		return catalog.registry.create_managed_database_owned(name, engine, user.id, initialize)
+	}
+	return catalog.registry.create_managed_database(name, engine, initialize)
 }
 
 fn daemon_creation_error(err IError) IError {
@@ -86,39 +98,80 @@ fn daemon_creation_error(err IError) IError {
 }
 
 fn (mut catalog DaemonCatalog) open_session(name string) !pollypg.PgDatabaseSession {
+	return catalog.open_session_as(name, none)
+}
+
+fn (mut catalog DaemonCatalog) open_session_as(name string, actor ?pollyhub.User) !pollypg.PgDatabaseSession {
 	if name == pollymeta.maintenance_database {
+		if user := actor {
+			audit_hub(catalog.registry, user.name, '', '', 'login', 'pg', true)
+		}
 		mut db := pollysql.open_memory(mut catalog.maintenance, 'main')!
-		return catalog.session(mut db, none)
+		return catalog.session_as(mut db, none, actor)
 	}
 	if local := catalog.local_database(name) {
+		catalog.require_connect(actor, local.entry)!
 		mut store := local.store
 		mut db := pollysql.open_memory(mut store, 'main')!
-		return catalog.session(mut db, local.entry)
+		return catalog.session_as(mut db, local.entry, actor)
 	}
 	databases := catalog.registry.connectable_databases()!
 	entry := databases[name] or {
 		return error_with_code('database "${name}" does not exist', vsql.sqlstate_to_int('3D000'))
 	}
+	catalog.require_connect(actor, entry)!
 	engine := pollysql.parse_engine(entry.engine)!
 	branch := if engine == .pollytree { detect_default_branch(entry.location) } else { '' }
-	factory := sql_connections(DaemonOptions{ engine: engine, database: entry.location }, branch)!
-	mut db := factory() or {
-		return error_with_code('could not open database "${name}": ${err}', vsql.sqlstate_to_int('08006'))
+	mut db := if actor != none && engine == .pollytree {
+		pollysql.open_managed(entry.location, branch, branch, actor.name)!
+	} else {
+		factory := sql_connections(DaemonOptions{ engine: engine, database: entry.location }, branch)!
+		factory()!
 	}
-	return catalog.session(mut db, entry)
+	return catalog.session_as(mut db, entry, actor)
 }
 
-fn (mut catalog DaemonCatalog) session(mut db vsql.Connection, entry ?pollymeta.Database) pollypg.PgDatabaseSession {
+fn (catalog DaemonCatalog) require_connect(actor ?pollyhub.User, entry pollymeta.Database) ! {
+	if user := actor {
+		state := catalog.registry.read_security()!
+		state.authorize(user, entry.id, .reader) or {
+			audit_hub(catalog.registry, user.name, entry.id, '', 'connect', 'pg', false)
+			return hub_permission_error(err)
+		}
+		audit_hub(catalog.registry, user.name, entry.id, '', 'connect', 'pg', true)
+	}
+}
+
+fn (mut catalog DaemonCatalog) session_as(mut db vsql.Connection, entry ?pollymeta.Database, actor ?pollyhub.User) pollypg.PgDatabaseSession {
 	registry := catalog.registry
-	db.set_create_database_handler(fn [mut catalog] (name string, engine string) ! {
-		catalog.create_database(name, engine)!
+	if user := actor {
+		configure_hub_session(mut db, HubSession{ registry: registry, user: user, database: entry })
+	}
+	db.set_create_database_handler(fn [mut catalog, actor] (name string, engine string) ! {
+		catalog.create_database_as(name, engine, actor)!
 	})
 	return pollypg.PgDatabaseSession{
-		connection:          &db
-		list_database_names: fn [mut catalog] () ![]string {
-			return catalog.database_names()
+		connection:             &db
+		list_database_names:    fn [mut catalog, actor] () ![]string {
+			return catalog.visible_database_names(actor)
 		}
-		on_session_closed:   fn [registry, entry] (name string, committed_writes i64) {
+		list_catalog_roles:     fn [registry] () ![]pollypg.PgCatalogRole {
+			return cluster_roles(registry)
+		}
+		list_catalog_databases: fn [mut catalog, actor, registry] () ![]pollypg.PgCatalogDatabase {
+			return cluster_databases(registry, catalog.visible_database_names(actor)!)
+		}
+		list_dump_settings: fn [registry, entry, actor] () !pollypg.PgDumpDatabaseSettings {
+			database := entry or { return pollypg.PgDumpDatabaseSettings{} }
+			user := actor or { return pollypg.PgDumpDatabaseSettings{} }
+			settings := registry.dump_database_settings(database.id, user.id, user.name)!
+			return pollypg.PgDumpDatabaseSettings{
+				oid: settings.oid
+				owner: settings.owner
+				grants: settings.grants.map(pollypg.PgDumpDatabaseGrant{ name: it.name, role: it.role })
+			}
+		}
+		on_session_closed:      fn [registry, entry] (name string, committed_writes i64) {
 			if target := entry {
 				if committed_writes > 0 {
 					registry.record_daemon_sql(target, target.default_branch, committed_writes) or {
@@ -128,4 +181,57 @@ fn (mut catalog DaemonCatalog) session(mut db vsql.Connection, entry ?pollymeta.
 			}
 		}
 	}
+}
+
+fn (mut catalog DaemonCatalog) visible_database_names(actor ?pollyhub.User) ![]string {
+	if user := actor {
+		state := catalog.registry.read_security()!
+		current := state.active_user(user.name)!
+		if !current.sysadmin {
+			mut names := [pollymeta.maintenance_database]
+			for entry in catalog.registry.databases()! {
+				if entry.connection_name != '' && hub_can_connect(state, current, entry.id) {
+					names << entry.connection_name
+				}
+			}
+			names.sort()
+			return names
+		}
+	}
+	return catalog.database_names()
+}
+
+fn hub_can_connect(state pollyhub.SecurityState, user pollyhub.User, database_id string) bool {
+	state.authorize(user, database_id, .reader) or { return false }
+	return true
+}
+
+fn cluster_roles(registry pollymeta.Registry) ![]pollypg.PgCatalogRole {
+	return registry.catalog_roles()!.map(pollypg.PgCatalogRole{
+		oid:       it.oid
+		name:      it.name
+		can_login: it.can_login
+		login_enabled: it.login_enabled
+		sysadmin:  it.sysadmin
+	})
+}
+
+fn cluster_databases(registry pollymeta.Registry, visible []string) ![]pollypg.PgCatalogDatabase {
+	mut rows := []pollypg.PgCatalogDatabase{}
+	for entry in registry.catalog_databases()! {
+		if entry.name in visible {
+			rows << pollypg.PgCatalogDatabase{ oid: entry.oid, owner_oid: entry.owner_oid, name: entry.name, allowconn: entry.registered.state == 'open', connect_roles: entry.connect_roles, public_connect: entry.registered.is_system }
+		}
+	}
+	rows.sort(a.name < b.name)
+	return rows
+}
+
+fn bound_cluster_database(registry pollymeta.Registry, entry pollymeta.Database, name string) ![]pollypg.PgCatalogDatabase {
+	for row in registry.catalog_databases()! {
+		if row.registered.id == entry.id {
+			return [pollypg.PgCatalogDatabase{ oid: row.oid, owner_oid: row.owner_oid, name: name, allowconn: row.registered.state == 'open', connect_roles: row.connect_roles }]
+		}
+	}
+	return []
 }

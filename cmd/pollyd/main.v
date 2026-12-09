@@ -1,13 +1,17 @@
 module main
 
 import os
+import os.filelock
 import pollypg
+import pollymeta
 import pollysql
 import storage
 import strconv
 import vsql
 
 const usage = 'Usage:
+  pollyd auth-bootstrap USER  # reads the password from stdin
+  pollyd auth-import DATABASE
   pollyd [--pg-port PORT] [--http-addr ADDR]
   pollyd [--pg-port PORT] REPOSITORY [BRANCH [HTTP_ADDR]]
   pollyd --engine file [--pg-port PORT] PATH
@@ -29,6 +33,7 @@ struct DaemonOptions {
 	pg_port            int
 	databases          []NamedDatabase
 	discover_from_meta bool
+	trust_local        bool
 }
 
 fn parse_daemon_options(args []string) !DaemonOptions {
@@ -180,12 +185,30 @@ fn sql_connections(options DaemonOptions, default_branch string) !pollypg.PgConn
 }
 
 fn run_daemon(options DaemonOptions) ! {
+	registry := pollymeta.open_default()!
+	mut lease := ?filelock.FileLock(none)
+	if options.trust_local {
+		lease = registry.lock_security_setup()!
+	}
+	defer {
+		if mut guard := lease {
+			guard.release()
+		}
+	}
+	state := registry.read_security()!
+	secured := state.users.len > 0
+	if !secured && !options.trust_local {
+		return error('initialize PollyHub first with pollyd auth-bootstrap USER')
+	}
+	if secured && options.trust_local {
+		return error('trusted local mode is unavailable after PollyHub initialization')
+	}
 	if options.discover_from_meta {
-		run_meta_databases(options)!
+		run_meta_databases(options, secured)!
 		return
 	}
 	if options.databases.len > 0 {
-		run_named_databases(options)!
+		run_named_databases(options, secured)!
 		return
 	}
 
@@ -205,6 +228,10 @@ fn run_daemon(options DaemonOptions) ! {
 		pg_listener.close() or {}
 	}
 
+	if secured {
+		run_secure_single(options, registry, default_branch, mut pg_listener, connections)!
+		return
+	}
 	if options.engine == .pollytree {
 		start_repository_http(options.database, default_branch, options.http_addr)!
 	}
@@ -217,12 +244,38 @@ fn main() {
 		println(usage)
 		return
 	}
-	options := parse_daemon_options(args) or {
+	if args.len > 0 && args[0] == 'auth-import' {
+		if args.len != 2 {
+			eprintln('usage: pollyd auth-import DATABASE')
+			exit(1)
+		}
+		registry := pollymeta.open_default() or { panic(err) }
+		import_legacy_governance(registry, args[1]) or {
+			eprintln('pollyd: ${err}')
+			exit(1)
+		}
+		println('Legacy repository authorization imported into Meta')
+		return
+	}
+	if args.len > 0 && args[0] == 'auth-bootstrap' {
+		if args.len != 2 {
+			eprintln('usage: pollyd auth-bootstrap USER < password-file')
+			exit(1)
+		}
+		registry := pollymeta.open_default() or { panic(err) }
+		bootstrap_sysadmin(registry, args[1], os.get_raw_stdin().bytestr().trim_right('\r\n')) or {
+			eprintln('pollyd: ${err}')
+			exit(1)
+		}
+		println('PollyHub system administrator initialized')
+		return
+	}
+	parsed := parse_daemon_options(args.filter(it != '--trust-local')) or {
 		eprintln('pollyd: ${err}')
 		eprintln(usage)
 		exit(1)
 	}
-	run_daemon(options) or {
+	run_daemon(DaemonOptions{ ...parsed, trust_local: '--trust-local' in args }) or {
 		eprintln('pollyd: ${err}')
 		exit(1)
 	}

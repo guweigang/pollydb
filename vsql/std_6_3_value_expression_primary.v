@@ -41,12 +41,13 @@ type NonparenthesizedValueExpressionPrimary = AggregateFunction
 	| Identifier
 	| NextValueExpression
 	| RoutineInvocation
+	| ScalarSubquery
 	| ValueSpecification | WindowFunction
 
 fn (e NonparenthesizedValueExpressionPrimary) pstr(params map[string]Value) string {
 	return match e {
 		ValueSpecification, Identifier, AggregateFunction, RoutineInvocation, CaseExpression,
-		CastSpecification, NextValueExpression, WindowFunction {
+		CastSpecification, NextValueExpression, ScalarSubquery, WindowFunction {
 			e.pstr(params)
 		}
 	}
@@ -55,7 +56,7 @@ fn (e NonparenthesizedValueExpressionPrimary) pstr(params map[string]Value) stri
 fn (e NonparenthesizedValueExpressionPrimary) compile(mut c Compiler) !CompileResult {
 	match e {
 		ValueSpecification, Identifier, AggregateFunction, CaseExpression, CastSpecification,
-		NextValueExpression, RoutineInvocation, WindowFunction {
+		NextValueExpression, RoutineInvocation, ScalarSubquery, WindowFunction {
 			return e.compile(mut c)!
 		}
 	}

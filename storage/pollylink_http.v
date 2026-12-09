@@ -2005,14 +2005,22 @@ struct PollyLinkSidecarHandler {
 pub:
 	root_dir       string
 	default_branch string
+	authorized_identity ?pollyhub.RequestIdentity
+	managed_branch_modes map[string]pollyhub.WriteMode
 }
 
 fn (handler PollyLinkSidecarHandler) request_identity(req http.Request) !PollyHubRequestIdentity {
+	if identity := handler.authorized_identity {
+		return identity
+	}
 	authorization := req.header.get(.authorization) or { '' }
 	return authenticate_pollyhub_request(handler.root_dir, authorization)
 }
 
 fn (handler PollyLinkSidecarHandler) audit(identity PollyHubRequestIdentity, action string, repo_name string, branch_name string, allowed bool, detail string) {
+	if handler.authorized_identity != none {
+		return
+	}
 	append_pollyhub_audit_entry(handler.root_dir, PollyHubAuditEntry{
 		timestamp:   pollyhub_now_unix()
 		actor:       identity.actor
@@ -2025,6 +2033,9 @@ fn (handler PollyLinkSidecarHandler) audit(identity PollyHubRequestIdentity, act
 }
 
 fn (handler PollyLinkSidecarHandler) audit_auth_failure(action string, repo_name string, branch_name string, detail string) {
+	if handler.authorized_identity != none {
+		return
+	}
 	append_pollyhub_audit_entry(handler.root_dir, PollyHubAuditEntry{
 		timestamp:   pollyhub_now_unix()
 		actor:       'anonymous'
@@ -2037,6 +2048,9 @@ fn (handler PollyLinkSidecarHandler) audit_auth_failure(action string, repo_name
 }
 
 fn (handler PollyLinkSidecarHandler) enforce_rate_limit(identity PollyHubRequestIdentity, action string, repo_name string, branch_name string) ! {
+	if handler.authorized_identity != none {
+		return
+	}
 	policy := pollyhub_rate_limit_policy(handler.root_dir) or { return }
 	if policy.requests_per_minute <= 0 {
 		return
@@ -2270,8 +2284,12 @@ fn (handler PollyLinkSidecarHandler) serve_apply(req http.Request) http.Response
 	defer {
 		repo.close() or {}
 	}
-	policy := sidecar_branch_policy_info(handler.root_dir, repo.repo.default_branch, payload.repo_name,
-		exchange.session.request.branch_name)
+	policy := if handler.authorized_identity != none {
+		SidecarBranchPolicyInfo{ allow_push: true }
+	} else {
+		sidecar_branch_policy_info(handler.root_dir, repo.repo.default_branch, payload.repo_name,
+			exchange.session.request.branch_name)
+	}
 	if !policy.allow_push {
 		handler.audit(identity, 'sync_apply', payload.repo_name, exchange.session.request.branch_name,
 			false, 'push to branch disabled by policy')
@@ -4129,6 +4147,20 @@ fn (handler PollyLinkSidecarHandler) handle(req http.Request) http.Response {
 		return handler.serve_apply(req)
 	}
 	return json_error(.not_found, 'unknown route: ${path}')
+}
+
+// handle_authorized_repository_http serves requests checked by the daemon's Meta-backed PollyHub gateway.
+pub fn handle_authorized_repository_http(root_dir string, default_branch string, name string, user string, modes map[string]pollyhub.WriteMode, req http.Request, sidecar bool) http.Response {
+	handler := PollyLinkSidecarHandler{
+		root_dir: root_dir
+		default_branch: default_branch
+		authorized_identity: pollyhub.RequestIdentity{ actor: user, auth_enabled: true, global_admin: true }
+		managed_branch_modes: modes
+	}
+	if sidecar {
+		return handler.handle(req)
+	}
+	return handler.github_repository(req, name)
 }
 
 pub fn handle_pollylink_sidecar_request(root_dir string, default_branch string, req http.Request) http.Response {

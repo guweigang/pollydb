@@ -21,6 +21,22 @@ comparison_predicate_part_2:
 comp_op:
   equals_operator { $$.v = $1.v as string }
 | not_equals_operator { $$.v = $1.v as string }
+| OPERATOR_REGEX { $$.v = "~" }
+| OPERATOR_NOT_REGEX { $$.v = "!~" }
+| OPERATOR left_paren identifier period OPERATOR_REGEX right_paren {
+    schema := new_schema_identifier(($3.v as IdentifierChain).identifier)!
+    if schema.schema_name != 'PG_CATALOG' {
+      return sqlstate_42601('unknown regex operator schema')
+    }
+    $$.v = "~"
+  }
+| OPERATOR left_paren identifier period OPERATOR_NOT_REGEX right_paren {
+    schema := new_schema_identifier(($3.v as IdentifierChain).identifier)!
+    if schema.schema_name != 'PG_CATALOG' {
+      return sqlstate_42601('unknown regex operator schema')
+    }
+    $$.v = "!~"
+  }
 | less_than_operator { $$.v = $1.v as string }
 | greater_than_operator { $$.v = $1.v as string }
 | less_than_or_equals_operator { $$.v = $1.v as string }

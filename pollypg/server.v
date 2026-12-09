@@ -16,14 +16,36 @@ pub:
 }
 
 pub type PgDatabaseSessionFactory = fn (string) !PgDatabaseSession
+pub type PgPasswordVerifier = fn (string) !string
+pub type PgAuthenticatedSessionFactory = fn (string, string) !PgDatabaseSession
+pub type PgAuthenticationFailure = fn (string)
+
 pub type PgDatabaseNames = fn () ![]string
+
+pub struct PgDumpDatabaseGrant {
+pub:
+	name string
+	role string
+}
+
+pub struct PgDumpDatabaseSettings {
+pub:
+	oid i64
+	owner string
+	grants []PgDumpDatabaseGrant
+}
+
+pub type PgDumpSettingsProvider = fn () !PgDumpDatabaseSettings
 
 pub struct PgDatabaseSession {
 pub:
-	connection          &vsql.Connection @[required]
-	names               []string
-	on_session_closed   ?PgDatabaseSessionClosed
-	list_database_names ?PgDatabaseNames
+	connection             &vsql.Connection @[required]
+	names                  []string
+	on_session_closed      ?PgDatabaseSessionClosed
+	list_database_names    ?PgDatabaseNames
+	list_catalog_databases ?PgCatalogDatabases
+	list_catalog_roles     ?PgCatalogRoles
+	list_dump_settings ?PgDumpSettingsProvider
 }
 
 pub struct PgServerOptions {
@@ -75,17 +97,31 @@ pub fn serve_pg_sessions(mut listener net.TcpListener, open_session PgDatabaseSe
 	serve_pgwire(mut listener, open_session, verbose)!
 }
 
-// pg_simple_query supplies a source row for the adapter's SELECT without FROM.
-fn pg_simple_query(query string) string {
-	upper := query.to_upper()
-	if upper.trim_space().starts_with('SELECT ') && !upper.contains('FROM') {
-		return query.trim('; ') + ' FROM singlerow;'
+pub fn serve_pg_authenticated(mut listener net.TcpListener, open_session PgAuthenticatedSessionFactory, verifier PgPasswordVerifier, audit_failure PgAuthenticationFailure) ! {
+	println('PostgreSQL listening on ${listener.addr()!}')
+	serve_pgwire_authenticated(mut listener, open_session, verifier, audit_failure)!
+}
+
+fn pg_simple_query(statement string) string {
+	if help := pg_catalog_help(statement) {
+		return help
 	}
-	return query
+	return pg_lower_table_description(statement)
 }
 
 fn configure_pg_database(mut db vsql.Connection, name string, session PgDatabaseSession) ! {
+	db.use_pg_ordering()
 	register_pg_functions(mut db)!
 	register_pg_database_identity(mut db, name, session.names, session.list_database_names)!
-	register_pg_catalog(mut db)!
+	mut owner_oid := i64(0)
+	if databases := session.list_catalog_databases {
+		for entry in databases()! {
+			if entry.name == name {
+				owner_oid = entry.owner_oid
+				break
+			}
+		}
+	}
+	register_pg_catalog(mut db, owner_oid)!
+	register_cluster_catalog(mut db, session)!
 }

@@ -17,6 +17,7 @@ pub:
 	name   string
 pub mut:
 	current_value i64
+	start_value   ?i64
 	pending       bool
 	increment_by  i64
 	cycle         bool
@@ -100,7 +101,7 @@ fn append_sql_sequence(mut out []u8, sequence SQLSequence) {
 	database_append_field(mut out, sequence.name.bytes())
 	database_append_field(mut out, sequence.storage_id.bytes())
 	for value in [sequence.current_value, sequence.increment_by, sequence.min_value,
-		sequence.max_value] {
+		sequence.max_value, sequence.start_value or { sequence.current_value }] {
 		mut field := []u8{len: 8}
 		binary.big_endian_put_u64(mut field, u64(value))
 		out << field
@@ -110,18 +111,19 @@ fn append_sql_sequence(mut out []u8, sequence SQLSequence) {
 	}
 }
 
-fn (mut reader DatabaseCatalogReader) read_sql_sequence() !SQLSequence {
+fn (mut reader DatabaseCatalogReader) read_sql_sequence(has_start_value bool) !SQLSequence {
 	schema := reader.read_field()!.bytestr()
 	name := reader.read_field()!.bytestr()
 	id := reader.read_field()!.bytestr()
 	if id.len != 32 || id.bytes().any(it !in '0123456789abcdef'.bytes()) {
 		return error('invalid storage ID for SQL sequence ${schema}.${name}')
 	}
-	if reader.cursor + 32 > reader.data.len {
+	fields := if has_start_value { 5 } else { 4 }
+	if reader.cursor + fields * 8 > reader.data.len {
 		return error('truncated SQL sequence definition')
 	}
-	mut values := []i64{cap: 4}
-	for _ in 0 .. 4 {
+	mut values := []i64{cap: fields}
+	for _ in 0 .. fields {
 		values << i64(binary.big_endian_u64(reader.data[reader.cursor..reader.cursor + 8]))
 		reader.cursor += 8
 	}
@@ -130,6 +132,7 @@ fn (mut reader DatabaseCatalogReader) read_sql_sequence() !SQLSequence {
 		name:          name
 		storage_id:    id
 		current_value: values[0]
+		start_value:   if has_start_value { values[4] } else { values[0] }
 		increment_by:  values[1]
 		min_value:     values[2]
 		max_value:     values[3]
@@ -140,6 +143,15 @@ fn (mut reader DatabaseCatalogReader) read_sql_sequence() !SQLSequence {
 	}
 	sequence.validate()!
 	return sequence
+}
+
+// sql_sequence_definitions returns the definitions without reading runtime counters.
+pub fn (session DatabaseSession) sql_sequence_definitions() []SQLSequence {
+	return session.sql_sequences.values()
+}
+
+pub fn (session TransactionSession) sql_sequence_definitions() []SQLSequence {
+	return session.sql_sequences.values()
 }
 
 pub fn (database PersistentDatabase) sql_sequences() ![]SQLSequence {
@@ -194,7 +206,8 @@ fn (mut session TransactionSession) stage_sql_sequence(sequence SQLSequence) ! {
 	id := rand.bytes(16)!.hex()
 	session.sql_sequences[key] = SQLSequence{
 		...sequence
-		storage_id: id
+		storage_id:  id
+		start_value: sequence.start_value or { sequence.current_value }
 	}
 	session.staged_sql_sequences[key] = true
 	session.sql_sequences_dirty = true

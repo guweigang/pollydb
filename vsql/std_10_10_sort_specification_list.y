@@ -7,10 +7,17 @@ sort_specification_list:
   }
 
 sort_specification:
-  sort_key { $$.v = SortSpecification{$1.v as ValueExpression, true} }
-| sort_key ordering_specification {
-    $$.v = SortSpecification{$1.v as ValueExpression, $2.v as bool}
+  sort_key sort_null_order {
+    $$.v = SortSpecification{expr: $1.v as ValueExpression, is_asc: true, null_order: $2.v as NullOrder}
   }
+| sort_key ordering_specification sort_null_order {
+    $$.v = SortSpecification{expr: $1.v as ValueExpression, is_asc: $2.v as bool, null_order: $3.v as NullOrder}
+  }
+
+sort_null_order:
+  { $$.v = NullOrder.default_order }
+| NULLS FIRST { $$.v = NullOrder.first }
+| NULLS LAST { $$.v = NullOrder.last }
 
 sort_key:
   value_expression { $$.v = $1.v as ValueExpression }

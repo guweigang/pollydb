@@ -1,5 +1,6 @@
 module vsql
 
+import regex
 import strings
 
 // ISO/IEC 9075-2:2016(E), 8.2, <comparison predicate>
@@ -35,6 +36,19 @@ fn (e ComparisonPredicate) compile(mut c Compiler) !CompileResult {
 			}
 			if right.untyped_parameter && !left.typ.uses_string() {
 				right = cast(mut conn, 'parameter', right, left.typ)!
+			}
+			if e.op in ['~', '!~'] {
+				if left.is_null || right.is_null {
+					return new_unknown_value()
+				}
+				if !left.typ.uses_string() || !right.typ.uses_string() {
+					return sqlstate_42883('operator ${e.op} requires strings')
+				}
+				mut pattern := regex.regex_opt(right.string_value()) or {
+					return error_with_code('invalid regular expression: ${err}', sqlstate_to_int('2201B'))
+				}
+				start, _ := pattern.find(left.string_value())
+				return new_boolean_value((start >= 0) == (e.op == '~'))
 			}
 			cmp := compare(left, right)!
 			if cmp == .is_unknown {
@@ -347,12 +361,18 @@ fn compare_datetimes(xv Value, yv Value) CompareResult {
 	//  when it is supported.
 	xt := xv.time_value()
 	yt := yv.time_value()
+	if xt.infinity != yt.infinity {
+		return if xt.infinity < yt.infinity { .is_less } else { .is_greater }
+	}
+	if xt.infinity != 0 {
+		return .is_equal
+	}
 	x, y := match true {
 		xv.typ.typ == .is_timestamp_with_time_zone && yv.typ.typ == .is_timestamp_with_time_zone {
 			xt.t.unix_micro() - i64(xt.time_zone) * minute_period, yt.t.unix_micro() - i64(yt.time_zone) * minute_period
 		}
 		xv.typ.typ == .is_time_with_time_zone && yv.typ.typ == .is_time_with_time_zone {
-			xt.time_i64() - i64(xt.time_zone) * minute_period, yt.time_i64() - i64(yt.time_zone) * minute_period
+			xt.time_i64() - i64(xt.zone_seconds()) * second_period, yt.time_i64() - i64(yt.zone_seconds()) * second_period
 		}
 		else {
 			xt.i64(), yt.i64()
@@ -362,8 +382,11 @@ fn compare_datetimes(xv Value, yv Value) CompareResult {
 	//    a) X is equal to Y if and only if
 	//       ( X - Y ) INTERVAL H = INTERVAL '0' H
 	//       is True.
-	diff := x - y
-	if diff == 0 {
+	if x == y {
+		if xv.typ.typ == .is_time_with_time_zone && yv.typ.typ == .is_time_with_time_zone
+			&& xt.zone_seconds() != yt.zone_seconds() {
+			return if xt.zone_seconds() > yt.zone_seconds() { .is_less } else { .is_greater }
+		}
 		return .is_equal
 	}
 
@@ -372,7 +395,7 @@ fn compare_datetimes(xv Value, yv Value) CompareResult {
 	//
 	//       NOTE 338 — Two datetimes are comparable only if they have the same
 	//       <primary datetime field>s; see Subclause 4.6.2, “Datetimes”.
-	if diff < 0 {
+	if x < y {
 		return .is_less
 	}
 

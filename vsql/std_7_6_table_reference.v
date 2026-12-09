@@ -37,7 +37,7 @@ type TableReference = QualifiedJoin | TablePrimary
 
 struct QualifiedJoin {
 	left_table    &TableReference
-	join_type     string // 'INNER', 'LEFT' or 'RIGHT'
+	join_type     string // INNER, LEFT, RIGHT, FULL or CROSS
 	right_table   &TableReference
-	specification BooleanValueExpression // ON condition
+	specification ?BooleanValueExpression // ON condition, absent for CROSS JOIN
 }

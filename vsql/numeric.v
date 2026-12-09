@@ -102,7 +102,7 @@ fn new_numeric_from_string(x string) Numeric {
 		numerator = numerator.neg()
 	}
 
-	typ := Type{.is_numeric, size, scale, false}
+	typ := Type{typ: .is_numeric, size: size, scale: scale, not_null: false}
 	return new_numeric(typ, numerator, denominator)
 }
 

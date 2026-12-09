@@ -8,7 +8,7 @@ struct JoinOperation {
 	left_columns  Columns
 	join_type     string
 	right_columns Columns
-	specification BooleanValueExpression
+	specification ?BooleanValueExpression
 	params        map[string]Value
 	tables        map[string]Table
 mut:
@@ -16,12 +16,15 @@ mut:
 	plan Plan
 }
 
-fn new_join_operation(left_columns Columns, join_type string, right_columns Columns, specification BooleanValueExpression, params map[string]Value, conn &Connection, plan Plan, tables map[string]Table) &JoinOperation {
+fn new_join_operation(left_columns Columns, join_type string, right_columns Columns, specification ?BooleanValueExpression, params map[string]Value, conn &Connection, plan Plan, tables map[string]Table) &JoinOperation {
 	return &JoinOperation{left_columns, join_type, right_columns, specification, params, tables, conn, plan}
 }
 
 fn (o &JoinOperation) str() string {
-	return '${o.join_type} JOIN ON ${o.specification.pstr(map[string]Value{})} (${o.columns()})'
+	if predicate := o.specification {
+		return '${o.join_type} JOIN ON ${predicate.pstr(map[string]Value{})} (${o.columns()})'
+	}
+	return 'CROSS JOIN (${o.columns()})'
 }
 
 fn (o &JoinOperation) columns() Columns {
@@ -31,130 +34,69 @@ fn (o &JoinOperation) columns() Columns {
 	return columns
 }
 
-fn (mut o JoinOperation) execute(rows []Row) ![]Row {
+fn (mut o JoinOperation) execute(_ []Row) ![]Row {
 	left_rows := o.plan.subplans['\$1'].execute([]Row{})!
 	right_rows := o.plan.subplans['\$2'].execute([]Row{})!
-
-	match o.join_type {
-		'INNER' {
-			return o.execute_inner(left_rows, right_rows)
-		}
-		'LEFT' {
-			return o.execute_left(left_rows, right_rows)
-		}
-		'RIGHT' {
-			return o.execute_right(left_rows, right_rows)
-		}
-		else {
-			// Should not be possible.
-			//
-			// TODO(elliotchance): Make join_type exhaustive with an enum.
-			return []Row{}
-		}
+	mut compiler := Compiler{ conn: o.conn, params: o.params, tables: o.tables }
+	predicate := if expression := o.specification {
+		?CompileResult(expression.compile(mut compiler)!)
+	} else {
+		?CompileResult(none)
 	}
+	if o.join_type == 'RIGHT' {
+		return o.join_rows(right_rows, left_rows, o.left_columns, true, true, false, predicate)
+	}
+	return o.join_rows(left_rows, right_rows, o.right_columns, false,
+		o.join_type in ['LEFT', 'FULL'], o.join_type == 'FULL', predicate)
 }
 
-fn (mut o JoinOperation) execute_inner(left_rows []Row, right_rows []Row) ![]Row {
-	mut new_rows := []Row{}
-
-	for left_row in left_rows {
-		for right_row in right_rows {
-			mut row := new_row(map[string]Value{})
-
-			for k, v in left_row.data {
-				row.data[k] = v
-			}
-			for k, v in right_row.data {
-				row.data[k] = v
-			}
-
-			if eval_as_bool(mut o.conn, row, o.specification, o.params, o.tables)! {
-				new_rows << row
-			}
-		}
-	}
-
-	return new_rows
-}
-
-fn (mut o JoinOperation) execute_left(left_rows []Row, right_rows []Row) ![]Row {
-	mut new_rows := []Row{}
-
-	for left_row in left_rows {
+fn (mut o JoinOperation) join_rows(outer []Row, inner []Row, inner_columns Columns, swapped bool, preserve_outer bool, preserve_inner bool, predicate ?CompileResult) ![]Row {
+	mut matches := []Row{}
+	mut matched_inner := []bool{len: if preserve_inner { inner.len } else { 0 }}
+	empty_inner := null_join_row(inner_columns)
+	for outer_row in outer {
 		mut matched := false
-
-		for right_row in right_rows {
-			mut row := new_row(map[string]Value{})
-
-			for k, v in left_row.data {
-				row.data[k] = v
+		for i, inner_row in inner {
+			row := merge_join_rows(outer_row, inner_row, swapped)
+			if condition := predicate {
+				if !is_true_predicate(condition.run(mut o.conn, row, o.params)!)! {
+					continue
+				}
 			}
-
-			for k, v in right_row.data {
-				row.data[k] = v
-			}
-
-			if eval_as_bool(mut o.conn, row, o.specification, o.params, o.tables)! {
-				new_rows << row
-				matched = true
+			matches << row
+			matched = true
+			if preserve_inner {
+				matched_inner[i] = true
 			}
 		}
-
-		if !matched {
-			mut row := new_row(map[string]Value{})
-
-			for k, v in left_row.data {
-				row.data[k] = v
-			}
-
-			for k in o.right_columns {
-				row.data[k.name.id()] = new_null_value(k.typ.typ)
-			}
-
-			new_rows << row
+		if preserve_outer && !matched {
+			matches << merge_join_rows(outer_row, empty_inner, swapped)
 		}
 	}
-
-	return new_rows
+	if preserve_inner {
+		empty_outer := null_join_row(o.left_columns)
+		for i, row in inner {
+			if !matched_inner[i] {
+				matches << merge_join_rows(empty_outer, row, false)
+			}
+		}
+	}
+	return matches
 }
 
-fn (mut o JoinOperation) execute_right(left_rows []Row, right_rows []Row) ![]Row {
-	mut new_rows := []Row{}
-
-	for right_row in right_rows {
-		mut matched := false
-
-		for left_row in left_rows {
-			mut row := new_row(map[string]Value{})
-
-			for k, v in left_row.data {
-				row.data[k] = v
-			}
-
-			for k, v in right_row.data {
-				row.data[k] = v
-			}
-
-			if eval_as_bool(mut o.conn, row, o.specification, o.params, o.tables)! {
-				new_rows << row
-				matched = true
-			}
-		}
-
-		if !matched {
-			mut row := new_row(map[string]Value{})
-
-			for k in o.left_columns {
-				row.data[k.name.id()] = new_null_value(k.typ.typ)
-			}
-
-			for k, v in right_row.data {
-				row.data[k] = v
-			}
-
-			new_rows << row
-		}
+fn null_join_row(columns Columns) Row {
+	mut data := map[string]Value{}
+	for column in columns {
+		data[column.name.id()] = new_null_value(column.typ.typ)
 	}
+	return new_row(data)
+}
 
-	return new_rows
+fn merge_join_rows(outer Row, inner Row, swapped bool) Row {
+	left, right := if swapped { inner, outer } else { outer, inner }
+	mut data := left.data.clone()
+	for name, value in right.data {
+		data[name] = value
+	}
+	return new_row(data)
 }

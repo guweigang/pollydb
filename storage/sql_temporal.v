@@ -61,36 +61,50 @@ fn valid_sql_date(value string) bool {
 	return year > 0 && day >= 1 && day <= max_day
 }
 
-fn valid_sql_clock(value string, precision int, zoned bool) bool {
+fn valid_sql_clock(value string, precision int, zoned bool, clock_only bool) bool {
 	fraction_end := 8 + if precision > 0 { precision + 1 } else { 0 }
-	length := fraction_end + if zoned { 6 } else { 0 }
-	if value.len != length || value[2] != `:` || value[5] != `:`
+	if value.len < fraction_end || (!zoned && value.len != fraction_end)
+		|| value[2] != `:` || value[5] != `:`
 		|| !ascii_decimal_digits(value[..2]) || !ascii_decimal_digits(value[3..5])
-		|| !ascii_decimal_digits(value[6..8]) || value[..2].int() > 23
+		|| !ascii_decimal_digits(value[6..8]) || value[..2].int() > 24
 		|| value[3..5].int() > 59 || value[6..8].int() > 59 {
 		return false
 	}
 	if precision > 0 && (value[8] != `.` || !ascii_decimal_digits(value[9..fraction_end])) {
 		return false
 	}
+	if value.starts_with('24:') && (!clock_only || !value[2..fraction_end].bytes().all(it in [`:`, `.`, `0`])) {
+		return false
+	}
 	if zoned {
-		vsql.parse_sql_time_zone_offset(value[fraction_end..]) or { return false }
+		offset := value[fraction_end..]
+		if clock_only {
+			if offset.len !in [6, 9] || offset[3] != `:` || (offset.len == 9 && offset[6] != `:`) {
+				return false
+			}
+			vsql.parse_sql_timetz_offset(offset) or { return false }
+		} else {
+			vsql.parse_sql_time_zone_offset(offset) or { return false }
+		}
 	}
 	return true
 }
 
 fn (column ColumnDef) validate_sql_temporal_value(value string) ! {
+	if value in ['-infinity', 'infinity'] && column.sql_temporal_kind in [.date, .timestamp, .timestamp_with_time_zone] {
+		return
+	}
 	valid := match column.sql_temporal_kind {
 		.none { true }
 		.date { valid_sql_date(value) }
 		.time, .time_with_time_zone {
 			valid_sql_clock(value, column.sql_temporal_precision,
-				column.sql_temporal_kind == .time_with_time_zone)
+				column.sql_temporal_kind == .time_with_time_zone, true)
 		}
 		.timestamp, .timestamp_with_time_zone {
 			value.len > 11 && value[10] == ` ` && valid_sql_date(value[..10])
 				&& valid_sql_clock(value[11..], column.sql_temporal_precision,
-					column.sql_temporal_kind == .timestamp_with_time_zone)
+					column.sql_temporal_kind == .timestamp_with_time_zone, false)
 		}
 	}
 	if !valid {

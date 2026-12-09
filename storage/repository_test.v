@@ -1363,3 +1363,31 @@ fn test_recovery_ignores_catalog_payload_with_incomplete_branch_record() ! {
 	assert reopened.table_names().len == 0
 	assert read_catalog_snapshot(dir)! == before
 }
+
+fn test_branch_publication_rechecks_source_from_durable_metadata() ! {
+	cfg := ChunkConfig.default()
+	dir := os.join_path(os.vtmp_dir(), 'pollytree-checked-merge-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(dir) or {} }
+	tree := repository_fixture_tree(cfg)!
+	mut writer := PersistentRepository.init(dir, 'main')!
+	defer { writer.close_without_checkpoint() }
+	base := writer.commit_to_branch('main', tree, CommitMeta{ message: 'base' })!.snapshot.commit
+	writer.create_branch('review', base.cid)!
+	review := writer.commit_to_branch('review', tree, CommitMeta{ message: 'review' })!.snapshot.commit
+
+	published := Repository.open_published(writer.path)!
+	assert published.branch('review')!.commit_cid == review.cid
+	mut stale := PersistentRepository.open_default(dir, 'main')!
+	defer { stale.close_without_checkpoint() }
+	expected_source := stale.branch('review')!
+	writer.commit_to_branch('review', tree, CommitMeta{ message: 'new source' })!
+
+	mut rejected := false
+	stale.publish_branch_head_checked('main', base.cid, review.cid, none, expected_source) or {
+		assert err.code() == 40001
+		assert err.msg().contains('review')
+		rejected = true
+	}
+	assert rejected
+	assert Repository.open_published(writer.path)!.branch('main')!.commit_cid == base.cid
+}

@@ -7,6 +7,10 @@ query_specification:
       table_expression: $3.v as TableExpression
     }
   }
+| SELECT DISTINCT select_list table_expression {
+    $$.v = QuerySpecification{exprs: $3.v as SelectList, table_expression: $4.v as TableExpression,
+      distinct: true}
+  }
 
 select_list:
   asterisk { $$.v = SelectList(AsteriskExpr(true)) }
@@ -41,6 +45,12 @@ derived_column:
   }
 | value_expression as_clause {
     $$.v = DerivedColumn{$1.v as ValueExpression, $2.v as Identifier}
+  }
+| null_specification {
+    $$.v = untyped_null_column(Identifier{})
+  }
+| null_specification as_clause {
+    $$.v = untyped_null_column($2.v as Identifier)
   }
 
 as_clause:

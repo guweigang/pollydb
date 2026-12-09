@@ -7,13 +7,15 @@ module vsql
 type Predicate = BetweenPredicate
 	| CharacterLikePredicate
 	| ComparisonPredicate
+	| ExistsPredicate
+	| InPredicate
 	| NullPredicate
 	| SimilarPredicate
 
 fn (e Predicate) pstr(params map[string]Value) string {
 	return match e {
 		ComparisonPredicate, BetweenPredicate, CharacterLikePredicate, SimilarPredicate,
-		NullPredicate {
+		ExistsPredicate, InPredicate, NullPredicate {
 			e.pstr(params)
 		}
 	}
@@ -22,7 +24,7 @@ fn (e Predicate) pstr(params map[string]Value) string {
 fn (e Predicate) compile(mut c Compiler) !CompileResult {
 	match e {
 		ComparisonPredicate, BetweenPredicate, CharacterLikePredicate, SimilarPredicate,
-		NullPredicate {
+		ExistsPredicate, InPredicate, NullPredicate {
 			return e.compile(mut c)!
 		}
 	}

@@ -9,24 +9,35 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{Sink, SinkExt, stream};
-use pgwire::api::auth::StartupHandler;
+use pgwire::api::auth::{
+    DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
+    save_startup_parameters_to_metadata,
+};
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler, send_ready_for_query};
 use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::stmt::QueryParser;
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
-    ClientInfo, ClientPortalStore, ErrorHandler, NoopHandler, PgWireServerHandlers, Type,
+    ClientInfo, ClientPortalStore, ErrorHandler, NoopHandler, PgWireConnectionState,
+    PgWireServerHandlers, Type,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::extendedquery::{Execute, Sync as PgSync};
 use pgwire::messages::response::TransactionStatus;
+use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
+mod copy;
 mod numeric;
+mod password;
+mod temporal;
 use numeric::ExactNumeric;
+use pgwire::messages::startup::Authentication;
+use temporal::PgTemporal;
+use tokio::sync::Mutex;
 
 type Emit = extern "C" fn(*mut c_void, *const u8, u64);
 type Dispatch = extern "C" fn(*mut c_void, *const u8, u64, *mut c_void, Emit);
@@ -42,6 +53,7 @@ struct Request<'a> {
     operation: &'a str,
     session: i64,
     database: &'a str,
+    user: &'a str,
     sql: &'a str,
     statement: i32,
     parameter_oids: Vec<u32>,
@@ -82,6 +94,8 @@ struct Reply {
     rows: Vec<Vec<Cell>>,
     tag: String,
     transaction: String,
+    verifier: String,
+    copy_mode: String,
 }
 
 fn error(severity: &str, state: &str, message: impl Into<String>) -> PgWireError {
@@ -106,6 +120,8 @@ extern "C" fn receive(output: *mut c_void, bytes: *const u8, len: u64) {
 struct Session {
     id: i64,
     bridge: Bridge,
+    exchange: Arc<Mutex<Option<password::Exchange>>>,
+    copy_input: Arc<Mutex<Option<copy::CopyInput>>>,
 }
 
 impl Session {
@@ -196,20 +212,102 @@ impl StartupHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if let PgWireFrontendMessage::Startup(startup) = &message {
-            let database = startup
-                .parameters
-                .get("database")
-                .or_else(|| startup.parameters.get("user"))
-                .map(String::as_str)
-                .unwrap_or("postgres");
-            self.request(Request {
-                operation: "open",
-                database,
-                ..Default::default()
-            })?;
+        match message {
+            PgWireFrontendMessage::Startup(ref startup) => {
+                let user = startup
+                    .parameters
+                    .get("user")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let database = startup
+                    .parameters
+                    .get("database")
+                    .map(String::as_str)
+                    .unwrap_or(user);
+                if self
+                    .request(Request {
+                        operation: "auth_mode",
+                        ..Default::default()
+                    })?
+                    .tag
+                    == "trust"
+                {
+                    self.request(Request {
+                        operation: "open",
+                        user,
+                        database,
+                        ..Default::default()
+                    })?;
+                    return NoopHandler.on_startup(client, message).await;
+                }
+                protocol_negotiation(client, startup).await?;
+                save_startup_parameters_to_metadata(client, startup);
+                client.set_state(PgWireConnectionState::AuthenticationInProgress);
+                client
+                    .send(PgWireBackendMessage::Authentication(Authentication::SASL(
+                        vec!["SCRAM-SHA-256".into()],
+                    )))
+                    .await?;
+            }
+            PgWireFrontendMessage::PasswordMessageFamily(message) => {
+                let mut exchange = self.exchange.lock().await;
+                let user = client.metadata().get("user").cloned().unwrap_or_default();
+                let database = client
+                    .metadata()
+                    .get("database")
+                    .cloned()
+                    .unwrap_or_else(|| user.clone());
+                if let Some(active) = exchange.take() {
+                    let final_message = message.into_sasl_response()?;
+                    let result = active.finish(&final_message.data);
+                    if result.is_err() {
+                        let _ = self.request(Request {
+                            operation: "auth_failure",
+                            user: &user,
+                            ..Default::default()
+                        });
+                    }
+                    let proof = result?;
+                    self.request(Request {
+                        operation: "open",
+                        database: &database,
+                        user: &user,
+                        ..Default::default()
+                    })?;
+                    client
+                        .send(PgWireBackendMessage::Authentication(
+                            Authentication::SASLFinal(proof.into()),
+                        ))
+                        .await?;
+                    finish_authentication(client, &DefaultServerParameterProvider::default())
+                        .await?;
+                } else {
+                    let first = message.into_sasl_initial_response()?;
+                    if first.auth_method != "SCRAM-SHA-256" {
+                        return Err(error("FATAL", "28P01", "password authentication failed"));
+                    }
+                    let verifier = self
+                        .request(Request {
+                            operation: "auth_verifier",
+                            user: &user,
+                            ..Default::default()
+                        })?
+                        .verifier;
+                    let (challenge, state) = password::Exchange::start(
+                        first.data.as_deref().unwrap_or_default(),
+                        &verifier,
+                    )?;
+                    *exchange = Some(state);
+                    client
+                        .send(PgWireBackendMessage::Authentication(
+                            Authentication::SASLContinue(challenge.into()),
+                        ))
+                        .await?;
+                }
+            }
+            _ => {}
         }
-        NoopHandler.on_startup(client, message).await
+        Ok(())
     }
 }
 
@@ -217,6 +315,9 @@ impl StartupHandler for Session {
 // pgwire handles discarding through Sync; mark the SQL transaction failed here.
 impl ErrorHandler for Session {
     fn on_error<C: ClientInfo>(&self, _client: &C, _error: &mut PgWireError) {
+        if let Ok(mut copy) = self.copy_input.try_lock() {
+            *copy = None;
+        }
         let _ = self.request(Request {
             operation: "abort",
             ..Default::default()
@@ -232,6 +333,10 @@ impl PgWireServerHandlers for Handlers {
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
+        self.0.clone()
+    }
+
+    fn copy_handler(&self) -> Arc<impl pgwire::api::copy::CopyHandler> {
         self.0.clone()
     }
 
@@ -253,7 +358,7 @@ impl QueryParser for Session {
         _client: &C,
         sql: &str,
         types: &[Option<Type>],
-    ) -> PgWireResult<Arc<Prepared>>
+    ) -> PgWireResult<Option<Arc<Prepared>>>
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
@@ -271,12 +376,12 @@ impl QueryParser for Session {
             .into_iter()
             .map(pg_type)
             .collect::<PgWireResult<_>>()?;
-        Ok(Arc::new(Prepared {
+        Ok(Some(Arc::new(Prepared {
             session: self.clone(),
             id: reply.statement,
             parameters,
             fields: reply.fields,
-        }))
+        })))
     }
 
     fn get_parameter_types(&self, stmt: &Arc<Prepared>) -> PgWireResult<Vec<Type>> {
@@ -299,13 +404,19 @@ fn decode_parameter(portal: &Portal<Arc<Prepared>>, index: usize, ty: &Type) -> 
         };
     }
     let value = match *ty {
+        Type::DATE | Type::TIME | Type::TIMETZ | Type::TIMESTAMP | Type::TIMESTAMPTZ => portal
+            .parameter::<PgTemporal>(index, ty)?
+            .map(|value| value.sql_text()),
         Type::BOOL => parse!(bool),
         Type::INT2 => parse!(i16),
         Type::INT4 => parse!(i32),
+        Type::OID => parse!(u32),
         Type::INT8 => parse!(i64),
         Type::FLOAT4 => parse!(f32),
         Type::FLOAT8 => parse!(f64),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR => portal.parameter::<String>(index, ty)?,
+        Type::NAME | Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
+            portal.parameter::<String>(index, ty)?
+        }
         Type::NUMERIC => portal
             .parameter::<ExactNumeric>(index, ty)?
             .map(ExactNumeric::into_plain)
@@ -334,15 +445,27 @@ fn encode_cell(encoder: &mut DataRowEncoder, field: &FieldInfo, cell: Cell) -> P
     }
     match field.datatype() {
         &Type::BOOL => encoder.encode_field(&value.eq_ignore_ascii_case("true")),
+        &Type::CHAR if field.format() == FieldFormat::Binary => match value.as_bytes() {
+            [byte] => encoder.encode_field(&(*byte as i8)),
+            _ => Err(error("ERROR", "22021", "invalid PostgreSQL char result")),
+        },
         &Type::INT2 => encode!(i16),
         &Type::INT4 => encode!(i32),
+        &Type::OID => encode!(u32),
         &Type::INT8 => encode!(i64),
         &Type::FLOAT4 => encode!(f32),
         &Type::FLOAT8 => encode!(f64),
+        ty if PgTemporal::accepts(ty) => {
+            use pgwire::types::{FromSqlText, format::FormatOptions};
+            encoder.encode_field(
+                &PgTemporal::from_sql_text(ty, value.as_bytes(), &FormatOptions::default())
+                    .map_err(|err| error("ERROR", "22007", err.to_string()))?,
+            )
+        }
         &Type::NUMERIC => encoder.encode_field(
             &ExactNumeric::parse(&value).map_err(|err| error("ERROR", "22003", err.to_string()))?,
         ),
-        &Type::TEXT | &Type::VARCHAR | &Type::BPCHAR => encoder.encode_field(&value),
+        &Type::NAME | &Type::TEXT | &Type::VARCHAR | &Type::BPCHAR => encoder.encode_field(&value),
         _ if field.format() == FieldFormat::Text => encoder.encode_field(&value),
         ty => Err(error(
             "ERROR",
@@ -357,6 +480,7 @@ fn response(reply: Reply, format: &Format) -> PgWireResult<Response> {
         return Ok(match reply.tag.as_str() {
             "" => Response::EmptyQuery,
             "START TRANSACTION" => Response::TransactionStart(Tag::new("BEGIN")),
+            "ROLLBACK TO" => Response::Execution(Tag::new("ROLLBACK")),
             "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(&reply.tag)),
             _ => Response::Execution(Tag::new(&reply.tag)),
         });
@@ -384,6 +508,26 @@ fn response(reply: Reply, format: &Format) -> PgWireResult<Response> {
 
 #[async_trait]
 impl SimpleQueryHandler for Session {
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if client.transaction_status() == TransactionStatus::Error
+            && !query
+                .query
+                .trim_matches(|c: char| c.is_whitespace() || c == ';')
+                .is_empty()
+        {
+            // V checks the actual transaction state. On success ROLLBACK TO
+            // keeps the transaction open. On error pgwire restores Error.
+            client.set_transaction_status(TransactionStatus::Transaction);
+        }
+        self._on_query(client, query).await
+    }
+
     async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + Unpin + Send + Sync,
@@ -399,6 +543,9 @@ impl SimpleQueryHandler for Session {
             sql: query,
             ..Default::default()
         })?;
+        if !reply.copy_mode.is_empty() {
+            return Ok(vec![self.copy_response(reply).await?]);
+        }
         Ok(vec![response(reply, &Format::UnifiedText)?])
     }
 }
@@ -524,7 +671,12 @@ fn serve(fd: i32, bridge: Bridge, verbose: bool) -> io::Result<()> {
             loop {
                 let (socket, _) = listener.accept().await?;
                 id += 1;
-                let session = Arc::new(Session { id, bridge });
+                let session = Arc::new(Session {
+                    id,
+                    bridge,
+                    exchange: Arc::new(Mutex::new(None)),
+                    copy_input: Arc::new(Mutex::new(None)),
+                });
                 tokio::spawn(async move {
                     if let Err(err) = pgwire::tokio::process_socket(
                         socket,

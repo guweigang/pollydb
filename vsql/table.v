@@ -51,6 +51,7 @@ pub mut:
 	// If the table has a PRIMARY KEY defined the column (or columns) will be
 	// defined here in order.
 	primary_key     []string
+	primary_key_name string
 	constraints     []TableConstraint
 	column_defaults map[string]ColumnDefault
 	// Virtual tables are supplied by their provider.
@@ -65,6 +66,14 @@ pub fn (t Table) column_names() []string {
 	}
 
 	return names
+}
+
+// primary_constraint_name returns the generated catalog name for the table's primary key.
+pub fn (t Table) primary_constraint_name() string {
+	if t.primary_key_name != '' { return t.primary_key_name }
+	name := t.name.entity_name
+	label := if name == name.to_upper() { name.to_lower() } else { name }
+	return label + '_pkey'
 }
 
 // Find a column by name, or return a SQLSTATE 42703 error.

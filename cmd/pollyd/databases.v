@@ -1,5 +1,6 @@
 module main
 
+import net
 import os
 import pollypg
 import pollymeta
@@ -15,6 +16,7 @@ struct NamedDatabase {
 struct MountedDatabases {
 	router       pollypg.PgDatabaseRouter
 	repositories map[string]RepositoryEndpoint
+	entries      map[string]pollymeta.Database
 }
 
 fn parse_named_database(argument string) !NamedDatabase {
@@ -75,6 +77,9 @@ fn mount_named_databases(configs []NamedDatabase, registry ?pollymeta.Registry) 
 					continue
 				}
 			}
+			if cfg.engine == .memory {
+				entries[cfg.name] = meta.register('memory', '', 'main', false)!
+			}
 		}
 	}
 	return MountedDatabases{
@@ -98,11 +103,12 @@ fn mount_named_databases(configs []NamedDatabase, registry ?pollymeta.Registry) 
 				}
 			}
 		}
+		entries:      entries
 		repositories: repositories
 	}
 }
 
-fn run_named_databases(options DaemonOptions) ! {
+fn run_named_databases(options DaemonOptions, secured bool) ! {
 	registry := pollymeta.open_default() or {
 		eprintln('pollyd: Meta registry unavailable: ${err}')
 		pollymeta.Registry{}
@@ -119,12 +125,41 @@ fn run_named_databases(options DaemonOptions) ! {
 		listener.close() or {}
 	}
 	if mounts.repositories.len > 0 {
-		start_http(RepositoryHttpHandler{ repositories: mounts.repositories }, options.http_addr)!
+		start_http(RepositoryHttpHandler{ repositories: mounts.repositories, entries: mounts.entries, security: if secured {
+			?pollymeta.Registry(registry)
+		} else {
+			none
+		} }, options.http_addr)!
+	}
+	if secured {
+		serve_hub_pg(mut listener, registry, fn [registry, mounts] (user_name string, database string) !pollypg.PgDatabaseSession {
+			user := registry.read_security()!.active_user(user_name) or { return hub_permission_error(err) }
+			entry := mounts.entries[database] or { return error_with_code('unknown database', vsql.sqlstate_to_int('3D000')) }
+			session := HubSession{ registry: registry, user: user, database: entry }
+			session.authorize_pg(vsql.SqlAccess{ operation: 'connect' })!
+			mut db := if entry.engine == 'pollytree' {
+				branch := detect_default_branch(entry.location)
+				pollysql.open_managed(entry.location, branch, branch, user.name)!
+			} else {
+				mounts.router.open_database(database)!
+			}
+			configure_hub_session(mut db, session)
+			return pollypg.PgDatabaseSession{
+				connection: db
+				names: [database]
+				on_session_closed: mounts.router.on_session_closed
+				list_catalog_roles: fn [registry] () ![]pollypg.PgCatalogRole { return cluster_roles(registry) }
+				list_catalog_databases: fn [registry, entry, database] () ![]pollypg.PgCatalogDatabase {
+					return bound_cluster_database(registry, entry, database)
+				}
+			}
+		})!
+		return
 	}
 	pollypg.serve_pg_databases(mut listener, mounts.router, false)!
 }
 
-fn run_meta_databases(options DaemonOptions) ! {
+fn run_meta_databases(options DaemonOptions, secured bool) ! {
 	mut registry := pollymeta.open_default()!
 	mut daemon_guard := registry.lock_daemon()!
 	defer {
@@ -139,9 +174,56 @@ fn run_meta_databases(options DaemonOptions) ! {
 	defer {
 		listener.close() or {}
 	}
-	start_http(RepositoryHttpHandler{ registry: registry }, options.http_addr)!
+	start_http(RepositoryHttpHandler{ registry: registry, security: if secured {
+		?pollymeta.Registry(registry)
+	} else {
+		none
+	} }, options.http_addr)!
+	if secured {
+		serve_hub_pg(mut listener, registry, fn [mut catalog, registry] (user_name string, database string) !pollypg.PgDatabaseSession {
+			state := registry.read_security()!
+			user := state.active_user(user_name) or { return hub_permission_error(err) }
+			return catalog.open_session_as(database, user)
+		})!
+		return
+	}
 	open_session := fn [mut catalog] (name string) !pollypg.PgDatabaseSession {
 		return catalog.open_session(name)
 	}
 	pollypg.serve_pg_sessions(mut listener, open_session, false)!
+}
+
+fn run_secure_single(options DaemonOptions, registry pollymeta.Registry, default_branch string, mut listener net.TcpListener, factory pollypg.PgConnectionFactory) ! {
+	if options.database != '' && registry.is_system_database(options.database) {
+		return error('the system Meta database cannot be mounted directly')
+	}
+	entry := registry.register(options.engine.str(), options.database, default_branch, false)!
+	if options.engine == .pollytree {
+		start_http(RepositoryHttpHandler{
+			root_dir:       entry.location
+			default_branch: default_branch
+			single_entry:   entry
+			security:       registry
+		}, options.http_addr)!
+	}
+	wanted_branch := if options.branch == '' { default_branch } else { options.branch }
+	serve_hub_pg(mut listener, registry, fn [registry, entry, factory, default_branch, wanted_branch] (user_name string, database string) !pollypg.PgDatabaseSession {
+		user := registry.read_security()!.active_user(user_name) or { return hub_permission_error(err) }
+		session := HubSession{ registry: registry, user: user, database: entry }
+		session.authorize_pg(vsql.SqlAccess{ operation: 'connect' })!
+		mut db := if entry.engine == 'pollytree' {
+			pollysql.open_managed(entry.location, default_branch, wanted_branch, user.name)!
+		} else {
+			factory()!
+		}
+		configure_hub_session(mut db, session)
+		return pollypg.PgDatabaseSession{
+			connection: db
+			names: [database]
+			list_catalog_roles: fn [registry] () ![]pollypg.PgCatalogRole { return cluster_roles(registry) }
+			list_catalog_databases: fn [registry, entry, database] () ![]pollypg.PgCatalogDatabase {
+				return bound_cluster_database(registry, entry, database)
+			}
+		}
+	})!
 }

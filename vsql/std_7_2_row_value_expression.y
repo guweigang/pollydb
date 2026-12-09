@@ -21,5 +21,12 @@ row_value_predicand:
   row_value_constructor_predicand {
     $$.v = $1.v as RowValueConstructorPredicand
   }
+| row_value_constructor_predicand COLLATE identifier period DEFAULT {
+    schema := new_schema_identifier(($3.v as IdentifierChain).identifier)!
+    if schema.schema_name != 'PG_CATALOG' {
+      return sqlstate_42601('only pg_catalog.default collation is supported here')
+    }
+    $$.v = $1.v as RowValueConstructorPredicand
+  }
 
 %%

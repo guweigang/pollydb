@@ -76,13 +76,67 @@ pub mut:
 	typ Type
 	// Number of minutes from 00:00 (positive or negative)
 	time_zone i16
+	time_zone_remainder i8
+	end_of_day bool
+	infinity i8
 	// Internal V time represenation.
 	t time.Time
+}
+
+fn temporal_infinity(value string) i8 {
+	return match value.trim_space().to_lower() {
+		'infinity', '+infinity' { 1 }
+		'-infinity' { -1 }
+		else { 0 }
+	}
+}
+
+fn (t Time) infinity_text() string {
+	return if t.infinity < 0 { '-infinity' } else { 'infinity' }
+}
+
+// parse_sql_timetz_offset accepts PostgreSQL clock offsets in seconds east of UTC.
+pub fn parse_sql_timetz_offset(value string) !i32 {
+	if value.len < 3 || value[0] !in [`+`, `-`] {
+		return error('invalid time with time zone offset')
+	}
+	text := value[1..]
+	parts := if text.contains(':') {
+		text.split(':')
+	} else {
+		if text.len !in [2, 4, 6] {
+			return error('invalid time with time zone offset')
+		}
+		mut fields := []string{cap: text.len / 2}
+		for i := 0; i < text.len; i += 2 {
+			fields << text[i..i + 2]
+		}
+		fields
+	}
+	if parts.len > 3 || parts.any(it.len != 2 || !it.bytes().all(it >= `0` && it <= `9`)) {
+		return error('invalid time with time zone offset')
+	}
+	hours := parts[0].int()
+	minutes := if parts.len > 1 { parts[1].int() } else { 0 }
+	seconds := if parts.len > 2 { parts[2].int() } else { 0 }
+	if hours > 15 || minutes > 59 || seconds > 59 {
+		return error('invalid time with time zone offset')
+	}
+	offset := i32(hours * 3600 + minutes * 60 + seconds)
+	return if value[0] == `-` { -offset } else { offset }
+}
+
+fn (t Time) zone_seconds() i32 {
+	return i32(t.time_zone) * 60 + i32(t.time_zone_remainder)
 }
 
 // This is an internal constructor, you will want to use new_timestamp_value
 // (or similar others) to return the Value instead.
 fn new_timestamp_from_string(s string) !Time {
+	infinity := temporal_infinity(s)
+	if infinity != 0 {
+		return Time{typ: Type{typ: .is_timestamp_without_time_zone}, infinity: infinity}
+	}
 	expects_time_zone := s.len > 6 && (s[s.len - 6] == `+` || s[s.len - 6] == `-`)
 
 	mut re := regex.regex_opt(match expects_time_zone {
@@ -128,32 +182,50 @@ fn new_timestamp_from_string(s string) !Time {
 		}
 		base.add_seconds(seconds)
 	}
-	return Time{typ, time_zone, parsed}
+	return Time{typ: typ, time_zone: time_zone, t: parsed}
 }
 
 // This is an internal constructor, you will want to use new_time_value
 // (or similar others) to return the Value instead.
 fn new_time_from_string(s string) !Time {
-	// The easiest way to parse it is as a normal timestamp with a dummy date
-	// part. We use 1970-01-01 because internally we still need to rely on the
-	// unix timestamp in V's Time object. This data part will be ignored in
-	// actual calculations.
-	mut t := new_timestamp_from_string('1970-01-01 ${s}') or {
+	mut clock := s.trim_space()
+	mut zone := i32(0)
+	mut zoned := false
+	for i, ch in clock.bytes() {
+		if ch in [`+`, `-`] {
+			zone = parse_sql_timetz_offset(clock[i..]) or {
+				return sqlstate_42601("TIME '${s}' is not valid")
+			}
+			clock = clock[..i].trim_space()
+			zoned = true
+			break
+		}
+	}
+	end_of_day := clock.starts_with('24:00:00') && (clock.len == 8
+		|| (clock[8] == `.` && clock[9..].bytes().all(it == `0`)))
+	if end_of_day {
+		clock = '00' + clock[2..]
+	}
+	mut t := new_timestamp_from_string('1970-01-01 ${clock}') or {
 		return sqlstate_42601("TIME '${s}' is not valid")
 	}
-
-	if t.typ.typ == .is_timestamp_with_time_zone {
-		t.typ.typ = .is_time_with_time_zone
-	} else {
-		t.typ.typ = .is_time_without_time_zone
+	if !end_of_day && clock.starts_with('24:') {
+		return sqlstate_42601("TIME '${s}' is not valid")
 	}
-
-	return Time{t.typ, t.time_zone, t.t}
+	t.typ.typ = if zoned { .is_time_with_time_zone } else { .is_time_without_time_zone }
+	t.time_zone = i16(zone / 60)
+	t.time_zone_remainder = i8(zone % 60)
+	t.end_of_day = end_of_day
+	return t
 }
 
 // This is an internal constructor, you will want to use new_date_value
 // (or similar others) to return the Value instead.
 fn new_date_from_string(s string) !Time {
+	infinity := temporal_infinity(s)
+	if infinity != 0 {
+		return Time{typ: Type{typ: .is_date}, infinity: infinity}
+	}
 	// The easiest way to parse it is as a normal timestamp with a dummy time
 	// part.
 	mut t := new_timestamp_from_string('${s} 00:00:00') or {
@@ -162,11 +234,11 @@ fn new_date_from_string(s string) !Time {
 
 	t.typ.typ = .is_date
 
-	return Time{t.typ, t.time_zone, t.t}
+	return t
 }
 
 fn new_time_from_components(typ Type, year int, month int, day int, hour int, minute int, second int, microsecond int, time_zone i16) Time {
-	return Time{typ, time_zone, time.new(time.Time{
+	return Time{typ: typ, time_zone: time_zone, t: time.new(time.Time{
 		year:       year
 		month:      month
 		day:        day
@@ -180,6 +252,22 @@ fn new_time_from_components(typ Type, year int, month int, day int, hour int, mi
 fn new_time_from_bytes(typ Type, bytes []u8) Time {
 	mut buf := new_bytes(bytes)
 	mut ts_i64 := buf.read_i64()
+	if ts_i64 == min_i64 || ts_i64 == max_i64 {
+		return Time{typ: typ, infinity: if ts_i64 == min_i64 { -1 } else { 1 }}
+	}
+	if typ.typ in [.is_time_without_time_zone, .is_time_with_time_zone] && ts_i64 < 0 {
+		// The legacy clock encoding is positive. Keep its field width and use
+		// negative values for 24:00 and offsets with second precision.
+		packed := -1 - ts_i64
+		micros := packed / 115200
+		zone := i32(packed % 115200 - 57600)
+		mut clock := new_time_from_components(typ, 1970, 1, 1, int((micros % day_period) / hour_period),
+			int(micros % hour_period / minute_period), int(micros % minute_period / second_period),
+			int(micros % second_period), i16(zone / 60))
+		clock.time_zone_remainder = i8(zone % 60)
+		clock.end_of_day = micros == day_period
+		return clock
+	}
 
 	year := int(ts_i64 / year_period)
 	ts_i64 -= year * year_period
@@ -227,7 +315,11 @@ fn new_time_from_bytes(typ Type, bytes []u8) Time {
 // the time zone to whole minutes in these cases.
 fn (t Time) bytes() []u8 {
 	mut buf := new_empty_bytes()
-	buf.write_i64(t.i64())
+	encoded := if t.infinity < 0 { min_i64 } else if t.infinity > 0 { max_i64 }
+		else if t.end_of_day || t.time_zone_remainder != 0 {
+			-1 - (t.time_i64() * 115200 + i64(t.zone_seconds()) + 57600)
+		} else { t.i64() }
+	buf.write_i64(encoded)
 
 	if t.typ.typ == .is_time_with_time_zone || t.typ.typ == .is_timestamp_with_time_zone {
 		buf.write_i16(t.time_zone)
@@ -255,8 +347,25 @@ fn (t Time) i64() i64 {
 
 // See i64() for details.
 fn (t Time) time_i64() i64 {
+	if t.end_of_day {
+		return day_period
+	}
 	return t.t.hour * hour_period + t.t.minute * minute_period + t.t.second * second_period +
 		int(t.t.nanosecond / 1000)
+}
+
+fn (t Time) round_clock(precision int) Time {
+	mut unit := i64(1)
+	for _ in precision .. 6 {
+		unit *= 10
+	}
+	micros := t.time_i64()
+	rounded := (micros + unit / 2) / unit * unit
+	return Time{
+		...t
+		t: t.t.add(time.Duration((rounded - micros) * 1000))
+		end_of_day: rounded == day_period
+	}
 }
 
 // See i64() for details.
@@ -266,6 +375,9 @@ fn (t Time) date_i64() i64 {
 
 // Returns the Time formatted based on its type.
 fn (t Time) str() string {
+	if t.infinity != 0 {
+		return t.infinity_text()
+	}
 	return match t.typ.typ {
 		.is_timestamp_with_time_zone, .is_timestamp_without_time_zone {
 			t.str_full_timestamp(t.typ.size, true, false)
@@ -291,6 +403,9 @@ fn (t Time) str_date() string {
 // str_time returns the time portion, such as '12:34:56'. This does not include
 // fractional seconds or time zone information.
 fn (t Time) str_time() string {
+	if t.end_of_day {
+		return '24:00:00'
+	}
 	return t.t.strftime('%H:%M:%S')
 }
 
@@ -358,20 +473,22 @@ fn (t Time) str_time_zone(allow_time_zone bool, sql_formatting bool) string {
 	}
 
 	mut s := ''
-	negative := t.time_zone < 0
-	mut time_zone := t.time_zone
+	offset := t.zone_seconds()
+	negative := offset < 0
+	mut time_zone := offset
 	if negative {
 		time_zone *= -1
 	}
 
-	if t.time_zone >= 0 {
+	if !negative {
 		s += '+'
 	} else {
 		s += '-'
 	}
 
-	hours := time_zone / 60
-	minutes := time_zone % 60
+	hours := time_zone / 3600
+	minutes := time_zone / 60 % 60
+	seconds := time_zone % 60
 
 	if hours < 10 {
 		s += '0${hours}'
@@ -387,6 +504,10 @@ fn (t Time) str_time_zone(allow_time_zone bool, sql_formatting bool) string {
 		s += '0${minutes}'
 	} else {
 		s += '${minutes}'
+	}
+	if seconds != 0 {
+		s += if sql_formatting { ':' } else { '' }
+		s += left_pad(seconds.str(), '0', 2)
 	}
 
 	return s

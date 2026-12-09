@@ -832,6 +832,10 @@ pub fn (mut repo LocalRepo) close() ! {
 	repo.repo.close()!
 }
 
+pub fn (mut repo LocalRepo) close_without_checkpoint() {
+	repo.repo.close_without_checkpoint()
+}
+
 fn audit_entry_from_pollyhub(entry pollyhub.AuditEntry) AuditEntry {
 	return AuditEntry{
 		timestamp:   entry.timestamp
@@ -1603,4 +1607,36 @@ pub fn pull_branch_from_sidecar(mut target_repo LocalRepo, target_branch string,
 		packet_count: exchange.packets.len
 		packet_bytes: sync_packet_bytes_storage(exchange.packets)
 	}
+}
+
+// push_branch_fast_forward publishes the local commit graph using the peer's current head as the lease.
+pub fn push_branch_fast_forward(mut local LocalRepo, source string, client Client, target string) ! {
+	mut expected := ''
+	for branch in client.list_branches()! {
+		if branch.name == target {
+			expected = branch.commit_cid
+			break
+		}
+	}
+	offer := storage.offer_fast_forward_sync(mut local.repo, source, target, expected)!
+	exchange := storage.full_sync_exchange_for_offer(mut local.repo, offer)!
+	result := client.try_apply_exchange_sync(exchange)!
+	if !result.ok {
+		if is_branch_head_changed_error(result.error_msg) {
+			return error_with_code('remote branch changed during synchronization', 40001)
+		}
+		return error(result.error_msg)
+	}
+}
+
+// pull_branch_fast_forward uses the local branch head as the lease.
+pub fn pull_branch_fast_forward(mut local LocalRepo, target string, client Client, source string) ! {
+	expected := if local.repo.has_branch(target) {
+		local.repo.branch(target)!.commit_cid
+	} else {
+		''
+	}
+	envelope := client.offer_sync(source, source, 0)!
+	exchange := client.fetch_full_exchange_sync(envelope.offer)!
+	storage.accept_fast_forward_sync(mut local.repo, target, expected, exchange)!
 }

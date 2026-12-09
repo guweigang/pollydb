@@ -38,6 +38,9 @@ fn parse_create_database(tokens []Token) !CreateDatabaseStatement {
 	if tokens[i].token == token_with {
 		i++
 	}
+	if i < tokens.len && security_keyword(tokens[i], 'TEMPLATE') {
+		return parse_pg_database_options(CreateDatabaseStatement{ name: name, engine: 'pollytree' }, tokens[i..])
+	}
 	if i >= tokens.len || !database_keyword(tokens[i], 'ENGINE') {
 		return sqlstate_42601('expected ENGINE in CREATE DATABASE')
 	}

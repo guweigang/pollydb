@@ -27,13 +27,35 @@ struct CastSpecification {
 	target Type
 }
 
+fn postfix_cast(primary ValueExpressionPrimary, target Type) CastSpecification {
+	expr := ValueExpression(CommonValueExpression(DatetimePrimary(primary)))
+	return CastSpecification{ast_ref(CastOperand(expr)), target}
+}
+
+fn pg_cast_type(name string) !Type {
+	return match name.to_upper().trim_string_left('PG_CATALOG.') {
+		'TEXT' { Type{typ: .is_varchar, pg_oid: 25} }
+		'INT2' { new_type('SMALLINT', 0, 0) }
+		'INT4' { new_type('INTEGER', 0, 0) }
+		'INT8' { new_type('BIGINT', 0, 0) }
+		'BOOL' { new_type('BOOLEAN', 0, 0) }
+		else { error_with_code('type does not exist: ${name}', sqlstate_to_int('42704')) }
+	}
+}
+
 fn (e CastSpecification) pstr(params map[string]Value) string {
 	return 'CAST(${e.expr.pstr(params)} AS ${e.target})'
 }
 
 fn (e CastSpecification) compile(mut c Compiler) !CompileResult {
-	compiled_expr := e.expr.compile(mut c)!
-	c.conn.hint_pg_parameter(compiled_expr.parameter_name, e.target.typ)!
+	operand := *e.expr
+	compiled_expr := if operand is NullSpecification {
+		mut scoped := Compiler{ ...c, null_type: e.target }
+		operand.compile(mut scoped)!
+	} else {
+		operand.compile(mut c)!
+	}
+	c.conn.hint_pg_parameter_type(compiled_expr.parameter_name, e.target)!
 
 	return CompileResult{
 		run:          fn [e, compiled_expr] (mut conn Connection, data Row, params map[string]Value) !Value {

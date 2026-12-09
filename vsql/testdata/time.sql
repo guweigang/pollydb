@@ -75,6 +75,16 @@ VALUES TIME '21:47:32-14:00';
 VALUES TIME '21:47:32-14:01';
 -- error 42601: syntax error: TIME '21:47:32-14:01' is not valid
 
+CREATE TABLE temporal_limits (id INTEGER PRIMARY KEY, d DATE, t TIMETZ(6), ts TIMESTAMPTZ(6));
+INSERT INTO temporal_limits VALUES
+ (1, DATE '-infinity', TIMETZ '24:00:00+15:59:59', TIMESTAMPTZ 'infinity'),
+ (2, DATE 'infinity', TIMETZ '10:20:30.1234-00:00:17', TIMESTAMPTZ '-infinity');
+SELECT d, t, ts FROM temporal_limits ORDER BY d;
+-- msg: CREATE TABLE 1
+-- msg: INSERT 2
+-- D: -infinity T: 24:00:00.000000+155959 TS: infinity
+-- D: infinity T: 10:20:30.123400-000017 TS: -infinity
+
 CREATE TABLE foo (f1 TIME WITHOUT TIME ZONE);
 INSERT INTO foo (f1) 
 VALUES (TIME '21:47:32');

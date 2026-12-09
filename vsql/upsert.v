@@ -6,6 +6,7 @@ struct InsertConflictClause {
 
 struct InsertConflict {
 	target      []Identifier
+	constraint_name string
 	do_update   bool
 	assignments map[string]UpdateSource
 	condition   ?BooleanValueExpression

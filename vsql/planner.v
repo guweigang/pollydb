@@ -41,6 +41,13 @@ fn create_basic_plan(body SimpleTable, offset ?ValueSpecification, params map[st
 		QuerySpecification {
 			return create_select_plan(body, offset, params, mut conn, allow_virtual)
 		}
+		SetQuery {
+			return create_set_plan(body, params, mut conn)
+		}
+		ParenthesizedQuery {
+			plan := create_query_expression_plan(*body.query, params, mut conn, correlation)!
+			return plan, map[string]Table{}
+		}
 		// VALUES
 		[]RowValueConstructor {
 			mut plan := Plan{}
@@ -54,21 +61,33 @@ fn create_basic_plan(body SimpleTable, offset ?ValueSpecification, params map[st
 }
 
 fn create_select_plan(body QuerySpecification, offset ?ValueSpecification, params map[string]Value, mut conn Connection, allow_virtual bool) !(Plan, map[string]Table) {
-	from_clause := *body.table_expression.from_clause
-	mut plan, tables := match from_clause {
-		TablePrimary {
-			source := create_select_plan_without_join(body.table_expression.where_clause, from_clause,
-				params, mut conn, allow_virtual)!
-			source.plan, {
-				source.table.name.id(): source.table
+	mut plan := Plan{}
+	mut tables := map[string]Table{}
+	if from_ref := body.table_expression.from_clause {
+		from_clause := *from_ref
+		plan, tables = match from_clause {
+			TablePrimary {
+				source := create_select_plan_without_join(body.table_expression.where_clause, from_clause,
+					params, mut conn, allow_virtual)!
+				source.plan, {
+					source.table.name.id(): source.table
+				}
+			}
+			QualifiedJoin {
+				mut source, join_tables := create_join_relation(from_clause, params, mut conn, allow_virtual)!
+				if where := body.table_expression.where_clause {
+					source.operations << new_where_operation(where, params, conn, source.columns(), join_tables)
+				}
+				source, join_tables
 			}
 		}
-		QualifiedJoin {
-			mut source, tables := create_join_relation(from_clause, params, mut conn, allow_virtual)!
-			if where := body.table_expression.where_clause {
-				source.operations << new_where_operation(where, params, conn, source.columns(), tables)
-			}
-			source, tables
+	} else {
+		if body.exprs !is []DerivedColumn {
+			return sqlstate_42601('SELECT * requires a FROM clause')
+		}
+		plan.operations << SelectWithoutFrom{}
+		if where := body.table_expression.where_clause {
+			plan.operations << new_where_operation(where, params, conn, plan.columns(), tables)
 		}
 	}
 	if conn.pg_inference != none {
@@ -85,6 +104,20 @@ fn create_select_plan(body QuerySpecification, offset ?ValueSpecification, param
 	return plan, tables
 }
 
+struct SelectWithoutFrom {}
+
+fn (o SelectWithoutFrom) str() string {
+	return 'SINGLE ROW'
+}
+
+fn (o SelectWithoutFrom) columns() Columns {
+	return []Column{}
+}
+
+fn (mut o SelectWithoutFrom) execute(_ []Row) ![]Row {
+	return [Row{}]
+}
+
 fn create_join_relation(join QualifiedJoin, params map[string]Value, mut conn Connection, allow_virtual bool) !(Plan, map[string]Table) {
 	left_plan, left_tables := create_join_input(*join.left_table, params, mut conn, allow_virtual)!
 	right_plan, right_tables := create_join_input(*join.right_table, params, mut conn, allow_virtual)!
@@ -97,6 +130,12 @@ fn create_join_relation(join QualifiedJoin, params map[string]Value, mut conn Co
 			return sqlstate_42601('duplicate table in JOIN: ${table.name}')
 		}
 		tables[key] = table
+	}
+	if conn.pg_inference != none {
+		if condition := join.specification {
+			mut compiler := Compiler{conn: conn, params: params, tables: tables}
+			_ = condition.compile(mut compiler)!
+		}
 	}
 	plan.operations << new_join_operation(left_plan.columns(), join.join_type,
 		right_plan.columns(), join.specification, params, conn, plan, tables)
@@ -153,9 +192,21 @@ fn create_select_plan_without_join(condition ?BooleanValueExpression, from_claus
 				return error('unknown catalog: ${table_name.catalog_name}')
 			}
 
-			if allow_virtual && table_name_id in catalog.virtual_tables {
-				plan.operations << VirtualTableOperation{table_name_id, catalog.virtual_tables[table_name_id]}
-				table = catalog.virtual_tables[table_name_id].table()
+			source := if allow_virtual {
+				catalog.virtual_table(table_name_id, conn.builtin_view_scope)
+			} else {
+				none
+			}
+			if virtual := source {
+				plan.operations << VirtualTableOperation{table_name_id, virtual}
+				table = virtual.table()
+				if where := condition {
+					operation := plan.operations.last()
+					plan.operations << new_where_operation(where, params, conn, operation.columns(),
+						{
+							table.name.id(): table
+						})
+				}
 			} else if view := catalog.lookup_view(table_name) {
 				if !allow_virtual {
 					return error_with_code('view is read-only: ${table_name}', sqlstate_to_int('0A000'))
@@ -396,21 +447,46 @@ fn create_query_expression_plan(stmt QueryExpression, params map[string]Value, m
 }
 
 fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Connection, correlation Correlation) !Plan {
+	if conn.pg_inference != none {
+		mut compiler := Compiler{conn: conn, params: params}
+		if count := stmt.fetch {
+			conn.hint_pg_parameter(count.compile(mut compiler)!.parameter_name, .is_bigint)!
+		}
+		if count := stmt.offset {
+			conn.hint_pg_parameter(count.compile(mut compiler)!.parameter_name, .is_bigint)!
+		}
+	}
 	mut plan, tables := create_basic_plan(stmt.body, stmt.offset, params, mut conn, true,
 		correlation)!
 	add_window_plan(mut plan, stmt, params, mut conn, tables)!
+	if stmt.body is SetQuery || stmt.body is ParenthesizedQuery {
+		append_result_order(mut plan, stmt, [], params, mut conn)!
+		if stmt.fetch != none || stmt.offset != none {
+			plan.operations << new_limit_operation(stmt.fetch, stmt.offset, params, mut conn, plan.columns())
+		}
+		return plan
+	}
+	if stmt.body is QuerySpecification && stmt.body.distinct {
+		mut projection := new_expr_operation(mut conn, params, stmt.body.exprs, tables)!
+		require_unique_output_names(projection.columns())!
+		projection.distinct = true
+		plan.operations << projection
+		append_result_order(mut plan, stmt, projection.exprs, params, mut conn)!
+		if stmt.fetch != none || stmt.offset != none {
+			plan.operations << new_limit_operation(stmt.fetch, stmt.offset, params, mut conn, plan.columns())
+		}
+		return plan
+	}
 	plan.push_scan_limit(stmt)
 
 	if stmt.order.len > 0 {
-		mut order := []SortSpecification{}
-		for spec in stmt.order {
-			order << SortSpecification{
-				expr:   spec.expr
-				is_asc: spec.is_asc
-			}
+		if stmt.body is QuerySpecification {
+			projection := new_expr_operation(mut conn, params, stmt.body.exprs, tables)!
+			order := bind_select_order(stmt.order, projection, conn.pg_sort_order)!
+			plan.operations << new_order_operation(order, params, conn, plan.columns(), tables)
+		} else {
+			append_result_order(mut plan, stmt, [], params, mut conn)!
 		}
-
-		plan.operations << new_order_operation(order, params, conn, plan.columns(), tables)
 	}
 
 	if stmt.fetch != none || stmt.offset != none {
@@ -502,6 +578,7 @@ mut:
 	exprs   []DerivedColumn
 	columns []Column
 	tables  map[string]Table
+	distinct bool
 }
 
 fn new_expr_operation(mut conn Connection, params map[string]Value, select_list SelectList, tables map[string]Table) !ExprOperation {
@@ -576,10 +653,13 @@ fn new_expr_operation(mut conn Connection, params map[string]Value, select_list 
 		}
 	}
 
-	return ExprOperation{conn, params, exprs, columns, tables}
+	return ExprOperation{conn: conn, params: params, exprs: exprs, columns: columns, tables: tables}
 }
 
 fn (o ExprOperation) str() string {
+	if o.distinct {
+		return 'DISTINCT (${o.columns()})'
+	}
 	return 'EXPR (${o.columns()})'
 }
 
@@ -622,8 +702,18 @@ fn (mut o ExprOperation) execute(rows []Row) ![]Row {
 	}
 	projections := o.compile_projections()!
 	mut new_rows := []Row{cap: rows.len}
+	mut seen := map[string]bool{}
+	names := if o.distinct { projections.map(it.name) } else { []string{} }
 	for row in rows {
-		new_rows << project_sql_row(projections, mut o.conn, row, o.params)!
+		projected := project_sql_row(projections, mut o.conn, row, o.params)!
+		if o.distinct {
+			key := distinct_row_key(projected, names)!
+			if key in seen {
+				continue
+			}
+			seen[key] = true
+		}
+		new_rows << projected
 	}
 	return new_rows
 }

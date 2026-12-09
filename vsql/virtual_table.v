@@ -7,6 +7,7 @@ pub struct VirtualTable {
 	create_table_sql  string
 	create_table_stmt TableDefinition
 	data              VirtualTableProviderFn @[required]
+	private           bool
 mut:
 	is_done bool
 	rows    []Row
@@ -76,4 +77,12 @@ fn (o VirtualTableOperation) execute(_ []Row) ![]Row {
 	}
 
 	return new_rows
+}
+
+fn (catalog CatalogConnection) virtual_table(id string, builtin_scope bool) ?VirtualTable {
+	table := catalog.virtual_tables[id] or { return none }
+	if table.private && !builtin_scope {
+		return none
+	}
+	return table
 }

@@ -317,7 +317,7 @@ fn cli_memory_preview_join(items []string) string {
 }
 
 fn cli_open_repository(root_dir string) !storage.Repository {
-	return storage.Repository.open(cli_repository_metadata_path(root_dir))
+	return storage.Repository.open_published(cli_repository_metadata_path(root_dir))
 }
 
 fn cli_title(text string) string {

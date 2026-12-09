@@ -133,7 +133,7 @@ fn (mut o PrimaryKeyOperation) execute(_ []Row) ![]Row {
 	mut lower := o.lower.compile(mut c)!.run(mut o.conn, Row{}, o.params)!
 
 	// Literals will be a NUMERIC, so that needs to be cast to the expected type.
-	lower = cast(mut o.conn, '', lower, Type{.is_bigint, 0, 0, false})!
+	lower = cast(mut o.conn, '', lower, Type{typ: .is_bigint, size: 0, scale: 0, not_null: false})!
 
 	mut tmp_row := Row{
 		data: {

@@ -9,13 +9,16 @@ pub const default_schema_name = 'PUBLIC'
 pub struct CatalogConnection {
 	catalog_name string
 mut:
-	storage            &Storage = unsafe { nil }
-	backend            ?Backend
-	backend_state      TransactionState
-	transaction_writes bool
+	storage                  &Storage = unsafe { nil }
+	backend                  ?Backend
+	backend_state            TransactionState
+	transaction_writes       bool
+	transaction_branch_write bool
+	savepoints               []SqlSavepoint
 	// virtual_tables can be created independent from the physical schema.
 	virtual_tables  map[string]VirtualTable
 	virtual_schemas map[string]bool
+	builtin_views   map[string]ViewDefinition
 }
 
 // Connection executes SQL over a catalog opened with open_backend or open_memory.
@@ -25,7 +28,12 @@ mut:
 	catalogs            map[string]&CatalogConnection
 	active_cursor       ?&QueryCursor
 	pg_inference        ?&PgTypeInference
+	pg_sort_order       bool
+	pg_read_only        bool
 	view_expansion      []string
+	view_dependencies   ?&ViewDependencies
+	scalar_scope        ?&ScalarQueryScope
+	builtin_view_scope  bool
 	common_tables       map[string]BoundCommonTable
 	strict_column_scope bool
 	committed_writes    i64
@@ -43,6 +51,14 @@ mut:
 	current_catalog         string
 	catalog_display_name    string
 	create_database_handler ?CreateDatabaseHandler
+	access_handler          ?SqlAccessHandler
+	access_result_handler   ?SqlAccessResultHandler
+	peer_access_handler     ?SqlPeerAccessHandler
+	current_branch_provider ?SqlCurrentBranch
+	pending_access          []SqlAccess
+	security_handler        ?SecurityHandler
+	commit_message_handler  ?CommitMessageHandler
+	branch_change_handler   ?BranchChangeHandler
 pub mut:
 	// sql_clock returns the SQL wall time and its signed UTC offset in minutes.
 	// V 0.5.3 can confuse a callback named now with time.now() in string interpolation.
@@ -129,8 +145,57 @@ fn (mut conn Connection) prepare_tokens(input []Token, source string) !PreparedS
 		}
 	}
 
+	if tokens.len > 0 && tokens[0].token == token_truncate {
+		stmt := parse_truncate_table(tokens)!
+		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+	if tokens.len > 0 && tokens[0].token == token_copy {
+		return error_with_code('COPY streaming requires the PostgreSQL simple query protocol', sqlstate_to_int('0A000'))
+	}
+	primary_key := parse_pg_primary_key(tokens)!
+	if primary_key.add != none {
+		return PreparedStmt{primary_key, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+	savepoint := parse_savepoint_statement(tokens)!
+	if savepoint.name != '' {
+		return PreparedStmt{savepoint, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+	if tokens.len >= 3 && tokens[0].token in [token_create, token_alter, token_drop]
+		&& database_keyword(tokens[1], 'EXTENSION') {
+		return error_with_code('PostgreSQL extensions are not supported by PollyDB', sqlstate_to_int('0A000'))
+	}
+
+	if tokens.len >= 3 && ((tokens[0].token in [token_create, token_alter] && security_keyword(tokens[1], 'ROLE'))
+		|| (tokens[0].token == token_alter && security_keyword(tokens[1], 'DATABASE'))) {
+		stmt := parse_pg_instance_security(tokens)!
+		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+	if is_security_statement(tokens) {
+		stmt := parse_security_statement(tokens)!
+		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+
 	if tokens.len >= 2 && tokens[0].token == token_create && database_keyword(tokens[1], 'DATABASE') {
 		stmt := parse_create_database(tokens[2..])!
+		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+
+	if tokens.len >= 2 && (tokens[0].token in [token_create, token_merge, token_alter, token_drop]
+		|| database_keyword(tokens[0], 'SWITCH')) && database_keyword(tokens[1], 'BRANCH') {
+		stmt := parse_branch_statement(tokens[2..], tokens[0].token)!
+		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+
+	if tokens.len >= 2 && tokens[0].token == token_commit && database_keyword(tokens[1], 'MESSAGE') {
+		message, end := parse_branch_commit(tokens, 2)!
+		if end != tokens.len {
+			return sqlstate_42601('expected COMMIT MESSAGE followed by one string')
+		}
+		return PreparedStmt{CommitStatement{ message: message }, map[string]Value{}, explain, &conn, t.elapsed()}
+	}
+
+	if is_repository_statement(tokens) {
+		stmt := parse_repository_statement(tokens)!
 		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
 	}
 
@@ -254,7 +319,7 @@ fn (conn Connection) find_function(func_name string, arg_types []Type) !Func {
 			// TODO(elliotchance); For now, we just consider all CHARACTER types as
 			//  CHARACTER VARYING.
 			if t.typ == .is_character {
-				real_arg_type = Type{SQLType.is_varchar, t.scale, 0, false}
+				real_arg_type = Type{ typ: SQLType.is_varchar, size: t.scale, scale: 0, not_null: false }
 			}
 
 			// Only compare the SQLType so that the precision/scale/null isn't
@@ -284,7 +349,7 @@ fn (conn Connection) find_function(func_name string, arg_types []Type) !Func {
 pub fn (mut conn Connection) register_function(prototype string, func fn ([]Value) !Value) ! {
 	// TODO(elliotchance): A rather crude way to decode the prototype...
 	parts := prototype.replace('(', '|').replace(')', '|').split('|')
-	function_name := new_function_identifier(parts[0].trim_space())!.entity_name
+	function_name := new_function_identifier(parts[0].trim_space())!.id()
 	raw_args := parts[1].split(',')
 	mut arg_types := []Type{}
 	for arg in raw_args {
@@ -307,6 +372,15 @@ pub fn (mut conn Connection) register_virtual_schema(schema_name string) ! {
 // register_virtual_table will register a function that can provide data at
 // runtime to a virtual table.
 pub fn (mut conn Connection) register_virtual_table(create_table string, data VirtualTableProviderFn) ! {
+	conn.register_virtual_source(create_table, data, false)!
+}
+
+// register_private_virtual_table exposes a source only to built-in view definitions.
+pub fn (mut conn Connection) register_private_virtual_table(create_table string, data VirtualTableProviderFn) ! {
+	conn.register_virtual_source(create_table, data, true)!
+}
+
+fn (mut conn Connection) register_virtual_source(create_table string, data VirtualTableProviderFn, private bool) ! {
 	mut tokens := tokenize(create_table)!
 	mut lexer := Lexer{tokens, 0}
 	mut parser := yy_new_parser()
@@ -322,6 +396,7 @@ pub fn (mut conn Connection) register_virtual_table(create_table string, data Vi
 			create_table_sql:  create_table
 			create_table_stmt: stmt
 			data:              data
+			private:           private
 		}
 
 		return
@@ -431,8 +506,13 @@ fn (mut conn Connection) resolve_table_identifier(identifier Identifier, allow_v
 		return error('unknown catalog: ${ident.catalog_name}')
 	}
 
-	if allow_virtual && id in catalog.virtual_tables {
-		return ident
+	if allow_virtual {
+		if _ := catalog.virtual_table(id, conn.builtin_view_scope) {
+			return ident
+		}
+	}
+	if id in catalog.builtin_views {
+		return error_with_code('system view is read-only: ${ident}', sqlstate_to_int('0A000'))
 	}
 
 	catalog.lookup_table(ident)!

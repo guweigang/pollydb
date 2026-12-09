@@ -14,6 +14,7 @@ struct SQLRowLayout {
 struct SQLTableLayout {
 	row     SQLRowLayout
 	aliases []string
+	primary_constraint string
 }
 
 pub fn (table TableDef) sql_column_aliases() []string {
@@ -260,4 +261,8 @@ fn (mut repository PersistentRepository) validate_commit_layouts(commit_cid stri
 		}
 		validate_layout_tree(tree, table)!
 	}
+}
+
+pub fn (table TableDef) sql_primary_constraint_name() string {
+	return table.sql_primary_constraint
 }

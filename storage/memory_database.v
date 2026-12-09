@@ -68,6 +68,10 @@ pub fn (mut database MemoryDatabase) begin(branch string) !TransactionSession {
 	if database.file_path != '' {
 		database.refresh_file()!
 	}
+	return database.begin_snapshot(branch)
+}
+
+fn (mut database MemoryDatabase) begin_snapshot(branch string) !TransactionSession {
 	snapshot := database.branches[branch] or { return error('memory branch does not exist: ${branch}') }
 	return TransactionSession{
 		root_dir:              database.id
@@ -105,6 +109,11 @@ fn (mut database MemoryDatabase) commit_session(session TransactionSession) ! {
 	}
 	if session.working_set.base_commit_cid != branch.generation.str()
 		|| session.catalog_revision.bytestr() != database.catalog_generation.str() {
+		if session.sql_table_load != '' {
+			mut current := database.begin_snapshot(session.branch_name)!
+			session.replay_sql_table_load(mut current)!
+			return database.commit_session(current)
+		}
 		return sql_constraint_error('40001', 'database changed during the transaction')
 	}
 	for id, expected in session.sequence_counter_checks {

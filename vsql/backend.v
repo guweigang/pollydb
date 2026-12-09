@@ -16,6 +16,9 @@ mut:
 	open_table_function(request TableFunctionRequest) !ScanCursor
 	begin() !
 	begin_read() !
+	create_savepoint()
+	restore_savepoint(index int)
+	discard_savepoints(index int)
 	create_schema(name string) !
 	drop_schema(name string, cascade bool) !
 	create_sequence(sequence Sequence) !
@@ -37,9 +40,12 @@ mut:
 	create_index(table Table, name Identifier, columns []Column) !
 	drop_index(name Identifier) !
 	create_view(view ViewDefinition) !
+	replace_view(view ViewDefinition) !
+	view_dependents(name Identifier) []Identifier
 	drop_view(name Identifier, cascade bool) !
 	describe_scan(table Table, request ScanRequest) !string
 	open_scan(table Table, request ScanRequest) !ScanCursor
+	conflict_constraint_columns(table Table, name string) ![]string
 	resolve_insert_conflicts(table Table, changes []RowChange, target []string, update ?ConflictUpdate) ![]RowChange
 	apply(table Table, changes []RowChange, return_rows bool) ![]BackendRow
 	commit() !
@@ -152,9 +158,26 @@ fn (row Row) backend_row(table Table, qualified bool) BackendRow {
 }
 
 fn (mut p PreparedStmt) query_backend(params map[string]Value) !Result {
-	result := p.execute_backend(params)!
+	stmt := p.stmt
+	requirement := access_for_statement(stmt)
+	if stmt !is RollbackStatement && stmt !is CommitStatement
+		&& !(stmt is SavepointStatement && stmt.action == .rollback_to) {
+		p.c.authorize_access(requirement)!
+	}
+	result := p.execute_backend(params) or {
+		p.c.report_access_result(requirement, false)
+		return err
+	}
+	p.c.report_access_result(requirement, true)
 	if !p.explain {
-		p.c.track_committed_writes(p.stmt)
+		p.c.track_committed_writes(stmt)
+		if stmt is CommitStatement || stmt is RollbackStatement {
+			p.c.pg_read_only = false
+			p.c.pending_access.clear()
+		} else if requirement.level in [.writer, .admin] && p.c.pg_transaction_status() == `T`
+			&& requirement !in p.c.pending_access {
+			p.c.pending_access << requirement
+		}
 	}
 	return result
 }
@@ -167,20 +190,26 @@ pub fn (conn Connection) committed_write_count() i64 {
 
 fn (mut conn Connection) track_committed_writes(stmt Stmt) {
 	mut catalog := conn.catalog()
+	if stmt is BranchStatement && stmt.change.action == .switch_branch {
+		return
+	}
 	match stmt {
 		CommitStatement {
 			if catalog.transaction_writes {
 				conn.committed_writes++
 			}
 			catalog.transaction_writes = false
+			catalog.transaction_branch_write = false
 		}
 		RollbackStatement, StartTransactionStatement {
 			catalog.transaction_writes = false
+			catalog.transaction_branch_write = false
 		}
 		SchemaDefinition, DropSchemaStatement, TableDefinition, DropTableStatement, CreateIndexStatement,
 		DropIndexStatement, CreateViewStatement, DropViewStatement, AlterTableConstraintStatement,
 		AlterTableShapeStatement, InsertStatement, UpdateStatementSearched, DeleteStatementSearched,
-		MergeStatement, SequenceGeneratorDefinition, AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement {
+		MergeStatement, SequenceGeneratorDefinition, AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement,
+		BranchStatement {
 			state := if catalog.backend == none {
 				catalog.storage.transaction_state
 			} else {
@@ -188,6 +217,7 @@ fn (mut conn Connection) track_committed_writes(stmt Stmt) {
 			}
 			if state == .active {
 				catalog.transaction_writes = true
+				catalog.transaction_branch_write = stmt is BranchStatement
 			} else {
 				conn.committed_writes++
 			}
@@ -200,8 +230,15 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 	mut catalog := p.c.catalog()
 	if mut backend := catalog.backend {
 		stmt := p.stmt
-		if catalog.backend_state == .aborted && (stmt !is RollbackStatement || p.explain) {
+		if catalog.backend_state == .aborted && (p.explain || (stmt !is RollbackStatement
+			&& !(stmt is SavepointStatement && stmt.action == .rollback_to))) {
 			return sqlstate_25p02()
+		}
+		if stmt is BranchStatement && stmt.change.action == .switch_branch {
+			if catalog.backend_state == .active {
+				return sqlstate_25001()
+			}
+			return p.query_internal(params)
 		}
 		match stmt {
 			StartTransactionStatement {
@@ -211,7 +248,9 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				if catalog.backend_state == .active {
 					return sqlstate_25001()
 				}
+				p.c.pg_read_only = false
 				backend.begin()!
+				catalog.savepoints.clear()
 				catalog.backend_state = .active
 				return new_result_msg('START TRANSACTION', p.elapsed_parse, 0)
 			}
@@ -222,7 +261,10 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				if catalog.backend_state != .active {
 					return sqlstate_2d000()
 				}
+				p.c.reauthorize_writes()!
+				stmt.apply_commit_message(p.c, p.combined_params(params))!
 				backend.commit()!
+				catalog.savepoints.clear()
 				catalog.backend_state = .not_active
 				return new_result_msg('COMMIT', p.elapsed_parse, 0)
 			}
@@ -234,10 +276,17 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 					return sqlstate_2d000()
 				}
 				backend.rollback()
+				catalog.savepoints.clear()
 				catalog.backend_state = .not_active
 				return new_result_msg('ROLLBACK', p.elapsed_parse, 0)
 			}
-			SetCatalogStatement, SetSchemaStatement, CreateDatabaseStatement {
+			SavepointStatement {
+				if p.explain {
+					return sqlstate_42601('cannot EXPLAIN a savepoint statement')
+				}
+				return stmt.execute(mut p.c, mut catalog, mut backend, p.elapsed_parse)
+			}
+			SetCatalogStatement, SetSchemaStatement, CreateDatabaseStatement, SecurityStatement {
 				return p.query_internal(params)
 			}
 			SchemaDefinition, DropSchemaStatement, TableDefinition, DropTableStatement, CreateIndexStatement,
@@ -245,8 +294,13 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 			AlterTableShapeStatement,
 			QueryExpression,
 			InsertStatement, UpdateStatementSearched, DeleteStatementSearched, MergeStatement, SequenceGeneratorDefinition,
-			AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement {
+			AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement, BranchStatement {
 				if catalog.backend_state == .active {
+					if !p.explain && stmt !is QueryExpression
+						&& (catalog.transaction_branch_write || (stmt is BranchStatement && catalog.transaction_writes)) {
+						return error_with_code('a branch statement requires its own write transaction',
+							sqlstate_to_int('25001'))
+					}
 					return p.query_internal(params)
 				}
 				if stmt is QueryExpression {
@@ -259,6 +313,7 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				}
 				result := p.query_internal(params)!
 				if !p.explain && stmt !is QueryExpression {
+					p.c.authorize_access(access_for_statement(stmt))!
 					backend.commit()!
 				}
 				return result

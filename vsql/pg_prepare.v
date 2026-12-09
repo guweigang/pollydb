@@ -1,5 +1,10 @@
 module vsql
 
+// use_pg_ordering selects PostgreSQL's default NULL placement for ORDER BY.
+pub fn (mut conn Connection) use_pg_ordering() {
+	conn.pg_sort_order = true
+}
+
 fn pg_parameter_name(position int) string {
 	return '__polly_pg_${position}'
 }
@@ -20,6 +25,7 @@ pub fn pg_parameters(values []Value) map[string]Value {
 
 // describe_query plans a query to get its output columns without executing it.
 pub fn (mut p PreparedStmt) describe_query(params map[string]Value) ![]Column {
+	p.c.authorize_access(SqlAccess{ operation: 'describe' })!
 	stmt := p.stmt
 	if stmt is QueryExpression {
 		mut catalog := p.c.catalog()
@@ -40,6 +46,13 @@ pub fn (mut p PreparedStmt) describe_query(params map[string]Value) ![]Column {
 		return []Column(plan.columns())
 	}
 	match stmt {
+		SecurityStatement {
+			return if stmt.command.action == .create_token {
+				[token_result_column()]
+			} else {
+				[]Column{}
+			}
+		}
 		InsertStatement {
 			return p.describe_returning(stmt.table_name, Identifier{}, stmt.returning, params)
 		}
@@ -75,6 +88,7 @@ fn (mut p PreparedStmt) describe_returning(name Identifier, alias Identifier, pr
 pub fn (p PreparedStmt) pg_row_command_tag(count int) string {
 	return match p.stmt {
 		InsertStatement { 'INSERT 0 ${count}' }
+		SecurityStatement { 'CREATE TOKEN' }
 		UpdateStatementSearched { 'UPDATE ${count}' }
 		DeleteStatementSearched { 'DELETE ${count}' }
 		MergeStatement { 'MERGE ${count}' }
@@ -103,6 +117,7 @@ pub enum PgTransactionCommand {
 	commit
 	rollback
 	standalone
+	savepoint
 }
 
 pub fn (p PreparedStmt) pg_transaction_command() PgTransactionCommand {
@@ -110,9 +125,18 @@ pub fn (p PreparedStmt) pg_transaction_command() PgTransactionCommand {
 		StartTransactionStatement { .begin }
 		CommitStatement { .commit }
 		RollbackStatement { .rollback }
-		CreateDatabaseStatement { .standalone }
+		SavepointStatement { .savepoint }
+		CreateDatabaseStatement, SecurityStatement { .standalone }
+		BranchStatement {
+			if p.stmt.change.action == .switch_branch { .standalone } else { .ordinary }
+		}
 		else { .ordinary }
 	}
+}
+
+pub fn (p PreparedStmt) has_commit_message() bool {
+	stmt := p.stmt
+	return stmt is CommitStatement && stmt.message != none
 }
 
 pub fn (mut conn Connection) abort_pg_transaction() {
@@ -122,16 +146,23 @@ pub fn (mut conn Connection) abort_pg_transaction() {
 struct PgTypeInference {
 mut:
 	unresolved map[string]bool
-	hints      map[string]SQLType
+	hints      map[string]Type
 }
 
 fn (conn &Connection) hint_pg_parameter(name string, typ SQLType) ! {
+	conn.hint_pg_parameter_type(name, Type{typ: typ})!
+}
+
+fn (conn &Connection) hint_pg_parameter_type(name string, typ Type) ! {
 	if mut inference := conn.pg_inference {
 		if name in inference.unresolved {
 			if previous := inference.hints[name] {
-				if previous != typ {
+				if previous.typ != typ.typ {
 					return error_with_code('inconsistent types deduced for PostgreSQL parameter',
 						sqlstate_to_int('42P08'))
+				}
+				if typ.pg_oid == 0 {
+					return
 				}
 			}
 			inference.hints[name] = typ
@@ -141,13 +172,22 @@ fn (conn &Connection) hint_pg_parameter(name string, typ SQLType) ! {
 
 // infer_pg_parameter_types gathers contextual types during planning without executing SQL.
 pub fn (mut p PreparedStmt) infer_pg_parameter_types(values []Value, missing []bool) !map[int]SQLType {
+	mut types := map[int]SQLType{}
+	for index, typ in p.infer_pg_parameter_wire_types(values, missing)! {
+		types[index] = typ.typ
+	}
+	return types
+}
+
+// infer_pg_parameter_wire_types preserves explicit wire types such as PostgreSQL TEXT.
+pub fn (mut p PreparedStmt) infer_pg_parameter_wire_types(values []Value, missing []bool) !map[int]Type {
 	mut inference := &PgTypeInference{}
 	for i, unknown in missing {
 		if unknown {
 			inference.unresolved[pg_parameter_name(i + 1)] = true
 		}
 	}
-	mut types := map[int]SQLType{}
+	mut types := map[int]Type{}
 	if inference.unresolved.len == 0 {
 		return types
 	}
@@ -158,6 +198,22 @@ pub fn (mut p PreparedStmt) infer_pg_parameter_types(values []Value, missing []b
 	params := pg_parameters(values)
 	if p.stmt is InsertStatement {
 		p.infer_pg_insert_types(p.stmt, p.combined_params(params))!
+	}
+	if p.stmt is BranchStatement {
+		for name in [p.stmt.source_commit.parameter, p.stmt.target_commit.parameter,
+			p.stmt.argument.parameter] {
+			if name != '' {
+				p.c.hint_pg_parameter(name, .is_varchar)!
+			}
+		}
+	}
+	if p.stmt is CommitStatement {
+		if message := p.stmt.message {
+			p.c.hint_pg_parameter(message.parameter, .is_varchar)!
+		}
+	}
+	if p.stmt is SecurityStatement {
+		p.c.hint_pg_parameter(p.stmt.value.parameter, .is_varchar)!
 	}
 	p.describe_query(params)!
 	for i, unknown in missing {

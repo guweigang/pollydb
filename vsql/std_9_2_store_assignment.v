@@ -221,6 +221,42 @@ fn cast(mut conn Connection, msg string, v Value, t Type) !Value {
 		}
 		.is_timestamp_with_time_zone, .is_timestamp_without_time_zone, .is_date,
 		.is_time_with_time_zone, .is_time_without_time_zone {
+			if v.typ.uses_string() {
+				text := v.string_value().trim_space()
+				sign := temporal_infinity(text)
+				if sign != 0 {
+					if t.typ in [.is_time_with_time_zone, .is_time_without_time_zone] {
+						return error_with_code('infinity is not a time of day', sqlstate_to_int('22007'))
+					}
+					return temporal_infinity_value(t, sign)
+				}
+				if t.typ == .is_time_with_time_zone {
+					mut clock := new_time_value(text)!
+					if clock.typ.typ == .is_time_without_time_zone {
+						clock = new_time_value(text + time_zone_value(conn))!
+					}
+					return cast_datetime(conn, clock, t)
+				}
+				if t.typ == .is_timestamp_with_time_zone {
+					zoned := if text.len > 10 && (text[10..].contains('+') || text[10..].contains('-')) {
+						text
+					} else {
+						text + time_zone_value(conn)
+					}
+					return cast_datetime(conn, new_timestamptz_value(zoned)!, t)
+				}
+			}
+			if v.typ.typ.is_datetime() {
+				sign := v.time_value().infinity
+				if sign != 0 {
+					if t.typ in [.is_date, .is_timestamp_without_time_zone, .is_timestamp_with_time_zone] {
+						return temporal_infinity_value(t, sign)
+					}
+					if v.typ.typ != .is_date {
+						return new_null_value(t.typ)
+					}
+				}
+			}
 			// - 3.b.xvi. If the declared type DT of T is datetime, then
 			//
 			// - 3.b.xvi.1. If only one of DT and the declared type of V is datetime
@@ -490,7 +526,8 @@ fn cast_time_with_to_time_without(conn &Connection, v Value, to Type) !Value {
 
 // '12:34:56.999999' => '12:34:56.999999+0500'
 fn cast_time_without_to_time_with(conn &Connection, v Value, to Type) !Value {
-	return new_time_value(v.time_value().str_full_time(to.size, false, true) + time_zone_value(conn))
+	return new_time_value(v.time_value().round_clock(to.size).str_full_time(to.size, false, true) +
+		time_zone_value(conn))
 }
 
 // '2022-06-30 12:34:56.999999+0500' => '2022-06-30'
@@ -500,7 +537,7 @@ fn cast_timestamp_with_to_date(conn &Connection, v Value, to Type) !Value {
 
 // '2022-06-30 12:34:56.999999+0500' => '12:34:56.999999+0500'
 fn cast_timestamp_with_to_time_with(conn &Connection, v Value, to Type) !Value {
-	return new_time_value(v.time_value().str_full_time(to.size, true, true))
+	return new_time_value(v.time_value().round_clock(to.size).str_full_time(to.size, true, true))
 }
 
 // '2022-06-30 12:34:56.999999+0500' => '12:34:56.999999'
@@ -515,7 +552,7 @@ fn cast_timestamp_with_to_timestamp_without(conn &Connection, v Value, to Type) 
 
 // '12:34:56.999999+0500' => '12:34:56.999999+0500'
 fn cast_time_with_to_time_with(conn &Connection, v Value, to Type) !Value {
-	return new_time_value(v.time_value().str_full_time(to.size, true, true))
+	return new_time_value(v.time_value().round_clock(to.size).str_full_time(to.size, true, true))
 }
 
 // '12:34:56.999999' => '12:34:56.999999'
@@ -535,7 +572,8 @@ fn cast_timestamp_without_to_date(conn &Connection, v Value, to Type) !Value {
 
 // '2022-06-30 12:34:56.999999' => '12:34:56.999999+0500'
 fn cast_timestamp_without_to_time_with(conn &Connection, v Value, to Type) !Value {
-	return new_time_value(v.time_value().str_full_time(to.size, false, true) + time_zone_value(conn))
+	return new_time_value(v.time_value().round_clock(to.size).str_full_time(to.size, false, true) +
+		time_zone_value(conn))
 }
 
 // '2022-06-30 12:34:56.999999' => '12:34:56.999999'

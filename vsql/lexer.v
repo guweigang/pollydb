@@ -16,6 +16,8 @@ type YYSym = AggregateFunction
 	| BooleanTest
 	| BooleanValueExpression
 	| CaseExpression
+	| CaseArm
+	| []CaseArm
 	| CastOperand
 	| CastSpecification
 	| CharacterLikePredicate
@@ -45,18 +47,22 @@ type YYSym = AggregateFunction
 	| DatetimeValueFunction
 	| DerivedColumn
 	| ExplicitRowValueConstructor
+	| ExistsPredicate
 	| GeneralValueSpecification
 	| Identifier
 	| IdentifierChain
+	| InPredicate
 	| InsertStatement
 	| MergeClause
 	| []MergeClause
 	| InsertConflictClause
+	| InsertConflict
 	| LocalTime
 	| LocalTimestamp
 	| NextValueExpression
 	| NonparenthesizedValueExpressionPrimary
 	| NullPredicate
+	| NullOrder
 	| NullSpecification
 	| NumericPrimary
 	| NumericValueExpression
@@ -149,6 +155,9 @@ fn cleanup_yacc_error(s string) string {
 	msg = msg.replace('OPERATOR_COMMA', '","')
 	msg = msg.replace('OPERATOR_RIGHT_PAREN', '")"')
 	msg = msg.replace('OPERATOR_DOUBLE_PIPE', '"||"')
+	msg = msg.replace('OPERATOR_DOUBLE_COLON', '"::"')
+	msg = msg.replace('OPERATOR_NOT_REGEX', '"!~"')
+	msg = msg.replace('OPERATOR_REGEX', '"~"')
 	msg = msg.replace('OPERATOR_PLUS', '"+"')
 	msg = msg.replace('OPERATOR_MINUS', '"-"')
 	msg = msg.replace('OPERATOR_SEMICOLON', '";"')
@@ -234,6 +243,12 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool) !([]Token, int) {
 		}
 
 		// Strings and delimited identifiers use doubled delimiters to escape.
+		if i + 1 < cs.len && cs[i] in [`e`, `E`] && cs[i + 1] == `'` {
+			word, next := read_sql_escape_string(cs, i + 1)!
+			i = next
+			tokens << Token{token_literal_string, YYSymType{ v: new_character_value(word) }, i}
+			continue
+		}
 		if cs[i] == `'` {
 			word, next := read_delimited_sql(cs, i, `'`)!
 			i = next
@@ -272,14 +287,17 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool) !([]Token, int) {
 		// Operators
 		multi := {
 			'<>': token_operator_not_equals
+			'!=': token_operator_not_equals
 			'>=': token_operator_greater_equals
 			'<=': token_operator_less_equals
 			'||': token_operator_double_pipe
+			'!~': token_operator_not_regex
+			'::': token_operator_double_colon
 		}
 		for op, tk in multi {
 			if i < cs.len - 1 && cs[i] == op[0] && cs[i + 1] == op[1] {
 				tokens << Token{tk, YYSymType{
-					v: op
+					v: if op == '!=' { '<>' } else { op }
 				}, i + 2}
 				i += 2
 				unsafe {
@@ -302,6 +320,7 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool) !([]Token, int) {
 			`>`: token_operator_greater_than
 			`.`: token_operator_period
 			`:`: token_operator_colon
+			`~`: token_operator_regex
 		}
 		for op, tk in single {
 			if cs[i] == op {
@@ -445,4 +464,36 @@ fn tail_substitution(tokens []Token) (int, int) {
 	}
 
 	return 0, 0
+}
+
+fn read_sql_escape_string(chars []rune, start int) !(string, int) {
+	mut word := []rune{}
+	mut i := start + 1
+	for i < chars.len {
+		ch := chars[i]
+		i++
+		if ch == `'` {
+			if i == chars.len || chars[i] != `'` {
+				return word.string(), i
+			}
+			i++
+		}
+		if ch == 92 {
+			if i == chars.len {
+				break
+			}
+			word << match chars[i] {
+				`b` { rune(8) }
+				`f` { rune(12) }
+				`n` { `\n` }
+				`r` { `\r` }
+				`t` { `\t` }
+				else { chars[i] }
+			}
+			i++
+		} else {
+			word << ch
+		}
+	}
+	return sqlstate_42601('unterminated SQL escape string')
 }

@@ -309,27 +309,27 @@ fn new_row_from_bytes(t Table, data []u8, tid int) Row {
 					v.v.string_value = buf.read_string4()
 				}
 				.is_date {
-					typ := Type{.is_date, col.typ.size, col.typ.scale, col.not_null}
+					typ := Type{typ: .is_date, size: col.typ.size, scale: col.typ.scale, not_null: col.not_null}
 					v.v.time_value = new_time_from_bytes(typ, buf.read_u8s(8))
 				}
 				.is_time_with_time_zone {
-					typ := Type{.is_time_with_time_zone, col.typ.size, col.typ.scale, col.not_null}
+					typ := Type{typ: .is_time_with_time_zone, size: col.typ.size, scale: col.typ.scale, not_null: col.not_null}
 					v.v.time_value = new_time_from_bytes(typ, buf.read_u8s(10))
 				}
 				.is_time_without_time_zone {
-					typ := Type{.is_time_without_time_zone, col.typ.size, col.typ.scale, col.not_null}
+					typ := Type{typ: .is_time_without_time_zone, size: col.typ.size, scale: col.typ.scale, not_null: col.not_null}
 					v.v.time_value = new_time_from_bytes(typ, buf.read_u8s(8))
 				}
 				.is_timestamp_with_time_zone {
-					typ := Type{.is_timestamp_with_time_zone, col.typ.size, col.typ.scale, col.not_null}
+					typ := Type{typ: .is_timestamp_with_time_zone, size: col.typ.size, scale: col.typ.scale, not_null: col.not_null}
 					v.v.time_value = new_time_from_bytes(typ, buf.read_u8s(10))
 				}
 				.is_timestamp_without_time_zone {
-					typ := Type{.is_timestamp_without_time_zone, col.typ.size, col.typ.scale, col.not_null}
+					typ := Type{typ: .is_timestamp_without_time_zone, size: col.typ.size, scale: col.typ.scale, not_null: col.not_null}
 					v.v.time_value = new_time_from_bytes(typ, buf.read_u8s(8))
 				}
 				.is_numeric, .is_decimal {
-					typ := Type{col.typ.typ, col.typ.size, col.typ.scale, col.not_null}
+					typ := Type{typ: col.typ.typ, size: col.typ.size, scale: col.typ.scale, not_null: col.not_null}
 					len := buf.read_i16()
 					v.v.numeric_value = new_numeric_from_bytes(typ, buf.read_u8s(len))
 				}

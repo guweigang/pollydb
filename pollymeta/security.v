@@ -1,0 +1,299 @@
+module pollymeta
+
+import encoding.hex
+import os
+import os.filelock
+import pollyhub
+import rand
+import storage
+import time
+
+pub type SecurityUpdate = fn (mut pollyhub.SecurityState) !
+
+// lock_security_setup serializes bootstrap with the lifetime of a trusted fixture.
+pub fn (registry Registry) lock_security_setup() !filelock.FileLock {
+	os.mkdir_all(registry.root)!
+	path := os.join_path(registry.root, 'security-setup.lock')
+	mut file := os.open_append(path)!
+	file.close()
+	mut guard := filelock.new_file(path, filelock.LockOptions{ mode: .exclusive })
+	if !guard.try_acquire() {
+		return error('PollyHub setup is locked by another process')
+	}
+	return guard
+}
+
+fn read_security_state(session storage.DatabaseSession, mut db storage.PersistentDatabase) !pollyhub.SecurityState {
+	mut passwords := map[string]string{}
+	for row in session.scan_table(mut db, passwords_table, 0)! {
+		passwords[row.data.get('user_id')! as string] = row.data.get('scram_verifier')! as string
+	}
+	mut state := pollyhub.SecurityState{}
+	for row in session.scan_table(mut db, users_table, 0)! {
+		user := decode_user(row.data, passwords)!
+		if user.id != system_user_id {
+			state.users[user.name] = user
+		}
+	}
+	for row in session.scan_table(mut db, memberships_table, 0)! {
+		record := row.data
+		role := match record.get('role')! as string {
+			'reader' { pollyhub.RepoRole.reader }
+			'writer' { pollyhub.RepoRole.writer }
+			'admin' { pollyhub.RepoRole.admin }
+			else { return error('invalid Meta membership role') }
+		}
+		state.grant(record.get('database_id')! as string, record.get('user_id')! as string, role)
+	}
+	for row in session.scan_table(mut db, tokens_table, 0)! {
+		record := row.data
+		user_id := record.get('user_id')! as string
+		name := record.get('token_name')! as string
+		expires := record.get('expires_at')! as string
+		state.tokens['${user_id}:${name}'] = pollyhub.AccessToken{
+			user_id: user_id
+			name:    name
+			digest:  (record.get('token_digest')! as []u8).hex()
+			expires: time.parse_rfc3339(expires.replace(' ', 'T'))!.unix()
+			revoked: record.get('revoked')! as bool
+		}
+	}
+	for row in session.scan_table(mut db, policies_table, 0)! {
+		record := row.data
+		mode := match record.get('write_mode')! as string {
+			'open' { pollyhub.WriteMode.open }
+			'merge_only' { pollyhub.WriteMode.merge_only }
+			'read_only' { pollyhub.WriteMode.read_only }
+			else { return error('invalid Meta branch write mode') }
+		}
+		state.set_write_mode(record.get('database_id')! as string, record.get('branch_name')! as string, mode)
+	}
+	for row in session.scan_table(mut db, migrations_table, 0)! {
+		state.migrations[row.data.get('database_id')! as string] = true
+	}
+	return state
+}
+
+fn decode_user(row storage.TypedRowData, verifiers map[string]string) !pollyhub.User {
+	id := row.get('user_id')! as string
+	return pollyhub.User{
+		id:       id
+		pg_oid:   row.get('pg_oid')! as i64
+		name:     row.get('user_name')! as string
+		verifier: verifiers[id]
+		login:    row.get('login_enabled')! as bool
+		sysadmin: row.get('is_sysadmin')! as bool
+	}
+}
+
+pub fn (registry Registry) read_security() !pollyhub.SecurityState {
+	mut guard := registry.acquire()!
+	defer { release(mut guard) }
+	mut db := registry.open_store()!
+	defer { db.close_without_checkpoint() }
+	session := db.open_session(registry_branch)!
+	return read_security_state(session, mut db)
+}
+
+fn user_row(user pollyhub.User) storage.TypedRowData {
+	mut row := storage.TypedRowData.new()
+	row.set('user_id', user.id)
+	row.set('pg_oid', user.pg_oid)
+	row.set('user_name', user.name)
+	row.set('login_enabled', user.login)
+	row.set('is_sysadmin', user.sysadmin)
+	return row
+}
+
+fn security_state_rows(state pollyhub.SecurityState, imported_at map[string]string) !map[string]map[string]storage.TypedRowData {
+	mut tables := map[string]map[string]storage.TypedRowData{}
+	for name in [users_table, passwords_table, memberships_table, tokens_table, policies_table,
+		migrations_table] {
+		tables[name] = map[string]storage.TypedRowData{}
+	}
+	for _, user in state.users {
+		tables[users_table][user.id] = user_row(user)
+		if user.verifier != '' {
+			mut row := storage.TypedRowData.new()
+			row.set('user_id', user.id)
+			row.set('scram_verifier', user.verifier)
+			tables[passwords_table][user.id] = row
+		}
+	}
+	for key, membership in state.memberships {
+		mut row := storage.TypedRowData.new()
+		row.set('database_id', membership.database_id)
+		row.set('user_id', membership.user_id)
+		row.set('role', membership.role.str())
+		tables[memberships_table][key] = row
+	}
+	for key, token in state.tokens {
+		mut row := storage.TypedRowData.new()
+		row.set('user_id', token.user_id)
+		row.set('token_name', token.name)
+		row.set('token_digest', hex.decode(token.digest)!)
+		row.set('expires_at', meta_utc(time.unix(token.expires)))
+		row.set('revoked', token.revoked)
+		tables[tokens_table][key] = row
+	}
+	for key, mode in state.policies {
+		parts := key.split_nth(':', 2)
+		if parts.len != 2 {
+			return error('invalid branch policy identity')
+		}
+		mut row := storage.TypedRowData.new()
+		row.set('database_id', parts[0])
+		row.set('branch_name', parts[1])
+		row.set('write_mode', mode.str())
+		tables[policies_table][key] = row
+	}
+	for database_id, imported in state.migrations {
+		if imported {
+			mut row := storage.TypedRowData.new()
+			row.set('database_id', database_id)
+			row.set('imported_at', nullable_text(imported_at[database_id]))
+			tables[migrations_table][database_id] = row
+		}
+	}
+	return tables
+}
+
+fn nullable_text(value string) storage.ColumnValue {
+	return if value == '' {
+		storage.ColumnValue(storage.NullValue{})
+	} else {
+		storage.ColumnValue(value)
+	}
+}
+
+fn optional_text(row storage.TypedRowData, column string) !string {
+	value := row.get(column)!
+	return if value is string { value } else { '' }
+}
+
+fn meta_utc(t time.Time) string {
+	return '${t.format_ss()}.${t.nanosecond / 1000:06d}+00:00'
+}
+
+pub fn (registry Registry) update_security(update SecurityUpdate) ! {
+	mut guard := registry.acquire()!
+	defer { release(mut guard) }
+	mut db := registry.open_store()!
+	defer { db.close_without_checkpoint() }
+	session := db.open_session(registry_branch)!
+	mut state := read_security_state(session, mut db)!
+	mut imported_at := map[string]string{}
+	for row in session.scan_table(mut db, migrations_table, 0)! {
+		imported_at[row.data.get('database_id')! as string] = optional_text(row.data, 'imported_at')!
+	}
+	previous := security_state_rows(state, imported_at)!
+	identities := state.users.clone()
+	update(mut state)!
+	if state.users.len > 0 && !state.users.values().any(it.login && it.sysadmin && it.verifier != '') {
+		return error('at least one system administrator must retain password login')
+	}
+	mut next_oid := next_meta_oid(mut db, users_table)!
+	mut names := state.users.keys()
+	names.sort()
+	for name in names {
+		mut user := state.users[name]
+		if old := identities[name] {
+			if user.id != old.id {
+				return error('Meta user ID cannot change')
+			}
+			user.pg_oid = old.pg_oid
+		} else {
+			if next_oid > max_catalog_oid {
+				return error('PostgreSQL role OID space is exhausted')
+			}
+			user.pg_oid = next_oid
+			next_oid++
+		}
+		state.users[name] = user
+	}
+	for database_id, imported in state.migrations {
+		if imported && database_id !in imported_at {
+			imported_at[database_id] = meta_utc(time.utc())
+		}
+	}
+	next := security_state_rows(state, imported_at)!
+	mut writes := storage.TypedWriteSet.new()
+	for table, rows in previous {
+		for key, _ in rows {
+			if key !in next[table] {
+				writes.delete(table, key.bytes())
+			}
+		}
+	}
+	for table, rows in next {
+		for key, row in rows {
+			old := previous[table][key] or { storage.TypedRowData.new() }
+			if !same_meta_row(row, old) {
+				writes.put(table, key.bytes(), row)
+			}
+		}
+	}
+	apply(mut db, writes, 'update PollyHub authorization')!
+}
+
+fn same_meta_row(left storage.TypedRowData, right storage.TypedRowData) bool {
+	return left.fields() == right.fields()
+}
+
+fn audit_row(id string, event pollyhub.SecurityAudit, user_id string, database_id string) storage.TypedRowData {
+	mut row := storage.TypedRowData.new()
+	row.set('event_id', id)
+	row.set('occurred_at_ns', event.timestamp)
+	row.set('user_id', nullable_text(user_id))
+	row.set('actor_name', event.user)
+	row.set('database_id', nullable_text(database_id))
+	row.set('branch_name', nullable_text(event.branch))
+	row.set('operation', event.operation)
+	row.set('protocol', event.protocol)
+	row.set('allowed', event.allowed)
+	return row
+}
+
+pub fn (registry Registry) audit_security(event pollyhub.SecurityAudit) ! {
+	mut guard := registry.acquire()!
+	defer { release(mut guard) }
+	mut db := registry.open_store()!
+	defer { db.close_without_checkpoint() }
+	session := db.open_session(registry_branch)!
+	mut user_id := ''
+	for user in session.scan_table(mut db, users_table, 0)! {
+		if (user.data.get('user_name')! as string) == event.user {
+			user_id = user.data.get('user_id')! as string
+			break
+		}
+	}
+	id := rand.uuid_v4()
+	mut writes := storage.TypedWriteSet.new()
+	writes.put(audit_table, id.bytes(), audit_row(id, event, user_id, event.database_id))
+	apply(mut db, writes, 'record PollyHub audit event')!
+}
+
+pub fn (registry Registry) security_audit(database_id string, limit int) ![]pollyhub.SecurityAudit {
+	mut guard := registry.acquire()!
+	defer { release(mut guard) }
+	mut db := registry.open_store()!
+	defer { db.close_without_checkpoint() }
+	session := db.open_session(registry_branch)!
+	mut events := []pollyhub.SecurityAudit{}
+	for row in session.scan_table(mut db, audit_table, 0)! {
+		data := row.data
+		if optional_text(data, 'database_id')! == database_id {
+			events << pollyhub.SecurityAudit{
+				timestamp:   data.get('occurred_at_ns')! as i64
+				user:        data.get('actor_name')! as string
+				database_id: database_id
+				branch:      optional_text(data, 'branch_name')!
+				operation:   data.get('operation')! as string
+				protocol:    data.get('protocol')! as string
+				allowed:     data.get('allowed')! as bool
+			}
+		}
+	}
+	events.sort(a.timestamp > b.timestamp)
+	return events[..if limit < events.len { limit } else { events.len }].clone()
+}

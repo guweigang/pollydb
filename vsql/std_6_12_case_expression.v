@@ -4,10 +4,11 @@ module vsql
 //
 // Specify a conditional value.
 
-type CaseExpression = CaseExpressionCoalesce | CaseExpressionNullIf
+type CaseExpression = CaseExpressionCoalesce | CaseExpressionNullIf | CaseWhen
 
 fn (e CaseExpression) pstr(params map[string]Value) string {
 	return match e {
+		CaseWhen { e.pstr(params) }
 		CaseExpressionNullIf {
 			'NULLIF(${e.a.pstr(params)}, ${e.b.pstr(params)})'
 		}
@@ -19,6 +20,7 @@ fn (e CaseExpression) pstr(params map[string]Value) string {
 
 fn (e CaseExpression) compile(mut c Compiler) !CompileResult {
 	match e {
+		CaseWhen { return e.compile(mut c) }
 		CaseExpressionNullIf {
 			compiled_a := e.a.compile(mut c)!
 			compiled_b := e.b.compile(mut c)!
@@ -92,4 +94,98 @@ struct CaseExpressionNullIf {
 
 struct CaseExpressionCoalesce {
 	exprs []ValueExpression
+}
+
+struct CaseArm {
+	when   ValueExpression
+	result CastOperand
+}
+
+struct CaseWhen {
+	operand   ?&ValueExpression
+	arms      []CaseArm
+	otherwise &CastOperand
+}
+
+fn (e CaseWhen) pstr(params map[string]Value) string {
+	mut sql := 'CASE'
+	if operand := e.operand {
+		sql += ' ${operand.pstr(params)}'
+	}
+	for arm in e.arms {
+		sql += ' WHEN ${arm.when.pstr(params)} THEN ${arm.result.pstr(params)}'
+	}
+	return sql + ' ELSE ${e.otherwise.pstr(params)} END'
+}
+
+fn (e CaseWhen) compile(mut c Compiler) !CompileResult {
+	operand := if value := e.operand {
+		?CompileResult(value.compile(mut c)!)
+	} else {
+		none
+	}
+	mut conditions := []CompileResult{cap: e.arms.len}
+	mut contains_agg := if value := operand { value.contains_agg } else { false }
+	for arm in e.arms {
+		condition := arm.when.compile(mut c)!
+		if operand == none && condition.typ.typ != .is_boolean {
+			return sqlstate_42804('in CASE WHEN', condition.typ.str(), 'BOOLEAN')
+		}
+		conditions << condition
+		contains_agg = contains_agg || condition.contains_agg
+	}
+
+	mut results := []?CompileResult{cap: e.arms.len + 1}
+	mut result_type := ?Type(none)
+	mut expressions := e.arms.map(it.result)
+	expressions << *e.otherwise
+	for expr in expressions {
+		if expr is NullSpecification {
+			results << none
+			continue
+		}
+		result := expr.compile(mut c)!
+		inferred := if result.typ.uses_string() { new_type('VARCHAR', 0, 0) } else { result.typ }
+		result_type = if previous := result_type {
+			if previous.typ == inferred.typ {
+				previous
+			} else {
+				most_specific_type(previous, inferred)!
+			}
+		} else {
+			inferred
+		}
+		contains_agg = contains_agg || result.contains_agg
+		results << result
+	}
+	typ := result_type or { new_type('VARCHAR', 0, 0) }
+
+	return CompileResult{
+		run:          fn [operand, conditions, results, typ] (mut conn Connection, data Row, params map[string]Value) !Value {
+			value := if input := operand {
+				input.run(mut conn, data, params)!
+			} else {
+				new_unknown_value()
+			}
+			mut selected := conditions.len
+			for i, condition in conditions {
+				test := condition.run(mut conn, data, params)!
+				matched := if operand != none {
+					compare(value, test)! == .is_equal
+				} else {
+					test.bool_value() == .is_true
+				}
+				if matched {
+					selected = i
+					break
+				}
+			}
+			if result := results[selected] {
+				return cast(mut conn, 'CASE result', result.run(mut conn, data, params)!, typ)
+			}
+			return new_null_value(typ.typ)
+		}
+		typ:          typ
+		contains_agg: contains_agg
+	}
 }

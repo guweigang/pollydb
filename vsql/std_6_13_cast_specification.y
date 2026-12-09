@@ -13,5 +13,10 @@ cast_operand:
 
 cast_target:
   data_type { $$.v = $1.v as Type }
+| identifier { $$.v = pg_cast_type(($1.v as IdentifierChain).identifier)! }
+| identifier period identifier {
+    $$.v = pg_cast_type(($1.v as IdentifierChain).identifier + '.' +
+      ($3.v as IdentifierChain).identifier)!
+  }
 
 %%

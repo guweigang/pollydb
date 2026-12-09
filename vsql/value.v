@@ -72,7 +72,7 @@ mut:
 // values need to have a type.
 pub fn new_null_value(typ SQLType) Value {
 	return Value{
-		typ:     Type{typ, 0, 0, false}
+		typ:     Type{typ: typ, size: 0, scale: 0, not_null: false}
 		is_null: true
 	}
 }
@@ -81,7 +81,7 @@ pub fn new_null_value(typ SQLType) Value {
 // ``BOOLEAN`` equivilent of NULL) you will need to use ``new_unknown_value``.
 pub fn new_boolean_value(b bool) Value {
 	return Value{
-		typ: Type{.is_boolean, 0, 0, false}
+		typ: Type{typ: .is_boolean, size: 0, scale: 0, not_null: false}
 		v:   InternalValue{
 			bool_value: if b { .is_true } else { .is_false }
 		}
@@ -92,7 +92,7 @@ pub fn new_boolean_value(b bool) Value {
 // representation of ``BOOLEAN``.
 pub fn new_unknown_value() Value {
 	return Value{
-		typ:     Type{.is_boolean, 0, 0, false}
+		typ:     Type{typ: .is_boolean, size: 0, scale: 0, not_null: false}
 		is_null: true
 	}
 }
@@ -100,7 +100,7 @@ pub fn new_unknown_value() Value {
 // new_double_precision_value creates a ``DOUBLE PRECISION`` value.
 pub fn new_double_precision_value(x f64) Value {
 	return Value{
-		typ: Type{.is_double_precision, 0, 0, false}
+		typ: Type{typ: .is_double_precision, size: 0, scale: 0, not_null: false}
 		v:   InternalValue{
 			f64_value: x
 		}
@@ -110,7 +110,7 @@ pub fn new_double_precision_value(x f64) Value {
 // new_integer_value creates an ``INTEGER`` value.
 pub fn new_integer_value(x int) Value {
 	return Value{
-		typ: Type{.is_integer, 0, 0, false}
+		typ: Type{typ: .is_integer, size: 0, scale: 0, not_null: false}
 		v:   InternalValue{
 			int_value: x
 		}
@@ -120,7 +120,7 @@ pub fn new_integer_value(x int) Value {
 // new_bigint_value creates a ``BIGINT`` value.
 pub fn new_bigint_value(x i64) Value {
 	return Value{
-		typ: Type{.is_bigint, 0, 0, false}
+		typ: Type{typ: .is_bigint, size: 0, scale: 0, not_null: false}
 		v:   InternalValue{
 			int_value: x
 		}
@@ -130,7 +130,7 @@ pub fn new_bigint_value(x i64) Value {
 // new_real_value creates a ``REAL`` value.
 pub fn new_real_value(x f32) Value {
 	return Value{
-		typ: Type{.is_real, 0, 0, false}
+		typ: Type{typ: .is_real, size: 0, scale: 0, not_null: false}
 		v:   InternalValue{
 			f64_value: x
 		}
@@ -140,7 +140,7 @@ pub fn new_real_value(x f32) Value {
 // new_smallint_value creates a ``SMALLINT`` value.
 pub fn new_smallint_value(x i16) Value {
 	return Value{
-		typ: Type{.is_smallint, 0, 0, false}
+		typ: Type{typ: .is_smallint, size: 0, scale: 0, not_null: false}
 		v:   InternalValue{
 			int_value: x
 		}
@@ -150,7 +150,7 @@ pub fn new_smallint_value(x i16) Value {
 // new_varchar_value creates a ``CHARACTER VARYING`` value.
 pub fn new_varchar_value(x string) Value {
 	return Value{
-		typ: Type{.is_varchar, x.len, 0, false}
+		typ: Type{typ: .is_varchar, size: x.len, scale: 0, not_null: false}
 		v:   InternalValue{
 			string_value: x
 		}
@@ -161,7 +161,7 @@ pub fn new_varchar_value(x string) Value {
 // from the length of the string itself.
 pub fn new_character_value(x string) Value {
 	return Value{
-		typ: Type{.is_character, x.len, 0, false}
+		typ: Type{typ: .is_character, size: x.len, scale: 0, not_null: false}
 		v:   InternalValue{
 			string_value: x
 		}
@@ -267,6 +267,32 @@ pub fn new_timestamp_value(ts string) !Value {
 	}
 }
 
+// new_timestamptz_value constructs a timestamp with an explicit time zone or infinity.
+pub fn new_timestamptz_value(ts string) !Value {
+	sign := temporal_infinity(ts)
+	if sign != 0 {
+		return temporal_infinity_value(Type{typ: .is_timestamp_with_time_zone}, sign)
+	}
+	for at, ch in ts.bytes() {
+		if at > 10 && ch in [`+`, `-`] {
+			offset := parse_sql_timetz_offset(ts[at..])!
+			mut timestamp := new_timestamp_from_string(ts[..at].trim_space())!
+			timestamp.typ.typ = .is_timestamp_with_time_zone
+			if offset % 60 == 0 && offset >= -14 * 3600 && offset <= 14 * 3600 {
+				timestamp.time_zone = i16(offset / 60)
+			} else {
+				timestamp.t = timestamp.t.add_seconds(-int(offset))
+			}
+			return Value{typ: timestamp.typ, v: InternalValue{time_value: timestamp}}
+		}
+	}
+	return sqlstate_42601('timestamp with time zone requires an offset')
+}
+
+fn temporal_infinity_value(typ Type, sign i8) Value {
+	return Value{typ: typ, v: InternalValue{time_value: Time{typ: typ, infinity: sign}}}
+}
+
 // new_time_value creates a ``TIME`` value.
 pub fn new_time_value(ts string) !Value {
 	t := new_time_from_string(ts)!
@@ -277,6 +303,24 @@ pub fn new_time_value(ts string) !Value {
 			time_value: t
 		}
 	}
+}
+
+// new_timetz_value constructs a clock value with a numeric UTC offset.
+pub fn new_timetz_value(text string) !Value {
+	value := new_time_value(text)!
+	if value.typ.typ != .is_time_with_time_zone {
+		return sqlstate_42601('time with time zone requires an offset')
+	}
+	return value
+}
+
+fn new_sql_time_literal(text string) !Value {
+	value := new_time_value(text)!
+	offset := value.time_value().zone_seconds()
+	if offset % 60 != 0 || offset < -14 * 3600 || offset > 14 * 3600 {
+		return sqlstate_42601("TIME '${text}' is not valid")
+	}
+	return value
 }
 
 // new_date_value creates a ``DATE`` value.
@@ -297,6 +341,9 @@ pub fn (v Value) temporal_text() !string {
 		return error('value is not a date or time')
 	}
 	t := v.time_value()
+	if t.infinity != 0 {
+		return t.infinity_text()
+	}
 	return match v.typ.typ {
 		.is_date { t.str_date() }
 		.is_time_without_time_zone, .is_time_with_time_zone {

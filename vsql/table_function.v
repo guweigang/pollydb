@@ -14,9 +14,10 @@ pub:
 }
 
 struct TableFunctionOperation {
-	request TableFunctionRequest
-	table   Table
-	detail  string
+	request  TableFunctionRequest
+	table    Table
+	detail   string
+	security ?SecurityHandler
 mut:
 	catalog &CatalogConnection
 }
@@ -24,7 +25,26 @@ mut:
 fn new_table_function_operation(call RoutineInvocation, alias Correlation, params map[string]Value, mut conn Connection) !TableFunctionOperation {
 	mut compiler := Compiler{ conn: conn, params: params }
 	mut args := []Value{cap: call.args.len}
-	for argument in call.args {
+	for i, argument in call.args {
+		if call.function_name in ['POLLY_MERGE_PREVIEW', 'POLLY_MERGE_CONFLICTS', 'POLLY_COMMIT']
+			|| security_query_plan(call.function_name) != none {
+			primary := scan_value_primary(argument) or {
+				return sqlstate_42601('repository function arguments must be literals or parameters')
+			}
+			if primary !is ValueSpecification {
+				return sqlstate_42601('repository function arguments must be literals or parameters')
+			}
+			compiled := primary.compile(mut compiler)!
+			if compiled.parameter_name != '' {
+				conn.hint_pg_parameter(compiled.parameter_name, if call.function_name == 'POLLY_AUDIT_LOG' && i == 1 {
+					.is_integer
+				} else {
+					.is_varchar
+				})!
+			}
+			args << compiled.run(mut conn, Row{}, params)!
+			continue
+		}
 		value := scalar_scan_constant(argument, mut compiler) or {
 			return sqlstate_42601('table function arguments must be non-NULL literals or parameters')
 		}
@@ -63,41 +83,53 @@ fn new_snapshot_table_operation(reference SnapshotTableReference, alias Correlat
 
 fn plan_table_function(request TableFunctionRequest, alias Correlation, mut conn Connection) !TableFunctionOperation {
 	mut catalog := conn.catalog()
-	if mut backend := catalog.backend {
-		plan := backend.describe_table_function(request)!
-		if alias.columns.len > plan.columns.len {
-			return sqlstate_42601('table function has fewer columns than its alias list')
+	security := if security_query_plan(request.name) != none {
+		handler := conn.security_handler or {
+			return error_with_code('PollyHub is unavailable on this connection', sqlstate_to_int('0A000'))
 		}
-		name := Identifier{
-			entity_name: if alias.name.sub_entity_name != '' {
-				alias.name.sub_entity_name
-			} else {
-				request.name
-			}
+		?SecurityHandler(handler)
+	} else {
+		?SecurityHandler(none)
+	}
+	plan := if value := security_query_plan(request.name) {
+		value
+	} else {
+		mut backend := catalog.backend or {
+			return error_with_code('table function requires a storage backend: ${request.name}', sqlstate_to_int('0A000'))
 		}
-		mut columns := []Column{cap: plan.columns.len}
-		mut used := map[string]bool{}
-		for i, original in plan.columns {
-			label := if i < alias.columns.len {
-				alias.columns[i].sub_entity_name
-			} else {
-				original.name.sub_entity_name
-			}
-			if label in used {
-				return sqlstate_42601('duplicate table function column alias: ${label}')
-			}
-			used[label] = true
-			columns << Column{ ...original, name: Identifier{ ...name, sub_entity_name: label } }
-		}
-		return TableFunctionOperation{
-			request: request
-			table:   Table{ name: name, columns: columns }
-			detail:  plan.detail
-			catalog: catalog
+		backend.describe_table_function(request)!
+	}
+	if alias.columns.len > plan.columns.len {
+		return sqlstate_42601('table function has fewer columns than its alias list')
+	}
+	name := Identifier{
+		entity_name: if alias.name.sub_entity_name != '' {
+			alias.name.sub_entity_name
+		} else {
+			request.name
 		}
 	}
-	return error_with_code('table function requires a storage backend: ${request.name}',
-		sqlstate_to_int('0A000'))
+	mut columns := []Column{cap: plan.columns.len}
+	mut used := map[string]bool{}
+	for i, original in plan.columns {
+		label := if i < alias.columns.len {
+			alias.columns[i].sub_entity_name
+		} else {
+			original.name.sub_entity_name
+		}
+		if label in used {
+			return sqlstate_42601('duplicate table function column alias: ${label}')
+		}
+		used[label] = true
+		columns << Column{ ...original, name: Identifier{ ...name, sub_entity_name: label } }
+	}
+	return TableFunctionOperation{
+		request:  request
+		table:    Table{ name: name, columns: columns }
+		detail:   plan.detail
+		catalog:  catalog
+		security: security
+	}
 }
 
 fn (operation TableFunctionOperation) str() string {
@@ -113,6 +145,14 @@ fn (operation TableFunctionOperation) columns() Columns {
 }
 
 fn (mut operation TableFunctionOperation) execute(_ []Row) ![]Row {
+	if handler := operation.security {
+		plan := security_query_plan(operation.request.name) or { return error('unknown security query') }
+		mut rows := []Row{}
+		for row in security_query(operation.request, handler)! {
+			rows << operation.result_row(row, plan)!
+		}
+		return rows
+	}
 	mut backend := operation.catalog.backend or { return error('table function backend is unavailable') }
 	plan := backend.describe_table_function(operation.request)!
 	mut cursor := backend.open_table_function(operation.request)!
@@ -122,16 +162,18 @@ fn (mut operation TableFunctionOperation) execute(_ []Row) ![]Row {
 		if !found {
 			break
 		}
-		mut data := map[string]Value{}
-		for i, column in operation.table.columns {
-			original := plan.columns[i].name.sub_entity_name
-			data[column.name.id()] = row.values[original] or {
-				return error('missing table function result column: ${original}')
-			}
-		}
-		rows << Row{ id: row.key, data: data }
+		rows << operation.result_row(row, plan)!
 	}
 	return rows
+}
+
+fn (operation TableFunctionOperation) result_row(row BackendRow, plan TableFunctionPlan) !Row {
+	mut data := map[string]Value{}
+	for i, column in operation.table.columns {
+		original := plan.columns[i].name.sub_entity_name
+		data[column.name.id()] = row.values[original] or { return error('missing table function result column: ${original}') }
+	}
+	return Row{ id: row.key, data: data }
 }
 
 pub fn parse_table_function_identifier(name string, default_schema string) !Identifier {

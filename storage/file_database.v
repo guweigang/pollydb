@@ -92,6 +92,11 @@ pub fn open_file_database(path string) !&MemoryDatabase {
 	}
 }
 
+// is_file_backed reports whether this store publishes its nodes to a .pollydb file.
+pub fn (database &MemoryDatabase) is_file_backed() bool {
+	return database.file_path != ''
+}
+
 fn (database &MemoryDatabase) open_file_connection() !SqliteDatabase {
 	return open_sqlite_database(database.file_path, false)
 }

@@ -42,7 +42,7 @@ fn test_pg_parameters_and_catalog_are_read_from_the_sql_connection() ! {
 	defer {
 		db.close()
 	}
-	register_pg_catalog(mut db)!
+	register_pg_catalog(mut db, 0)!
 	db.query_script("CREATE TABLE entry (id BIGINT PRIMARY KEY, code VARCHAR(12)); INSERT INTO entry VALUES (7, '007');")!
 	mut relation := db.query("SELECT relname FROM pg_catalog.pg_class WHERE relname='entry'")!
 	assert (relation.next() or { panic('missing catalog relation') }).get_string('RELNAME')! == 'entry'

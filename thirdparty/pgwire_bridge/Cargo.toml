@@ -9,10 +9,15 @@ crate-type = ["staticlib"]
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.22"
+ring = "0.17"
+subtle = "2"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 postgres-types = "0.2"
-pgwire = { version = "=0.40.7", default-features = false, features = ["server-api-ring"] }
+postgres-protocol = "0.6"
+pgwire = { version = "=0.42.2", default-features = false, features = ["server-api-ring", "pg-type-chrono"] }
 pg_bigdecimal = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

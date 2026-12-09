@@ -26,6 +26,15 @@ pub fn (session TransactionSession) sql_view(schema string, name string) ?SQLVie
 	return session.sql_views[sql_view_key(schema, name)] or { return none }
 }
 
+// sql_view_definitions returns the views in this catalog snapshot.
+pub fn (session DatabaseSession) sql_view_definitions() []SQLView {
+	return session.sql_views.values()
+}
+
+pub fn (session TransactionSession) sql_view_definitions() []SQLView {
+	return session.sql_views.values()
+}
+
 fn validate_sql_view_columns(view SQLView) ! {
 	if view.schema == '' || view.name == '' || view.definition_schema == '' || view.query == ''
 		|| view.columns.len == 0
@@ -61,12 +70,20 @@ fn validate_sql_view_catalog(views map[string]SQLView, tables map[string]TypedTa
 }
 
 pub fn (mut session TransactionSession) stage_sql_view(view SQLView) ! {
+	session.stage_view_definition(view, false)!
+}
+
+pub fn (mut session TransactionSession) stage_replace_sql_view(view SQLView) ! {
+	session.stage_view_definition(view, true)!
+}
+
+fn (mut session TransactionSession) stage_view_definition(view SQLView, replace bool) ! {
 	validate_sql_view_columns(view)!
 	if view.schema != default_sql_schema && view.schema !in session.sql_schemas {
 		return error('unknown SQL view schema: ${view.schema}')
 	}
 	key := sql_view_key(view.schema, view.name)
-	if key in session.sql_views {
+	if !replace && key in session.sql_views {
 		return error('view already exists: ${view.schema}.${view.name}')
 	}
 	for name in view.table_names {
@@ -75,6 +92,12 @@ pub fn (mut session TransactionSession) stage_sql_view(view SQLView) ! {
 	for dependent_key in view.view_keys {
 		if dependent_key !in session.sql_views {
 			return error('missing view dependency: ${dependent_key}')
+		}
+	}
+	if replace {
+		dependents := session.dependent_sql_views([key])
+		if view.view_keys.any(it in dependents) {
+			return sql_constraint_error('42P17', 'recursive view: ${view.schema}.${view.name}')
 		}
 	}
 	session.sql_views[key] = view
@@ -97,6 +120,11 @@ fn (session TransactionSession) dependent_sql_views(roots []string) []string {
 		}
 	}
 	return queue
+}
+
+pub fn (session TransactionSession) sql_view_dependents(schema string, name string) []SQLView {
+	keys := session.dependent_sql_views([sql_view_key(schema, name)])
+	return keys[1..].map(session.sql_views[it])
 }
 
 fn (session TransactionSession) views_for_dropped_schema(schema string, table_names []string) []string {

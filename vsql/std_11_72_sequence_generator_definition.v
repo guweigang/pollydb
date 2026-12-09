@@ -109,6 +109,7 @@ fn (stmt SequenceGeneratorDefinition) execute(mut conn Connection, params map[st
 
 	sequence := Sequence{
 		name:          sequence_name
+		start_value:   first_value
 		current_value: if catalog.backend != none {
 			first_value
 		} else {

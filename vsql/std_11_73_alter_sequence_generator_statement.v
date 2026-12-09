@@ -7,8 +7,10 @@ import time
 // Change the definition of an external sequence generator.
 
 struct AlterSequenceGeneratorStatement {
-	name    Identifier
-	options []SequenceGeneratorOption
+	name          Identifier
+	options       []SequenceGeneratorOption
+	pg_set_value  ?i64
+	pg_set_called bool
 }
 
 fn (stmt AlterSequenceGeneratorStatement) execute(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
@@ -79,7 +81,14 @@ fn (stmt AlterSequenceGeneratorStatement) execute(mut conn Connection, params ma
 	}
 
 	if mut backend := catalog.backend {
-		if restart {
+		if value := stmt.pg_set_value {
+			if (sequence.has_min_value && value < sequence.min_value)
+				|| (sequence.has_max_value && value > sequence.max_value) {
+				return error_with_code('setval value is out of the sequence bounds', sqlstate_to_int('22003'))
+			}
+			sequence.current_value = value
+			sequence.pending = !stmt.pg_set_called
+		} else if restart {
 			sequence.current_value = restart_value or { sequence.reset() }
 			sequence.pending = true
 		}

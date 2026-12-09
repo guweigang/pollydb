@@ -82,6 +82,10 @@ fn internal_database_alias(name string) bool {
 
 // create_managed_database reserves the name and publishes its Meta entry together with its creation event.
 pub fn (registry Registry) create_managed_database(name string, engine string, initialize ManagedDatabaseCreator) !Database {
+	return registry.create_managed_database_owned(name, engine, system_user_id, initialize)
+}
+
+pub fn (registry Registry) create_managed_database_owned(name string, engine string, owner_user_id string, initialize ManagedDatabaseCreator) !Database {
 	if !valid_database_name(name) || internal_database_alias(name) {
 		return error('invalid database name: ${name}')
 	}
@@ -99,6 +103,8 @@ pub fn (registry Registry) create_managed_database(name string, engine string, i
 	defer {
 		db.close_without_checkpoint()
 	}
+	session := db.open_session(registry_branch)!
+	session.get_row(mut db, users_table, owner_user_id.bytes())!
 	for entry in read_registry_databases(mut db)! {
 		if (entry.name == name && (entry.engine != 'memory' || entry.state == 'open'))
 			|| (registry.is_durable(entry) && (preferred_database_name(entry) == name
@@ -132,6 +138,8 @@ pub fn (registry Registry) create_managed_database(name string, engine string, i
 	now := time.utc().unix_nano()
 	entry := Database{
 		id:              id
+		pg_oid:          next_database_oid(mut db)!
+		owner_user_id:   owner_user_id
 		name:            name
 		engine:          engine
 		location:        location

@@ -9,6 +9,32 @@ struct UpsertOwner {
 	ambiguous bool
 }
 
+fn (mut backend PollyBackend) conflict_constraint_columns(table vsql.Table, name string) ![]string {
+	primary := table.primary_constraint_name()
+	if table.primary_key.len > 0 && (name == primary || (primary == primary.to_lower() && name == primary.to_upper())) {
+		return table.primary_key
+	}
+	spec := backend.spec(table)!
+	for constraint in backend.tx.sql_constraints(spec.name()) {
+		if name != constraint.name && !(constraint.name == constraint.name.to_upper()
+			&& name == constraint.name.to_lower()) {
+			continue
+		}
+		if !constraint.is_unique() {
+			return error_with_code('ON CONFLICT requires a primary or unique constraint: ${name}',
+				vsql.sqlstate_to_int('42809'))
+		}
+		mut columns := []string{cap: constraint.columns.len}
+		for native_name in constraint.columns {
+			column := spec.table.column(native_name)!
+			index := spec.table.columns.index(column)
+			columns << table.columns[index].name.sub_entity_name
+		}
+		return columns
+	}
+	return error_with_code('constraint ${name} does not exist on ${table.name}', vsql.sqlstate_to_int('42704'))
+}
+
 fn (mut backend PollyBackend) resolve_insert_conflicts(table vsql.Table, changes []vsql.RowChange, target []string, update ?vsql.ConflictUpdate) ![]vsql.RowChange {
 	spec := backend.spec(table)!
 	keys := backend.upsert_constraint_columns(spec, target)!

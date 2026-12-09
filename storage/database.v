@@ -470,6 +470,7 @@ pub:
 	branch_name string
 	specs       []TypedTableSpec
 mut:
+	sql_table_load string
 	working_set       TypedWorkingSet
 	memory_database   ?&MemoryDatabase
 	catalog_revision  []u8
@@ -488,6 +489,29 @@ mut:
 	sql_views_dirty bool
 	sql_table_constraints map[string][]SQLConstraint
 	sql_constraints_dirty bool
+}
+
+// snapshot_for_savepoint copies staged catalog state while sharing immutable tree roots.
+pub fn (session TransactionSession) snapshot_for_savepoint() TransactionSession {
+	set := session.working_set
+	return TransactionSession{
+		...session
+		working_set: TypedWorkingSet{
+			...set
+			tx: TypedTransaction{...set.tx, specs: set.tx.specs.clone()}
+			specs: set.specs.clone()
+		}
+		new_tables: session.new_tables.clone()
+		dropped_tables: session.dropped_tables.clone()
+		sql_schemas: session.sql_schemas.clone()
+		sql_sequences: session.sql_sequences.clone()
+		staged_sql_sequences: session.staged_sql_sequences.clone()
+		sequence_counter_checks: session.sequence_counter_checks.clone()
+		updated_tables: session.updated_tables.clone()
+		rebuilt_sql_indexes: session.rebuilt_sql_indexes.clone()
+		sql_views: session.sql_views.clone()
+		sql_table_constraints: session.sql_table_constraints.clone()
+	}
 }
 
 pub struct GroupCommitOptions {
@@ -755,7 +779,12 @@ fn format_merge_conflict_row(database &PersistentDatabase, codec TypedRowCodec, 
 		TypedRowData.new()
 	}
 	mut parts := []string{cap: codec.table.columns.len + 1}
-	parts << 'pk=${primary_key.bytestr()}'
+	display_key := if primary_key.any(it < 32 || it >= 127) {
+		'hex:${primary_key.hex()}'
+	} else {
+		primary_key.bytestr()
+	}
+	parts << 'pk=${display_key}'
 	for column in codec.table.columns {
 		if !row.has(column.name) {
 			parts << '${column.name}=<unset>'
@@ -808,40 +837,54 @@ fn enrich_merge_conflict_preview(database &PersistentDatabase, conflicts []Merge
 	for conflict in raw {
 		raw_map[conflict.key.bytestr()] = conflict
 	}
+	mut physical_specs := map[string]TypedTableSpec{}
+	for _, spec in specs {
+		physical_specs[spec.table.storage_name()] = spec
+	}
 	mut out := []MergeConflictPreview{cap: conflicts.len}
 	for preview in conflicts {
-		if preview.table_name.len == 0 || preview.index_name.len > 0 || preview.table_name !in specs {
-			out << preview
-			continue
-		}
 		raw_conflict := raw_map[preview.key] or {
 			out << preview
 			continue
 		}
-		spec := specs[preview.table_name] or {
-			out << preview
-			continue
-		}
-		codec := TypedRowCodec.new(spec.table)
-		prefix := database_table_row_prefix(spec.table.storage_name())
-		if !bytes_has_prefix(raw_conflict.key, prefix) {
-			out << preview
-			continue
-		}
-		primary_key := raw_conflict.key[prefix.len..].clone()
-		out << MergeConflictPreview{
-			key:        preview.key
-			table_name: preview.table_name
-			index_name: preview.index_name
-			base_row:   format_merge_conflict_row(database, codec, primary_key, raw_conflict.base,
-				raw_conflict.base)
-			ours_row:   format_merge_conflict_row(database, codec, primary_key, raw_conflict.ours,
-				raw_conflict.base)
-			theirs_row: format_merge_conflict_row(database, codec, primary_key,
-				raw_conflict.theirs, raw_conflict.base)
-		}
+		out << describe_merge_conflict(database, preview, raw_conflict, physical_specs)
 	}
 	return out
+}
+
+fn describe_merge_conflict(database &PersistentDatabase, preview MergeConflictPreview, raw MergeConflict, physical_specs map[string]TypedTableSpec) MergeConflictPreview {
+	spec := physical_specs[preview.table_name] or {
+		return describe_raw_merge_conflict(preview, raw)
+	}
+	logical := MergeConflictPreview{ ...preview, table_name: spec.name() }
+	if preview.index_name != '' {
+		return describe_raw_merge_conflict(logical, raw)
+	}
+	prefix := database_table_row_prefix(spec.table.storage_name())
+	if !bytes_has_prefix(raw.key, prefix) {
+		return describe_raw_merge_conflict(logical, raw)
+	}
+	codec := TypedRowCodec.new(spec.table)
+	primary_key := raw.key[prefix.len..]
+	return MergeConflictPreview{
+		...logical
+		base_row:   format_merge_conflict_row(database, codec, primary_key, raw.base, raw.base)
+		ours_row:   format_merge_conflict_row(database, codec, primary_key, raw.ours, raw.base)
+		theirs_row: format_merge_conflict_row(database, codec, primary_key, raw.theirs, raw.base)
+	}
+}
+
+fn describe_raw_merge_conflict(preview MergeConflictPreview, raw MergeConflict) MergeConflictPreview {
+	return MergeConflictPreview{
+		...preview
+		base_row:   merge_conflict_hex(raw.base)
+		ours_row:   merge_conflict_hex(raw.ours)
+		theirs_row: merge_conflict_hex(raw.theirs)
+	}
+}
+
+fn merge_conflict_hex(value []u8) string {
+	return if value.len == 0 { '<deleted>' } else { 'hex:${value.hex()}' }
 }
 
 fn row_spec_for_merge_key(key []u8, specs []TypedTableSpec) ?TypedTableSpec {
@@ -2150,7 +2193,7 @@ fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]Aggrega
 	if metadata.sql_sequences.len > 0 {
 		mut keys := metadata.sql_sequences.keys()
 		keys.sort()
-		database_append_field(mut out, 'sql_sequences_v1'.bytes())
+		database_append_field(mut out, 'sql_sequences_v2'.bytes())
 		database_append_u32(mut out, u32(keys.len))
 		for key in keys {
 			append_sql_sequence(mut out, metadata.sql_sequences[key])
@@ -2177,7 +2220,7 @@ fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]Aggrega
 		}
 	}
 
-	layout_tables := names.filter(catalog[it].table.sql_column_aliases.len > 0)
+	layout_tables := names.filter(catalog[it].table.sql_column_aliases.len > 0 || catalog[it].table.sql_primary_constraint != '')
 	if layout_tables.len > 0 {
 		database_append_field(mut out, sql_layout_extension.bytes())
 		database_append_u32(mut out, u32(layout_tables.len))
@@ -2187,6 +2230,7 @@ fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]Aggrega
 			database_append_field(mut out, json2.encode(SQLTableLayout{
 				row: table.sql_layout
 				aliases: table.sql_column_aliases
+				primary_constraint: table.sql_primary_constraint
 			}).bytes())
 		}
 	}
@@ -2332,7 +2376,7 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 				SchemaIndexDef.new(index_name, index_column)!
 			}
 		}
-		table := TableDef.new(table_name, columns, primary_key)!
+		table := TableDef.new_sql(table_name, columns, primary_key)!
 		spec := TypedTableSpec.new(table, indexes)!
 		catalog[spec.name()] = spec
 	}
@@ -2470,11 +2514,11 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 					}
 				}
 			}
-			'sql_sequences_v1' {
+			'sql_sequences_v1', 'sql_sequences_v2' {
 				count := int(reader.read_u32()!)
 				mut ids := map[string]bool{}
 				for _ in 0 .. count {
-					sequence := reader.read_sql_sequence()!
+					sequence := reader.read_sql_sequence(section_tag == 'sql_sequences_v2')!
 					key := sequence_key(sequence.schema, sequence.name)
 					if key in metadata.sql_sequences || sequence.storage_id in ids {
 						return error('duplicate SQL sequence definition')
@@ -2542,14 +2586,15 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 				for _ in 0 .. count {
 					name := reader.read_field()!.bytestr()
 					spec := catalog[name] or { return error('SQL row layout on unknown table: ${name}') }
-					if spec.table.sql_column_aliases.len > 0 {
+					if spec.table.sql_column_aliases.len > 0 || spec.table.sql_primary_constraint != '' {
 						return error('duplicate SQL row layout on ${name}')
 					}
 					layout := json2.decode[SQLTableLayout](reader.read_field()!.bytestr())!
-					catalog[name] = TypedTableSpec{
-						...spec
-						table: spec.table.with_sql_layout(layout)!
+					mut table := TableDef{ ...spec.table, sql_primary_constraint: layout.primary_constraint }
+					if layout.aliases.len > 0 || layout.row.slots.len > 0 {
+						table = table.with_sql_layout(layout)!
 					}
+					catalog[name] = TypedTableSpec{ ...spec, table: table }
 				}
 			}
 			sql_constraints_extension {
@@ -3365,6 +3410,75 @@ pub fn (mut database PersistentDatabase) merge_branch_into(ours_branch string, t
 	return database.engine.merge_branch_into(ours_branch, theirs_branch, resolutions, cfg, meta)
 }
 
+// create_branch_from_head publishes a new branch only if its source is still at the expected head.
+pub fn (mut database PersistentDatabase) create_branch_from_head(name string, source Branch) !Branch {
+	if database.has_branch(name) {
+		return error_with_code('branch already exists: ${name}', 42710)
+	}
+	return database.engine.repository.publish_branch_head_checked(name, '', source.commit_cid,
+		none, source)
+}
+
+pub fn (mut database PersistentDatabase) create_branch_at_commit(name string, cid string) !Branch {
+	if database.has_branch(name) {
+		return error_with_code('branch already exists: ${name}', 42710)
+	}
+	database.engine.commit_by_cid(cid) or {
+		return error_with_code('unknown commit: ${cid}', 42704)
+	}
+	return database.engine.repository.publish_branch_head(name, '', cid, none)
+}
+
+pub fn (mut database PersistentDatabase) reset_branch_head(expected Branch, cid string) !Branch {
+	database.engine.repository.repo.require_branch_head(expected)!
+	database.engine.commit_by_cid(cid) or {
+		return error_with_code('unknown commit: ${cid}', 42704)
+	}
+	return database.engine.repository.publish_branch_head(expected.name, expected.commit_cid, cid,
+		none)
+}
+
+pub fn (mut database PersistentDatabase) drop_branch(expected Branch) ! {
+	database.engine.repository.update_branch_reference(expected, '')!
+}
+
+pub fn (mut database PersistentDatabase) rename_branch(expected Branch, new_name string) ! {
+	if !valid_branch_name(new_name) {
+		return error_with_code('invalid branch name: ${new_name}', 22023)
+	}
+	database.engine.repository.update_branch_reference(expected, new_name)!
+}
+
+pub enum BranchMergeStrategy {
+	reject
+	source
+	target
+}
+
+// merge_branch_heads merges the two previewed commits and checks both heads again at publication.
+pub fn (mut database PersistentDatabase) merge_branch_heads(target Branch, source Branch, strategy BranchMergeStrategy, cfg ChunkConfig, meta CommitMeta) !BranchUpdate {
+	database.engine.repository.repo.require_branch_head(target)!
+	database.engine.repository.repo.require_branch_head(source)!
+	result := database.engine.merge_branches(target.name, source.name, cfg)!
+	mut tree := result.tree
+	if result.conflicts.len != 0 {
+		if strategy == .reject {
+			return error_with_code('merge has ${result.conflicts.len} conflicts', 23000)
+		}
+		resolutions := if strategy == .source {
+			result.conflicts.map(ConflictResolution.use_theirs(it.key))
+		} else {
+			result.conflicts.map(ConflictResolution.use_ours(it.key))
+		}
+		tree = result.resolve_conflicts(resolutions, cfg)!.tree
+	}
+	mut set := database.begin_working_set(target.name)!
+	set.replace_working_tree(tree)!
+	return database.publish_database_working_set(mut set, meta, CatalogPublication{
+		expected: database.catalog_revision
+	}, false, [], source)!.update
+}
+
 pub fn (mut database PersistentDatabase) preview_merge(ours_branch string, theirs_branch string, cfg ChunkConfig) !RootHashMergePreview {
 	base := database.engine.merge_base_branch(ours_branch, theirs_branch)!
 	ours := database.engine.checkout(ours_branch)!
@@ -3480,11 +3594,11 @@ pub fn (mut database PersistentDatabase) register_or_update_table(spec TypedTabl
 	return true
 }
 
-pub fn (mut database PersistentDatabase) rebuild_indexes_at_branch(branch_name string, table_names []string, cfg ChunkConfig) !BranchUpdate {
-	specs := database.registered_specs()
-	set := database.begin_working_set_with_specs(branch_name, specs)!
-	base := database.sql_index_base_commit(set.base_commit_cid)!
-	mut next_tree := rebuild_typed_indexes_for_tables(set.base_tree, specs, table_names, cfg)!
+fn (database PersistentDatabase) rebuild_persistent_indexes(tree Tree, specs []TypedTableSpec, table_names []string, cfg ChunkConfig) !Tree {
+	if tree.root.cid == '' {
+		return tree
+	}
+	mut next_tree := rebuild_typed_indexes_for_tables(tree, specs, table_names, cfg)!
 	mut selector_specs := []TypedTableSpec{}
 	for spec in specs {
 		if table_names.len == 0 || spec.name() in table_names {
@@ -3500,6 +3614,14 @@ pub fn (mut database PersistentDatabase) rebuild_indexes_at_branch(branch_name s
 			next_tree, selector_specs, rows, cfg)!
 		next_tree = rebuilt
 	}
+	return next_tree
+}
+
+pub fn (mut database PersistentDatabase) rebuild_indexes_at_branch(branch_name string, table_names []string, cfg ChunkConfig) !BranchUpdate {
+	specs := database.registered_specs()
+	set := database.begin_working_set_with_specs(branch_name, specs)!
+	base := database.sql_index_base_commit(set.base_commit_cid)!
+	mut next_tree := database.rebuild_persistent_indexes(set.base_tree, specs, table_names, cfg)!
 	mut split_refs := []VirtualRootRef{}
 	if base.virtual_roots.any(it.name.starts_with('typed_split:') && it.fresh) {
 		split := new_typed_split_transaction_with_specs(next_tree, specs, cfg)!
@@ -4663,25 +4785,40 @@ pub fn (mut database PersistentDatabase) commit_typed_working_set(mut set TypedW
 }
 
 fn (mut database PersistentDatabase) commit_database_working_set(mut set TypedWorkingSet, meta CommitMeta, catalog ?CatalogPublication, preserve_index_proofs bool, rebuilt_sql_indexes []string) !BranchTypedWorkingSetResult {
+	return database.publish_database_working_set(mut set, meta, catalog, preserve_index_proofs,
+		rebuilt_sql_indexes, none)
+}
+
+fn (mut database PersistentDatabase) publish_database_working_set(mut set TypedWorkingSet, meta CommitMeta, catalog ?CatalogPublication, preserve_index_proofs bool, rebuilt_sql_indexes []string, expected_source ?Branch) !BranchTypedWorkingSetResult {
 	database.engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
-	changed_rows := collect_changed_typed_rows_exact(set.specs, set.base_tree,
-		set.transaction().current_tree())!
-	normalized_tree, _ := rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
-		set.transaction().current_tree(), set.specs, changed_rows, ChunkConfig.default())!
+	working_tree := set.transaction().current_tree()
+	cfg := ChunkConfig.default()
+	mut normalized_tree := working_tree
+	if expected_source != none {
+		// A parent may store its indexes in split roots outside the merged data tree.
+		normalized_tree = database.rebuild_persistent_indexes(working_tree, set.specs, [], cfg)!
+	} else {
+		changed_rows := collect_changed_typed_rows_exact(set.specs, set.base_tree, working_tree)!
+		normalized_tree, _ = rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
+			working_tree, set.specs, changed_rows, cfg)!
+	}
 	set.replace_working_tree(normalized_tree)!
 	diff := set.staged_diff()
 	mut virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
 		normalized_tree.root.cid)
-	if preserve_index_proofs {
+	if preserve_index_proofs || expected_source != none {
 		base := database.sql_index_base_commit(set.base_commit_cid)!
-		virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, set.specs, [], false, rebuilt_sql_indexes)
+		virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, set.specs, [], expected_source != none, rebuilt_sql_indexes)
 	}
-	snapshot := Snapshot.new_with_virtual_roots(normalized_tree,
-		database.engine.repository.repo.parent_cids_for_branch(set.branch_name), meta, virtual_roots)
+	mut parents := database.engine.repository.repo.parent_cids_for_branch(set.branch_name)
+	if source := expected_source {
+		parents = merge_commit_parent_cids(parents, [source.commit_cid])
+	}
+	snapshot := Snapshot.new_with_virtual_roots(normalized_tree, parents, meta, virtual_roots)
 	snapshot.persist_to_persistent(mut database.engine.repository.node_store, mut
 		database.engine.repository.commit_store)!
-	branch := database.engine.repository.publish_branch_head(set.branch_name, set.base_commit_cid,
-		snapshot.commit.cid, catalog)!
+	branch := database.engine.repository.publish_branch_head_checked(set.branch_name, set.base_commit_cid,
+		snapshot.commit.cid, catalog, expected_source)!
 	update := BranchUpdate{branch: branch, snapshot: snapshot}
 	set.sync_to_tree(update.snapshot.tree, update.snapshot.commit.cid)!
 	return BranchTypedWorkingSetResult{
@@ -7444,6 +7581,16 @@ pub fn (mut session TransactionSession) commit(mut database PersistentDatabase, 
 	if session.root_dir != database.root_dir {
 		return error('transaction belongs to a different database')
 	}
+	if session.sql_table_load != '' && !database.catalog_dirty {
+		head := database.branch(session.branch_name)!
+		if head.commit_cid != session.working_set.base_commit_cid
+			|| database.catalog_revision != session.catalog_revision {
+			mut current := database.open_session(session.branch_name)!.begin_working_set(mut database)!
+			session.replay_sql_table_load(mut current)!
+			return current.commit(mut database, meta)
+		}
+	}
+
 	if database.catalog_dirty || database.catalog_revision != session.catalog_revision {
 		return error_with_code('40001: catalog changed during the transaction', 40001)
 	}

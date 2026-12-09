@@ -54,11 +54,12 @@ pub fn open_memory(mut database storage.MemoryDatabase, branch string) !&vsql.Co
 
 fn open_local(mut database storage.MemoryDatabase, branch string) !&vsql.Connection {
 	_ = database.begin(branch)!
-	return open_sql_backend(&PollyBackend{
+	mut backend := &PollyBackend{
 		default_branch: database.default_branch
 		branch:         branch
 		local:          &database
-	})
+	}
+	return open_sql_backend(mut backend)
 }
 
 // open_file_database opens a standalone PollyDB file.

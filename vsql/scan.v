@@ -198,7 +198,7 @@ fn (plan Plan) compile_backend_scan(scan TableOperation) !&RowScanPipeline {
 	mut project := false
 	if consumed < plan.operations.len {
 		next := plan.operations[consumed]
-		if next is ExprOperation {
+		if next is ExprOperation && !next.distinct {
 			projections = next.compile_projections()!
 			project = true
 			consumed++

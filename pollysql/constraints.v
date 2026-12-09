@@ -80,6 +80,12 @@ fn native_constraint_columns(spec storage.TypedTableSpec, columns []string) ![]s
 
 fn (mut backend PollyBackend) alter_table_add_constraint(table vsql.Table, constraint vsql.TableConstraint) ! {
 	spec := backend.spec(table)!
+	if constraint.primary {
+		columns := native_constraint_columns(spec, constraint.columns)!
+		name := if constraint.name == '' { table.primary_constraint_name() } else { constraint.name }
+		backend.tx.stage_sql_primary_key(spec.name(), name, columns)!
+		return
+	}
 	backend.stage_constraints(spec.name(), table.name, [constraint])!
 }
 

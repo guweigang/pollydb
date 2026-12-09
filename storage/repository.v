@@ -3,6 +3,24 @@ module storage
 import os
 import time
 
+pub fn valid_branch_name(name string) bool {
+	if name == '' || name == '@' || name.ends_with('.') || name.contains('..')
+		|| name.contains('@{') || name.contains_any(' ~^:?*[\\') {
+		return false
+	}
+	for ch in name.bytes() {
+		if ch < 32 || ch == 127 {
+			return false
+		}
+	}
+	for part in name.split('/') {
+		if part == '' || part.starts_with('.') || part.ends_with('.lock') {
+			return false
+		}
+	}
+	return true
+}
+
 pub struct Branch {
 pub:
 	name       string
@@ -258,19 +276,23 @@ fn write_checkpoint_journal_with_branch(root_dir string, node_records []u8, comm
 }
 
 fn write_repository_journal(root_dir string, node_records []u8, commit_records []u8, branch_name string, old_commit_cid string, new_commit_cid string, catalog []u8) ! {
-	if node_records.len == 0 && commit_records.len == 0 && branch_name.len == 0 {
+	heads := if branch_name == '' { []JournalHeadUpdate{} } else { [JournalHeadUpdate{branch_name, old_commit_cid, new_commit_cid}] }
+	write_repository_head_batch(root_dir, node_records, commit_records, heads, catalog)!
+}
+
+fn write_repository_head_batch(root_dir string, node_records []u8, commit_records []u8, heads []JournalHeadUpdate, catalog []u8) ! {
+	if node_records.len == 0 && commit_records.len == 0 && heads.len == 0 {
 		return
 	}
 	path := repository_checkpoint_journal_path(root_dir)
 	os.mkdir_all(os.dir(path))!
-	has_branch := branch_name.len > 0
 	mut header := []u8{cap: 24}
 	header << repository_checkpoint_journal_magic.bytes()
 	version := if catalog.len == 0 { repository_checkpoint_journal_version2 } else { repository_checkpoint_journal_version3 }
 	repository_append_u32(mut header, version)
 	repository_append_u32(mut header, u32(node_records.len))
 	repository_append_u32(mut header, u32(commit_records.len))
-	repository_append_u32(mut header, if has_branch { u32(1) } else { u32(0) })
+	repository_append_u32(mut header, u32(heads.len))
 	if catalog.len > 0 {
 		repository_append_u32(mut header, u32(catalog.len))
 	}
@@ -288,14 +310,25 @@ fn write_repository_journal(root_dir string, node_records []u8, commit_records [
 	if catalog.len > 0 {
 		_ = storage_file_write(mut file, catalog)!
 	}
-	if has_branch {
-		write_repository_field(mut file, branch_name.bytes())!
-		write_repository_field(mut file, old_commit_cid.bytes())!
-		write_repository_field(mut file, new_commit_cid.bytes())!
+	for head in heads {
+		write_repository_field(mut file, head.name.bytes())!
+		write_repository_field(mut file, head.old_commit_cid.bytes())!
+		write_repository_field(mut file, head.new_commit_cid.bytes())!
 	}
 	file.flush()
 	$if darwin || linux || windows {
 		chunk_store_fsync_fd(file.fd)!
+	}
+}
+
+// A deletion is separate from a branch whose head is empty.
+const deleted_branch_head = '-'
+
+fn (mut repo Repository) apply_branch_head(name string, cid string) {
+	if cid == deleted_branch_head {
+		repo.branches.delete(name)
+	} else {
+		repo.branches[name] = cid
 	}
 }
 
@@ -390,7 +423,7 @@ fn scan_checkpoint_journal(path string, mut repo Repository, include_catalog boo
 			name, name_end := read_checkpoint_head_field(file, cursor, size)!
 			_, old_end := read_checkpoint_head_field(file, name_end, size)!
 			cid, record_end := read_checkpoint_head_field(file, old_end, size)!
-			repo.branches[name] = cid
+			repo.apply_branch_head(name, cid)
 			cursor = record_end
 		}
 	}
@@ -422,6 +455,15 @@ fn read_checkpoint_head_field(file &os.File, start u64, end u64) !(string, u64) 
 		return '', payload
 	}
 	return read_checkpoint_bytes(file, payload, length)!.bytestr(), payload + length
+}
+
+// open_published reads repository metadata and the latest journaled branch heads.
+pub fn Repository.open_published(path string) !Repository {
+	mut guard := acquire_repository_io(repository_root_dir_from_metadata_path(path))!
+	defer {
+		release_repository_io(mut guard)
+	}
+	return load_repository_heads(path, 'main')
 }
 
 fn load_repository_heads(path string, default_branch string) !Repository {
@@ -562,7 +604,7 @@ fn replay_branch_head_journal(root_dir string, mut repo Repository) ! {
 		branch_name := reader.read_field() or { break }.bytestr()
 		_ = reader.read_field() or { break }
 		new_commit_cid := reader.read_field() or { break }.bytestr()
-		repo.branches[branch_name] = new_commit_cid
+		repo.apply_branch_head(branch_name, new_commit_cid)
 		cursor += 8 + reader.cursor
 	}
 }
@@ -1273,6 +1315,19 @@ struct CatalogPublication {
 }
 
 fn (mut persistent PersistentRepository) publish_branch_head(name string, old_commit_cid string, new_commit_cid string, catalog ?CatalogPublication) !Branch {
+	return persistent.publish_branch_head_checked(name, old_commit_cid, new_commit_cid, catalog, none)
+}
+
+fn (repo Repository) require_branch_head(expected Branch) ! {
+	current := repo.branches[expected.name] or {
+		return error_with_code('branch no longer exists: ${expected.name}', 40001)
+	}
+	if current != expected.commit_cid {
+		return error_with_code('branch ${expected.name} changed from ${expected.commit_cid} to ${current}', 40001)
+	}
+}
+
+fn (mut persistent PersistentRepository) publish_branch_head_checked(name string, old_commit_cid string, new_commit_cid string, catalog ?CatalogPublication, expected_source ?Branch) !Branch {
 	root_dir := repository_root_dir_from_metadata_path(persistent.path)
 	mut guard := acquire_repository_io(root_dir)!
 	defer {
@@ -1280,9 +1335,12 @@ fn (mut persistent PersistentRepository) publish_branch_head(name string, old_co
 	}
 	current_repo, current_catalog := load_repository_publication(persistent.path,
 		persistent.repo.default_branch, true)!
+	if source := expected_source {
+		current_repo.require_branch_head(source)!
+	}
 	current_cid := current_repo.branches[name] or { '' }
 	if current_cid != old_commit_cid
-		|| (name !in persistent.repo.branches && name in current_repo.branches) {
+		|| (persistent.repo.has_branch(name) != current_repo.has_branch(name)) {
 		return error_with_code('40001: branch head changed during compare-and-swap: ${name} expected=${old_commit_cid} current=${current_cid}', 40001)
 	}
 	mut snapshot := []u8{}
@@ -1305,6 +1363,37 @@ fn (mut persistent PersistentRepository) publish_branch_head(name string, old_co
 	persistent.repo.branches[name] = new_commit_cid
 	persistent.meta_dirty = true
 	return persistent.repo.branch(name)
+}
+
+// update_branch_reference deletes or renames a ref with a single journal record.
+fn (mut persistent PersistentRepository) update_branch_reference(expected Branch, new_name string) ! {
+	root_dir := repository_root_dir_from_metadata_path(persistent.path)
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	current := load_repository_heads(persistent.path, persistent.repo.default_branch)!
+	if expected.name == current.default_branch {
+		return error_with_code('the default branch cannot be dropped or renamed', 55000)
+	}
+	current.require_branch_head(expected)!
+	if new_name != '' && current.has_branch(new_name) {
+		return error_with_code('branch already exists: ${new_name}', 42710)
+	}
+	mut heads := [JournalHeadUpdate{expected.name, expected.commit_cid, deleted_branch_head}]
+	if new_name != '' {
+		heads << JournalHeadUpdate{new_name, '', expected.commit_cid}
+	}
+	write_repository_head_batch(root_dir, persistent.node_store.pending_journal_records(),
+		persistent.commit_store.pending_journal_records(), heads, [])!
+	persistent.node_store.mark_journal_records_persisted()
+	persistent.commit_store.mark_journal_records_persisted()
+	persistent.checkpoint_journal_bytes = checkpoint_journal_size(root_dir)
+	persistent.branch_head_journal_bytes = branch_head_journal_size(root_dir)
+	for head in heads {
+		persistent.repo.apply_branch_head(head.name, head.new_commit_cid)
+	}
+	persistent.meta_dirty = true
 }
 
 pub fn (mut persistent PersistentRepository) commit_to_branch(branch_name string, tree Tree, meta CommitMeta) !BranchUpdate {

@@ -46,6 +46,7 @@ fn referential_action(action string) ReferentialAction {
 
 pub struct TableConstraint {
 pub:
+	primary bool
 	name               string
 	columns            []string
 	referenced_table   Identifier

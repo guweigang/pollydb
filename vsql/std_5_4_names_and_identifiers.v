@@ -268,7 +268,14 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 				c.unqualified_table: table
 			})
 		}
-		return e.compile_scoped_column(c.tables)
+		return e.compile_scoped_column(c.tables) or {
+			if err.code() == sqlstate_to_int('42703') && !e.qualifies_local_table(c.tables) {
+				if scope := c.conn.scalar_scope {
+					return scope.compile_column(e)
+				}
+			}
+			return err
+		}
 	}
 
 	// 2. A qualified field in a subquery table.
@@ -389,6 +396,21 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 	}
 
 	return sqlstate_42601('unknown column: ${ident}')
+}
+
+fn (identifier Identifier) qualifies_local_table(tables map[string]Table) bool {
+	if identifier.entity_name == '' {
+		return false
+	}
+	for _, table in tables {
+		name := table.name
+		if (identifier.entity_name == name.entity_name || identifier.entity_name == name.id())
+			&& (identifier.schema_name == '' || identifier.schema_name == name.schema_name)
+			&& (identifier.catalog_name == '' || identifier.catalog_name == name.catalog_name) {
+			return true
+		}
+	}
+	return false
 }
 
 fn (identifier Identifier) compile_scoped_column(tables map[string]Table) !CompileResult {

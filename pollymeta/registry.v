@@ -25,6 +25,9 @@ mut:
 pub struct Database {
 pub:
 	id              string
+	pg_oid          i64
+	owner_user_id   string
+	is_system       bool
 	engine          string
 	location        string
 	default_branch  string
@@ -142,9 +145,10 @@ fn initialize_catalog(mut db storage.PersistentDatabase) ! {
 		db.register_table(meta_table(heads_table, 'id', ['id', 'database_id', 'branch', 'commit_cid'],
 			[])!)!
 	}
+	migrate_meta_catalog(mut db)!
 }
 
-fn database_from_row(row storage.TypedRowData) !Database {
+fn legacy_database_from_row(row storage.TypedRowData) !Database {
 	return Database{
 		id:             row.get('id')! as string
 		engine:         row.get('engine')! as string
@@ -155,9 +159,22 @@ fn database_from_row(row storage.TypedRowData) !Database {
 	}
 }
 
+fn database_from_row(row storage.TypedRowData) !Database {
+	entry := legacy_database_from_row(row)!
+	return Database{
+		...entry
+		pg_oid: row.get('pg_oid')! as i64
+		owner_user_id: row.get('owner_user_id')! as string
+		is_system: row.get('is_system')! as bool
+	}
+}
+
 fn (entry Database) row() storage.TypedRowData {
 	mut row := storage.TypedRowData.new()
 	row.set('id', entry.id)
+	row.set('pg_oid', entry.pg_oid)
+	row.set('owner_user_id', entry.owner_user_id)
+	row.set('is_system', entry.is_system)
 	row.set('engine', entry.engine)
 	row.set('location', entry.location)
 	row.set('default_branch', entry.default_branch)
@@ -204,9 +221,15 @@ fn append_event(mut writes storage.TypedWriteSet, event Change) {
 
 fn apply(mut db storage.PersistentDatabase, writes storage.TypedWriteSet, message string) ! {
 	if writes.len() > 0 {
-		db.apply_typed_write_set(registry_branch, writes, storage.ChunkConfig.default(),
-			storage.CommitMeta{ author: 'polly meta', message: message, timestamp: time.utc().unix() })!
+		session := db.open_session(registry_branch)!
+		mut tx := session.begin_working_set(mut db)!
+		tx.apply_write_set(writes, storage.ChunkConfig.default())!
+		tx.commit(mut db, meta_commit(message))!
 	}
+}
+
+fn meta_commit(message string) storage.CommitMeta {
+	return storage.CommitMeta{ author: 'polly meta', message: message, timestamp: time.utc().unix() }
 }
 
 fn registered_database(mut db storage.PersistentDatabase, id string) !(Database, bool) {
@@ -247,6 +270,8 @@ pub fn (registry Registry) register(engine string, location string, branch strin
 	now := time.utc().unix_nano()
 	entry := Database{
 		id:             id
+		pg_oid:         next_database_oid(mut db)!
+		owner_user_id:  system_user_id
 		engine:         engine
 		location:       canonical
 		default_branch: branch
@@ -409,7 +434,9 @@ fn read_registry_databases(mut db storage.PersistentDatabase) ![]Database {
 	mut entries := []Database{}
 	for item in rows {
 		entry := database_from_row(item.data)!
-		entries << Database{ ...entry, name: names[entry.id] }
+		if !entry.is_system {
+			entries << Database{ ...entry, name: names[entry.id] }
+		}
 	}
 	entries.sort(a.created_at < b.created_at)
 	return entries

@@ -72,11 +72,15 @@ date_literal:
   DATE date_string { $$.v = new_date_value(($2.v as Value).string_value())! }
 
 time_literal:
-  TIME time_string { $$.v = new_time_value(($2.v as Value).string_value())! }
+  TIME time_string { $$.v = new_sql_time_literal(($2.v as Value).string_value())! }
+| TIMETZ time_string { $$.v = new_timetz_value(($2.v as Value).string_value())! }
 
 timestamp_literal:
   TIMESTAMP timestamp_string {
     $$.v = new_timestamp_value(($2.v as Value).string_value())!
+  }
+| TIMESTAMPTZ timestamp_string {
+    $$.v = new_timestamptz_value(($2.v as Value).string_value())!
   }
 
 date_string:

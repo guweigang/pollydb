@@ -19,6 +19,22 @@ fn (backend PollyBackend) lookup_view(name vsql.Identifier) ?vsql.ViewDefinition
 }
 
 fn (mut backend PollyBackend) create_view(definition vsql.ViewDefinition) ! {
+	backend.tx.stage_sql_view(backend.storage_view(definition)!)!
+}
+
+fn (mut backend PollyBackend) replace_view(definition vsql.ViewDefinition) ! {
+	backend.tx.stage_replace_sql_view(backend.storage_view(definition)!)!
+}
+
+fn (mut backend PollyBackend) view_dependents(name vsql.Identifier) []vsql.Identifier {
+	return backend.tx.sql_view_dependents(name.schema_name, name.entity_name).map(vsql.Identifier{
+		catalog_name: name.catalog_name
+		schema_name:  it.schema
+		entity_name:  it.name
+	})
+}
+
+fn (backend PollyBackend) storage_view(definition vsql.ViewDefinition) !storage.SQLView {
 	mut table_names := []string{}
 	mut view_keys := []string{}
 	for reference in definition.references {
@@ -29,7 +45,7 @@ fn (mut backend PollyBackend) create_view(definition vsql.ViewDefinition) ! {
 			table_names << spec.name()
 		}
 	}
-	backend.tx.stage_sql_view(storage.SQLView{
+	return storage.SQLView{
 		schema:            definition.name.schema_name
 		name:              definition.name.entity_name
 		definition_schema: definition.definition_schema
@@ -38,7 +54,7 @@ fn (mut backend PollyBackend) create_view(definition vsql.ViewDefinition) ! {
 		projection_ids:    definition.projection_ids
 		table_names:       table_names
 		view_keys:         view_keys
-	})!
+	}
 }
 
 fn (mut backend PollyBackend) drop_view(name vsql.Identifier, cascade bool) ! {

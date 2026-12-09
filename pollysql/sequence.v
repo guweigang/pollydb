@@ -8,6 +8,7 @@ fn storage_sequence(sequence vsql.Sequence) storage.SQLSequence {
 		schema:        sequence.name.schema_name
 		name:          sequence.name.entity_name
 		current_value: sequence.current_value
+		start_value:   sequence.start_value
 		pending:       sequence.pending
 		increment_by:  sequence.increment_by
 		cycle:         sequence.cycle
@@ -26,6 +27,7 @@ fn sql_sequence(sequence storage.SQLSequence) vsql.Sequence {
 			entity_name:  sequence.name
 		}
 		current_value: sequence.current_value
+		start_value:   sequence.start_value
 		pending:       sequence.pending
 		increment_by:  sequence.increment_by
 		cycle:         sequence.cycle
@@ -37,6 +39,9 @@ fn sql_sequence(sequence storage.SQLSequence) vsql.Sequence {
 }
 
 fn (backend PollyBackend) sequences(schema string) ![]vsql.Sequence {
+	if snapshot := backend.shared_snapshot {
+		return snapshot.sequences.filter(it.name.schema_name == schema)
+	}
 	if !backend.active {
 		if mut database := backend.local {
 			return database.begin(backend.branch)!.sql_sequences()!.filter(it.schema == schema).map(sql_sequence(it))
@@ -89,6 +94,12 @@ fn (mut backend PollyBackend) drop_sequence(name vsql.Identifier) ! {
 }
 
 fn (mut backend PollyBackend) next_sequence_value(name vsql.Identifier) !i64 {
+	backend.connection.authorize_access(vsql.SqlAccess{ level: .writer, head: .direct, operation: 'sequence_next' })!
+
+	if backend.branch_change != none {
+		return branch_transaction_error()
+	}
+	backend.sequence_used = true
 	if name.schema_name !in backend.schema_names()! {
 		return error_with_code('invalid schema name: ${name.schema_name}', vsql.sqlstate_to_int('3F000'))
 	}

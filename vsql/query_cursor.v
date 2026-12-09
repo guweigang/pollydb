@@ -96,6 +96,7 @@ fn (mut p PreparedStmt) open_query_cursor(params map[string]Value) !&QueryCursor
 	mut catalog := p.c.catalog()
 	stmt := p.stmt
 	if stmt is QueryExpression && !p.explain {
+		p.c.authorize_access(SqlAccess{ operation: 'query' })!
 		if mut backend := catalog.backend {
 			if catalog.backend_state == .aborted {
 				return sqlstate_25p02()

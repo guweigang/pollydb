@@ -3,6 +3,7 @@ module pollysql
 import encoding.hex
 import os
 import os.filelock
+import crypto.rand
 import storage
 import sync
 import time
@@ -12,25 +13,69 @@ const sql_io_mutex = sync.new_mutex()
 
 @[heap]
 struct PollyBackend {
-	root_dir       string
-	default_branch string
-	branch         string
-	local          ?&storage.MemoryDatabase
+	root_dir              string
+	managed_authorization bool
+	actor                 string
+	default_branch        string
+	local                 ?&storage.MemoryDatabase
 mut:
-	db           storage.PersistentDatabase
-	tx           storage.TransactionSession
-	read_session storage.DatabaseSession
-	active       bool
-	read_only    bool
-	read_head    string
+	connection     &vsql.Connection = unsafe { nil }
+	branch         string
+	db             storage.PersistentDatabase
+	tx             storage.TransactionSession
+	read_session   storage.DatabaseSession
+	shared_snapshot ?&PollyReadSnapshot
+	active         bool
+	read_only      bool
+	read_head      string
+	branch_change  ?vsql.BranchChange
+	sequence_used  bool
+	commit_message ?string
+	savepoints []PollySavepoint
+}
+
+struct PollySavepoint {
+	tx storage.TransactionSession
+	branch_change ?vsql.BranchChange
+	commit_message ?string
+}
+
+fn (mut backend PollyBackend) create_savepoint() {
+	backend.savepoints << PollySavepoint{
+		tx: backend.tx.snapshot_for_savepoint()
+		branch_change: backend.branch_change
+		commit_message: backend.commit_message
+	}
+}
+
+fn (mut backend PollyBackend) restore_savepoint(index int) {
+	point := backend.savepoints[index]
+	backend.tx = point.tx.snapshot_for_savepoint()
+	backend.branch_change = point.branch_change
+	backend.commit_message = point.commit_message
+	backend.discard_savepoints(index + 1)
+}
+
+fn (mut backend PollyBackend) discard_savepoints(index int) {
+	backend.savepoints = backend.savepoints[..index].clone()
 }
 
 // open runs vsql against typed tables in an existing PollyDB branch.
 pub fn open(root_dir string, default_branch string, branch string) !&vsql.Connection {
-	backend := &PollyBackend{
-		root_dir:       os.real_path(root_dir)
-		default_branch: default_branch
-		branch:         branch
+	return open_repository(root_dir, default_branch, branch, '', false)
+}
+
+pub fn open_managed(root_dir string, default_branch string, branch string, actor string) !&vsql.Connection {
+	return open_repository(root_dir, default_branch, branch, actor, true)
+}
+
+fn open_repository(root_dir string, default_branch string, branch string, actor string, managed_authorization bool) !&vsql.Connection {
+	mut backend := &PollyBackend{
+		root_dir:              os.real_path(root_dir)
+		actor:                 actor
+		managed_authorization: managed_authorization
+		default_branch:        default_branch
+		branch:                branch
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
@@ -41,7 +86,7 @@ pub fn open(root_dir string, default_branch string, branch string) !&vsql.Connec
 		db.close_without_checkpoint()
 	}
 	db.branch(branch)!
-	return open_sql_backend(backend)
+	return open_sql_backend(mut backend)
 }
 
 fn (backend PollyBackend) acquire_storage() !filelock.FileLock {
@@ -114,12 +159,22 @@ fn (mut backend PollyBackend) rollback() {
 		backend.active = false
 		backend.read_only = false
 		backend.read_head = ''
+		backend.branch_change = none
+		backend.sequence_used = false
+		backend.commit_message = none
+		backend.savepoints.clear()
 		backend.tx = storage.TransactionSession{}
 		backend.read_session = storage.DatabaseSession{}
+		backend.shared_snapshot = none
 	}
 }
 
 fn (mut backend PollyBackend) commit() ! {
+	if change := backend.branch_change {
+		backend.publish_branch_change(change)!
+		backend.rollback()
+		return
+	}
 	if !backend.tx.has_changes() {
 		backend.rollback()
 		return
@@ -138,8 +193,8 @@ fn (mut backend PollyBackend) commit() ! {
 		current.close_without_checkpoint()
 	}
 	backend.tx.commit(mut current, storage.CommitMeta{
-		author:    'sql'
-		message:   'SQL transaction'
+		author:    if backend.actor == '' { 'sql' } else { backend.actor }
+		message:   backend.commit_message or { 'SQL transaction' }
 		timestamp: time.now().unix()
 	})!
 	backend.rollback()
@@ -228,6 +283,10 @@ fn sql_table_name(spec storage.TypedTableSpec, public_names []string) vsql.Ident
 
 fn sql_tables(catalog TypedCatalog) ![]vsql.Table {
 	specs, public_names := sql_table_specs(catalog)!
+	return sql_tables_from_specs(specs, public_names)
+}
+
+fn sql_tables_from_specs(specs []storage.TypedTableSpec, public_names []string) []vsql.Table {
 	mut tables := []vsql.Table{cap: specs.len}
 	for spec in specs {
 		name := sql_table_name(spec, public_names)
@@ -249,6 +308,7 @@ fn sql_tables(catalog TypedCatalog) ![]vsql.Table {
 			name:        name
 			columns:     columns
 			primary_key: spec.table.primary_key.map(by_native[it])
+			primary_key_name: spec.table.sql_primary_constraint_name()
 		}
 	}
 	return tables
@@ -354,6 +414,14 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 			write_set.put_with_changed_columns(name, old_key, row, changed)
 			if return_rows {
 				returned << vsql.BackendRow{ key: old_key }
+			}
+			continue
+		}
+		if spec.table.primary_key.len == 0 {
+			key := rand.bytes(16)!
+			write_set.put(name, key, row)
+			if return_rows {
+				returned << vsql.BackendRow{ key: key }
 			}
 			continue
 		}
@@ -536,7 +604,7 @@ fn (mut backend PollyBackend) create_table(table vsql.Table) ! {
 		default_value := table.column_defaults[col.name.sub_entity_name] or { vsql.ColumnDefault{} }
 		columns << backend.native_column_default(column, default_value)!
 	}
-	def := storage.TableDef.new(native_name, columns, table.primary_key)!
+	def := storage.TableDef.new_sql(native_name, columns, table.primary_key)!
 	backend.tx.stage_sql_table(storage.TypedTableSpec.new(def, [])!, table.name.schema_name,
 		table.name.entity_name)!
 	if table.constraints.len > 0 {
@@ -588,4 +656,8 @@ fn (mut backend PollyBackend) drop_table(table vsql.Table) ! {
 		}
 		return error_with_code('2BP01: ${err.msg()}', vsql.sqlstate_to_int('2BP01'))
 	}
+}
+
+fn (mut backend PollyBackend) mark_pg_table_load(table vsql.Table) ! {
+	backend.tx.mark_sql_table_load(backend.spec(table)!.name())
 }

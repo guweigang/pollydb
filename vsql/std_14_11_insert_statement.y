@@ -27,11 +27,34 @@ insert_columns_and_source:
   }
 
 insert_query_source:
-  query_specification query_expression_suffix {
+  insert_query_body query_expression_suffix {
     $$.v = QueryExpression{
       ...($2.v as QueryExpression)
-      body: SimpleTable($1.v as QuerySpecification)
+      body: $1.v as SimpleTable
     }
+  }
+| WITH common_table_expression_list query_expression_body query_expression_suffix {
+    $$.v = QueryExpression{
+      ...($4.v as QueryExpression)
+      body: $3.v as SimpleTable
+      common: $2.v as []CommonTableExpression
+    }
+  }
+
+// Keep bare INSERT ... VALUES on the contextually typed path for DEFAULT and NULL.
+insert_query_body:
+  insert_query_term { $$.v = $1.v as SimpleTable }
+| insert_query_body UNION set_quantifier query_term {
+    $$.v = set_query($1.v as SimpleTable, $4.v as SimpleTable, .union_rows, $3.v as bool)
+  }
+| insert_query_body EXCEPT set_quantifier query_term {
+    $$.v = set_query($1.v as SimpleTable, $4.v as SimpleTable, .except, $3.v as bool)
+  }
+
+insert_query_term:
+  select_query_primary { $$.v = $1.v as SimpleTable }
+| insert_query_term INTERSECT set_quantifier query_primary {
+    $$.v = set_query($1.v as SimpleTable, $4.v as SimpleTable, .intersect, $3.v as bool)
   }
 
 from_constructor:

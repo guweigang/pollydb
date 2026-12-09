@@ -10,12 +10,15 @@ pub:
 	columns           []string
 	projection_ids    []string
 	references        []Identifier
+	builtin           bool
+	wire_types        map[string]int
 }
 
 struct CreateViewStatement {
 	name    Identifier
 	query   QueryExpression
 	columns []Identifier
+	replace bool
 mut:
 	source string
 }
@@ -23,6 +26,12 @@ mut:
 struct DropViewStatement {
 	name    Identifier
 	cascade bool
+}
+
+@[heap]
+struct ViewDependencies {
+mut:
+	references []Identifier
 }
 
 // Keep the query text from the input, including quoted identifiers and string
@@ -56,15 +65,23 @@ fn (stmt CreateViewStatement) execute(mut conn Connection, elapsed_parse time.Du
 		if _ := catalog.lookup_table(name) {
 			return sqlstate_42p07(name.str())
 		}
-		if _ := backend.lookup_view(name) {
-			return sqlstate_42p07(name.str())
+		existing := catalog.lookup_view(name)
+		if previous := existing {
+			if !stmt.replace {
+				return sqlstate_42p07(name.str())
+			}
+			if previous.builtin {
+				return error_with_code('system view is read-only: ${name}', sqlstate_to_int('0A000'))
+			}
 		}
 
 		params := map[string]Value{}
 		original := *conn
+		mut dependencies := &ViewDependencies{}
 		mut scoped := &Connection{
 			...original
 			strict_column_scope: true
+			view_dependencies: dependencies
 		}
 		mut plan := create_query_expression_plan(stmt.query, params, mut scoped, Correlation{})!
 		plan.validate_view_query()!
@@ -79,25 +96,77 @@ fn (stmt CreateViewStatement) execute(mut conn Connection, elapsed_parse time.Du
 			return sqlstate_42601('view column list does not match the query output')
 		}
 		validate_view_output_names(columns)!
-		mut references := []Identifier{}
-		collect_view_query_references(stmt.query, conn, mut references)!
-		backend.create_view(ViewDefinition{
+		collect_view_query_references(stmt.query, conn, mut dependencies.references)!
+		definition := ViewDefinition{
 			name:              name
 			definition_schema: conn.current_schema
 			query:             stmt.source
 			columns:           columns
 			projection_ids:    plan.columns().map(it.name.id())
-			references:        references
-		})!
+			references:        dependencies.references
+		}
+		if previous := existing {
+			old_plan := create_view_plan(previous, params, mut conn)!
+			validate_replacement_columns(previous.columns, old_plan.table.columns, columns,
+				plan.columns())!
+			if columns.len > previous.columns.len {
+				validate_dependent_views(definition, backend.view_dependents(name), mut conn)!
+			}
+			backend.replace_view(definition)!
+		} else {
+			backend.create_view(definition)!
+		}
 		return new_result_msg('CREATE VIEW 1', elapsed_parse, timer.elapsed())
 	}
 	return error_with_code('view DDL requires an external storage backend', sqlstate_to_int('0A000'))
+}
+
+fn validate_dependent_views(definition ViewDefinition, dependents []Identifier, mut conn Connection) ! {
+	if dependents.len == 0 {
+		return
+	}
+	original := *conn
+	catalog := *conn.catalog()
+	// Replan against the candidate definition before modifying the transaction catalog.
+	mut overlay := &CatalogConnection{...catalog, builtin_views: catalog.builtin_views.clone()}
+	overlay.builtin_views[definition.name.storage_id()] = definition
+	mut scoped := &Connection{...original, catalogs: original.catalogs.clone()}
+	scoped.catalogs[definition.name.catalog_name] = overlay
+	for name in dependents {
+		view := overlay.lookup_view(name) or { return sqlstate_42p01('view', name.str()) }
+		replanned := create_view_plan(view, map[string]Value{}, mut scoped) or {
+			return error_with_code('replacement would invalidate dependent view ${name}: ${err.msg()}',
+				sqlstate_to_int('2BP01'))
+		}
+		existing := create_view_plan(view, map[string]Value{}, mut conn)!
+		validate_replacement_columns(view.columns, existing.table.columns, view.columns,
+			replanned.table.columns)!
+	}
+}
+
+fn validate_replacement_columns(old_names []string, old_columns []Column, names []string, columns []Column) ! {
+	if names.len < old_names.len {
+		return error_with_code('cannot drop columns from a view', sqlstate_to_int('42P16'))
+	}
+	for i, name in old_names {
+		if names[i] != name {
+			return error_with_code('cannot change name of view column ${name}', sqlstate_to_int('42P16'))
+		}
+		before, after := old_columns[i].typ, columns[i].typ
+		if before.typ != after.typ || before.size != after.size || before.scale != after.scale
+			|| before.pg_oid != after.pg_oid {
+			return error_with_code('cannot change data type of view column ${name}', sqlstate_to_int('42P16'))
+		}
+	}
 }
 
 fn (stmt DropViewStatement) execute(mut conn Connection, elapsed_parse time.Duration) !Result {
 	timer := start_timer()
 	name := conn.resolve_schema_identifier(stmt.name)!
 	mut catalog := conn.catalog()
+	if name.storage_id() in catalog.builtin_views {
+		return error_with_code('system view is read-only: ${name}', sqlstate_to_int('0A000'))
+	}
 	if mut backend := catalog.backend {
 		backend.drop_view(name, stmt.cascade)!
 		return new_result_msg('DROP VIEW 1', elapsed_parse, timer.elapsed())
@@ -126,7 +195,16 @@ fn collect_view_query_scope(query QueryExpression, conn &Connection, visible map
 		common[table.name.sub_entity_name] = true
 	}
 	if query.body is QuerySpecification {
-		collect_view_table_references(*query.body.table_expression.from_clause, conn, common, mut references)!
+		if from_clause := query.body.table_expression.from_clause {
+			collect_view_table_references(*from_clause, conn, common, mut references)!
+		}
+	}
+	if query.body is SetQuery {
+		collect_view_query_scope(QueryExpression{body: *query.body.left}, conn, common, mut references)!
+		collect_view_query_scope(QueryExpression{body: *query.body.right}, conn, common, mut references)!
+	}
+	if query.body is ParenthesizedQuery {
+		collect_view_query_scope(*query.body.query, conn, common, mut references)!
 	}
 }
 
@@ -169,7 +247,9 @@ fn collect_view_table_references(table TableReference, conn &Connection, common 
 						specification := primary as ValueSpecification
 						literal := match specification {
 							Value { specification }
-							else { return sqlstate_42601('view table function source must be a string literal') }
+							else {
+								return sqlstate_42601('view table function source must be a string literal')
+							}
 						}
 						if !literal.typ.uses_string() {
 							return sqlstate_42601('view table function source must be a string literal')
@@ -189,11 +269,42 @@ fn collect_view_table_references(table TableReference, conn &Connection, common 
 	}
 }
 
+// register_builtin_view installs a read-only view in this connection's catalog.
+pub fn (mut conn Connection) register_builtin_view(view_name string, query string, wire_types map[string]int) ! {
+	name := conn.resolve_schema_identifier(new_table_identifier(view_name)!)!
+	mut catalog := conn.catalogs[name.catalog_name] or { return sqlstate_3d000(name.catalog_name) }
+	catalog.virtual_tables.delete(name.storage_id())
+	catalog.builtin_views[name.storage_id()] = ViewDefinition{
+		name:              name
+		definition_schema: name.schema_name
+		query:             query
+		builtin:           true
+		wire_types:        wire_types
+	}
+}
+
 fn (catalog CatalogConnection) lookup_view(name Identifier) ?ViewDefinition {
+	if view := catalog.builtin_views[name.storage_id()] {
+		return view
+	}
 	if backend := catalog.backend {
 		return backend.lookup_view(name)
 	}
 	return none
+}
+
+// catalog_view_definition reads the saved view from the active catalog.
+pub fn (catalog CatalogConnection) catalog_view_definition(name Identifier) ?ViewDefinition {
+	return catalog.lookup_view(name)
+}
+
+// describe_catalog_view resolves output columns against the caller's active
+// catalog snapshot. It plans the stored definition without executing it.
+pub fn (mut conn Connection) describe_catalog_view(name Identifier) ![]Column {
+	catalog := conn.catalog()
+	view := catalog.lookup_view(name) or { return sqlstate_42p01('view', name.str()) }
+	plan := create_view_plan(view, map[string]Value{}, mut conn)!
+	return []Column(plan.table.columns)
 }
 
 fn create_view_plan(view ViewDefinition, params map[string]Value, mut conn Connection) !RelationPlan {
@@ -208,6 +319,7 @@ fn create_view_plan(view ViewDefinition, params map[string]Value, mut conn Conne
 		...original
 		current_schema:      view.definition_schema
 		view_expansion:      expansion
+		builtin_view_scope:  view.builtin
 		common_tables:       map[string]BoundCommonTable{}
 		strict_column_scope: true
 	}
@@ -219,18 +331,24 @@ fn create_view_plan(view ViewDefinition, params map[string]Value, mut conn Conne
 	mut subplan := create_query_expression_plan(query, map[string]Value{}, mut scoped, Correlation{})!
 	bind_view_projection(view, mut subplan)!
 	source := subplan.columns()
-	if source.len != view.columns.len {
+	if !view.builtin && source.len != view.columns.len {
 		return sqlstate_42601('view query output changed: ${view.name}')
 	}
 
 	mut columns := []Column{cap: source.len}
 	for i, column in source {
+		label := if view.builtin { column.name.sub_entity_name } else { view.columns[i] }
+		typ := if oid := view.wire_types[label.to_lower()] {
+			Type{ ...column.typ, pg_oid: oid, pg_catalog_label: true }
+		} else {
+			column.typ
+		}
 		columns << Column{
 			name:     Identifier{
 				...view.name
-				sub_entity_name: view.columns[i]
+				sub_entity_name: label
 			}
-			typ:      column.typ
+			typ:      typ
 			not_null: column.not_null
 		}
 	}
@@ -260,7 +378,14 @@ fn bind_view_projection(view ViewDefinition, mut plan Plan) ! {
 	if view.projection_ids.len == 0 || ids == view.projection_ids {
 		return
 	}
-	last := plan.operations.last()
+	mut index := plan.operations.len - 1
+	for index >= 0 && (plan.operations[index] is OrderOperation || plan.operations[index] is LimitOperation) {
+		index--
+	}
+	if index < 0 {
+		return sqlstate_42601('view query output changed: ${view.name}')
+	}
+	last := plan.operations[index]
 	if last !is ExprOperation {
 		return sqlstate_42601('view query output changed: ${view.name}')
 	}
@@ -274,10 +399,18 @@ fn bind_view_projection(view ViewDefinition, mut plan Plan) ! {
 		expressions << last.exprs[position]
 		projected << columns[position]
 	}
-	plan.operations[plan.operations.len - 1] = ExprOperation{
+	plan.operations[index] = ExprOperation{
 		...last
 		exprs:   expressions
 		columns: projected
+	}
+	for i in index + 1 .. plan.operations.len {
+		operation := plan.operations[i]
+		match operation {
+			OrderOperation { plan.operations[i] = &OrderOperation{...operation, columns: projected} }
+			LimitOperation { plan.operations[i] = &LimitOperation{...operation, columns: projected} }
+			else {}
+		}
 	}
 }
 
@@ -293,17 +426,23 @@ fn (plan Plan) validate_view_query() ! {
 				_ = operation.condition.compile(mut compiler)!
 			}
 			JoinOperation {
-				mut compiler := Compiler{ conn: operation.conn, params: operation.params, tables: operation.tables }
-				_ = operation.specification.compile(mut compiler)!
+				if condition := operation.specification {
+					mut compiler := Compiler{ conn: operation.conn, params: operation.params, tables: operation.tables }
+					_ = condition.compile(mut compiler)!
+				}
 			}
 			OrderOperation {
 				mut compiler := Compiler{ conn: operation.conn, params: operation.params, tables: operation.tables }
 				for spec in operation.order {
-					_ = spec.expr.compile(mut compiler)!
+					_ = spec.key_expr().compile(mut compiler)!
 				}
 			}
 			ExprOperation {
 				_ = operation.compile_projections()!
+			}
+			SetOperation {
+				operation.left.validate_view_query()!
+				operation.right.validate_view_query()!
 			}
 			else {}
 		}

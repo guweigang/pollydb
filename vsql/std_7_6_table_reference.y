@@ -21,6 +21,10 @@ qualified_join:
       $5.v as BooleanValueExpression
     }
   }
+| table_reference CROSS JOIN table_factor {
+    $$.v = QualifiedJoin{left_table: ast_ref($1.v as TableReference), join_type: 'CROSS',
+      right_table: ast_ref(TableReference($4.v as TablePrimary))}
+  }
 
 table_factor:
   table_primary { $$.v = $1.v as TablePrimary }
@@ -60,6 +64,39 @@ polly_table_invocation:
   POLLY_FTS left_paren value_expression comma value_expression comma value_expression comma value_expression right_paren {
     $$.v = RoutineInvocation{'POLLY_FTS', [$3.v as ValueExpression, $5.v as ValueExpression,
       $7.v as ValueExpression, $9.v as ValueExpression]}
+  }
+| POLLY_BRANCHES left_paren right_paren {
+    $$.v = RoutineInvocation{'POLLY_BRANCHES', []ValueExpression{}}
+  }
+| POLLY_MERGE_PREVIEW left_paren value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_MERGE_PREVIEW', [$3.v as ValueExpression, $5.v as ValueExpression]}
+  }
+| POLLY_MERGE_CONFLICTS left_paren value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_MERGE_CONFLICTS', [$3.v as ValueExpression, $5.v as ValueExpression]}
+  }
+| POLLY_TAGS left_paren right_paren {
+    $$.v = RoutineInvocation{'POLLY_TAGS', []ValueExpression{}}
+  }
+| POLLY_REMOTES left_paren right_paren {
+    $$.v = RoutineInvocation{'POLLY_REMOTES', []ValueExpression{}}
+  }
+| POLLY_REPOSITORY_STATUS left_paren right_paren {
+    $$.v = RoutineInvocation{'POLLY_REPOSITORY_STATUS', []ValueExpression{}}
+  }
+| POLLY_REPOSITORY_CATALOG left_paren right_paren {
+    $$.v = RoutineInvocation{'POLLY_REPOSITORY_CATALOG', []ValueExpression{}}
+  }
+| POLLY_GRANTS left_paren value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_GRANTS', [$3.v as ValueExpression]}
+  }
+| POLLY_TOKENS left_paren right_paren {
+    $$.v = RoutineInvocation{'POLLY_TOKENS', []ValueExpression{}}
+  }
+| POLLY_AUDIT_LOG left_paren value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_AUDIT_LOG', [$3.v as ValueExpression, $5.v as ValueExpression]}
+  }
+| POLLY_COMMIT left_paren value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_COMMIT', [$3.v as ValueExpression]}
   }
 | POLLY_LOG left_paren value_expression comma value_expression right_paren {
     $$.v = RoutineInvocation{'POLLY_LOG', [$3.v as ValueExpression, $5.v as ValueExpression]}

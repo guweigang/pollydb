@@ -100,8 +100,10 @@ fn temporal_sql_type(column ColumnDef) vsql.Type {
 fn sql_value_from_temporal_text(value string, kind SqlTemporalKind) !vsql.Value {
 	return match kind {
 		.date { vsql.new_date_value(value) }
-		.time, .time_with_time_zone { vsql.new_time_value(value) }
-		.timestamp, .timestamp_with_time_zone { vsql.new_timestamp_value(value) }
+		.time { vsql.new_time_value(value) }
+		.time_with_time_zone { vsql.new_timetz_value(value) }
+		.timestamp { vsql.new_timestamp_value(value) }
+		.timestamp_with_time_zone { vsql.new_timestamptz_value(value) }
 		.none { error('missing date or time type') }
 	}
 }

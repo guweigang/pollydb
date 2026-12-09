@@ -11,10 +11,10 @@ struct Func {
 }
 
 fn register_builtin_funcs(mut conn Connection) ! {
-	double_precision := Type{SQLType.is_double_precision, 0, 0, false}
-	integer := Type{SQLType.is_integer, 0, 0, false}
-	varchar := Type{SQLType.is_varchar, 0, 0, false}
-	numeric := Type{SQLType.is_numeric, 0, 0, false}
+	double_precision := Type{typ: SQLType.is_double_precision, size: 0, scale: 0, not_null: false}
+	integer := Type{typ: SQLType.is_integer, size: 0, scale: 0, not_null: false}
+	varchar := Type{typ: SQLType.is_varchar, size: 0, scale: 0, not_null: false}
+	numeric := Type{typ: SQLType.is_numeric, size: 0, scale: 0, not_null: false}
 
 	// Scalar functions.
 	conn.register_func(Func{'ABS', [double_precision], false, func_abs, double_precision})!

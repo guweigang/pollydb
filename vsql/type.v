@@ -17,6 +17,9 @@ pub mut:
 	scale i16
 	// Is NOT NULL?
 	not_null bool
+	// Optional PostgreSQL wire type when the SQL storage type has multiple representations.
+	pg_oid           int
+	pg_catalog_label bool
 }
 
 // Represents the fundamental SQL type.
@@ -145,10 +148,10 @@ fn most_specific_type(t1 Type, t2 Type) !Type {
 		// cast (like an integer) will get the correct size.
 
 		if t1_supertype > t2_supertype {
-			return Type{t1.typ, 0, 0, false}
+			return Type{typ: t1.typ, size: 0, scale: 0, not_null: false}
 		}
 
-		return Type{t2.typ, 0, 0, false}
+		return Type{typ: t2.typ, size: 0, scale: 0, not_null: false}
 	}
 
 	// TODO(elliotchance): Is this the correct SQLSTATE?
@@ -177,49 +180,49 @@ fn new_type(name string, size int, scale i16) Type {
 
 	return match name_without_size {
 		'BIGINT' {
-			Type{.is_bigint, size, scale, false}
+			Type{typ: .is_bigint, size: size, scale: scale, not_null: false}
 		}
 		'BOOLEAN' {
-			Type{.is_boolean, size, scale, false}
+			Type{typ: .is_boolean, size: size, scale: scale, not_null: false}
 		}
 		'CHARACTER VARYING', 'CHAR VARYING', 'VARCHAR' {
-			Type{.is_varchar, size, scale, false}
+			Type{typ: .is_varchar, size: size, scale: scale, not_null: false}
 		}
 		'CHARACTER', 'CHAR' {
-			Type{.is_character, size, scale, false}
+			Type{typ: .is_character, size: size, scale: scale, not_null: false}
 		}
 		'DOUBLE PRECISION', 'FLOAT' {
-			Type{.is_double_precision, size, scale, false}
+			Type{typ: .is_double_precision, size: size, scale: scale, not_null: false}
 		}
 		'REAL' {
-			Type{.is_real, size, scale, false}
+			Type{typ: .is_real, size: size, scale: scale, not_null: false}
 		}
 		'INT', 'INTEGER' {
-			Type{.is_integer, size, scale, false}
+			Type{typ: .is_integer, size: size, scale: scale, not_null: false}
 		}
 		'SMALLINT' {
-			Type{.is_smallint, size, scale, false}
+			Type{typ: .is_smallint, size: size, scale: scale, not_null: false}
 		}
 		'DATE' {
-			Type{.is_date, size, scale, false}
+			Type{typ: .is_date, size: size, scale: scale, not_null: false}
 		}
 		'TIME', 'TIME WITHOUT TIME ZONE' {
-			Type{.is_time_without_time_zone, size, scale, false}
+			Type{typ: .is_time_without_time_zone, size: size, scale: scale, not_null: false}
 		}
 		'TIME WITH TIME ZONE' {
-			Type{.is_time_with_time_zone, size, scale, false}
+			Type{typ: .is_time_with_time_zone, size: size, scale: scale, not_null: false}
 		}
 		'TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE' {
-			Type{.is_timestamp_without_time_zone, size, scale, false}
+			Type{typ: .is_timestamp_without_time_zone, size: size, scale: scale, not_null: false}
 		}
 		'TIMESTAMP WITH TIME ZONE' {
-			Type{.is_timestamp_with_time_zone, size, scale, false}
+			Type{typ: .is_timestamp_with_time_zone, size: size, scale: scale, not_null: false}
 		}
 		'DECIMAL' {
-			Type{.is_decimal, size, scale, false}
+			Type{typ: .is_decimal, size: size, scale: scale, not_null: false}
 		}
 		'NUMERIC' {
-			Type{.is_numeric, size, scale, false}
+			Type{typ: .is_numeric, size: size, scale: scale, not_null: false}
 		}
 		else {
 			panic(name_without_size)

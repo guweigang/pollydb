@@ -8,6 +8,7 @@ import time
 type Stmt = AlterSequenceGeneratorStatement
 	| AlterTableConstraintStatement
 	| AlterTableShapeStatement
+	| BranchStatement
 	| CommitStatement
 	| CreateDatabaseStatement
 	| CreateIndexStatement
@@ -22,6 +23,8 @@ type Stmt = AlterSequenceGeneratorStatement
 	| MergeStatement
 	| QueryExpression
 	| RollbackStatement
+	| SavepointStatement
+	| SecurityStatement
 	| SchemaDefinition
 	| SequenceGeneratorDefinition
 	| SetCatalogStatement
@@ -72,6 +75,18 @@ fn (mut p PreparedStmt) query_internal(params map[string]Value) !Result {
 	all_params := p.combined_params(params)
 	stmt := p.stmt
 	match stmt {
+		SecurityStatement {
+			if p.explain || p.c.pg_transaction_status() != `I` {
+				return error_with_code('authorization commands run as standalone SQL statements', sqlstate_to_int('25001'))
+			}
+			return stmt.execute(p.c, all_params, p.elapsed_parse)
+		}
+		BranchStatement {
+			if p.explain {
+				return sqlstate_42601('cannot EXPLAIN branch statements')
+			}
+			return stmt.execute(p.c, all_params, p.elapsed_parse)
+		}
 		CreateDatabaseStatement {
 			if p.explain {
 				return sqlstate_42601('cannot EXPLAIN CREATE DATABASE')
@@ -167,6 +182,9 @@ fn (mut p PreparedStmt) query_internal(params map[string]Value) !Result {
 			}
 
 			return stmt.execute(mut p.c, all_params, p.elapsed_parse)
+		}
+		SavepointStatement {
+			return error_with_code('savepoints require a PollyDB storage backend', sqlstate_to_int('0A000'))
 		}
 		SetCatalogStatement {
 			if p.explain {

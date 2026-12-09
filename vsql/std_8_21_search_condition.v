@@ -31,25 +31,19 @@ fn (o &WhereOperation) columns() Columns {
 }
 
 fn (mut o WhereOperation) execute(rows []Row) ![]Row {
+	if rows.len == 0 {
+		return rows
+	}
+	mut compiler := Compiler{conn: o.conn, params: o.params, tables: o.tables}
+	predicate := o.condition.compile(mut compiler)!
 	mut new_rows := []Row{}
-
 	for row in rows {
-		mut ok := eval_as_bool(mut o.conn, row, o.condition, o.params, o.tables)!
-		if ok {
+		if is_true_predicate(predicate.run(mut o.conn, row, o.params)!)! {
 			new_rows << row
 		}
 	}
 
 	return new_rows
-}
-
-fn eval_as_bool(mut conn Connection, data Row, e BooleanValueExpression, params map[string]Value, tables map[string]Table) !bool {
-	mut c := Compiler{
-		conn:   conn
-		params: params
-		tables: tables
-	}
-	return is_true_predicate(e.compile(mut c)!.run(mut conn, data, params)!)
 }
 
 fn is_true_predicate(v Value) !bool {

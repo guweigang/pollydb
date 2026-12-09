@@ -7,9 +7,26 @@ import time
 // Terminate the current SQL-transaction with commit.
 
 struct CommitStatement {
+	message ?BranchCommit
+}
+
+pub type CommitMessageHandler = fn (string) !
+
+pub fn (mut conn Connection) set_commit_message_handler(handler CommitMessageHandler) {
+	conn.commit_message_handler = handler
+}
+
+fn (stmt CommitStatement) apply_commit_message(conn &Connection, params map[string]Value) ! {
+	if message := stmt.message {
+		handler := conn.commit_message_handler or {
+			return error_with_code('COMMIT MESSAGE requires the pollytree engine', sqlstate_to_int('0A000'))
+		}
+		handler(message.text(params)!)!
+	}
 }
 
 fn (stmt CommitStatement) execute(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
+	stmt.apply_commit_message(conn, params)!
 	t := start_timer()
 	mut catalog := conn.catalog()
 

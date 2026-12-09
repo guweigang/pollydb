@@ -13,6 +13,8 @@ pub mut:
 	// current_value is the current value before it is incremented by
 	// "NEXT VALUE FOR".
 	current_value i64
+	// start_value is the configured start, independent of restart and advancement.
+	start_value ?i64
 	// increment_by is added for each next value and defaults to 1.
 	increment_by i64
 	// cycle allows the sequence to repeat once MAXVALUE is reached. By default it
@@ -54,7 +56,7 @@ pub fn (s Sequence) str() string {
 }
 
 fn (s Sequence) copy() Sequence {
-	return Sequence{s.tid, s.name, s.current_value, s.increment_by, s.cycle, s.has_min_value, s.min_value, s.has_max_value, s.max_value, s.pending}
+	return s
 }
 
 fn (s Sequence) reset() i64 {
@@ -87,7 +89,7 @@ fn (s Sequence) next() !Sequence {
 		next_value = s.reset()
 	}
 
-	return Sequence{s.tid, s.name, next_value, s.increment_by, s.cycle, s.has_min_value, s.min_value, s.has_max_value, s.max_value, false}
+	return Sequence{ ...s, current_value: next_value, pending: false }
 }
 
 fn (s Sequence) definition_bytes() []u8 {
@@ -121,5 +123,15 @@ fn new_sequence_from_bytes(definition_data []u8, value_data []u8, tid int) Seque
 	mut b2 := new_bytes(value_data)
 	current_value := b2.read_i64()
 
-	return Sequence{tid, sequence_name, current_value, increment_by, cycle, has_min_value, min_value, has_max_value, max_value, false}
+	return Sequence{
+		tid:           tid
+		name:          sequence_name
+		current_value: current_value
+		increment_by:  increment_by
+		cycle:         cycle
+		has_min_value: has_min_value
+		min_value:     min_value
+		has_max_value: has_max_value
+		max_value:     max_value
+	}
 }

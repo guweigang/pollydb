@@ -9,6 +9,13 @@ struct DerivedColumn {
 	as_clause Identifier // will be empty if not provided
 }
 
+fn untyped_null_column(name Identifier) DerivedColumn {
+	value := Value{typ: Type{typ: .is_varchar, pg_oid: 25}, is_null: true}
+	primary := ValueExpressionPrimary(NonparenthesizedValueExpressionPrimary(ValueSpecification(value)))
+	expr := ValueExpression(CommonValueExpression(CharacterValueExpression(CharacterPrimary(primary))))
+	return DerivedColumn{expr, name}
+}
+
 type SelectList = AsteriskExpr | QualifiedAsteriskExpr | []DerivedColumn
 
 type AsteriskExpr = bool
@@ -26,4 +33,5 @@ struct QuerySpecification {
 	table_expression TableExpression
 	offset           ?ValueExpression
 	fetch            ?ValueExpression
+	distinct         bool
 }
