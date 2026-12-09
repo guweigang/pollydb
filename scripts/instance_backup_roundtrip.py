@@ -136,9 +136,10 @@ def capture_while_commits_wait(cli, env, root, archive, pq, pg, pollyd):
 
 def verify(pq, pg, http, process, snapshot, audit, databases, roles):
     live, revoked, branches, history, tags, commit = snapshot
-    assert request(http, live) == 200
-    assert request(http, revoked) == 401
     with connect(pq, pg, process) as admin:
+        # pollyd binds HTTP before it starts handling PostgreSQL connections.
+        assert request(http, live) == 200
+        assert request(http, revoked) == 401
         assert admin.sql(DATABASES) == databases
         assert admin.sql(ROLES) == roles
         assert admin.sql("SELECT id FROM maintenance_check") == [(b"123",)]
