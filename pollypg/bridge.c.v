@@ -3,6 +3,7 @@ module pollypg
 import json2
 import net
 import strconv
+import sync
 import vsql
 
 $if windows {
@@ -116,19 +117,20 @@ struct PgwireServer {
 	authenticated ?PgAuthenticatedSessionFactory
 	verifier      ?PgPasswordVerifier
 	audit_failure ?PgAuthenticationFailure
+	request_gate  ?&sync.RwMutex
 mut:
 	sessions map[i64]&PgwireSession
 }
 
-fn serve_pgwire(mut listener net.TcpListener, open_session PgDatabaseSessionFactory, verbose bool) ! {
-	mut state := &PgwireServer{ open_session: open_session }
+fn serve_pgwire(mut listener net.TcpListener, open_session PgDatabaseSessionFactory, verbose bool, request_gate ?&sync.RwMutex) ! {
+	mut state := &PgwireServer{ open_session: open_session, request_gate: request_gate }
 	if C.polly_pgwire_serve(listener.sock.handle, state, pgwire_dispatch, verbose) != 0 {
 		return error('pgwire listener failed')
 	}
 }
 
-fn serve_pgwire_authenticated(mut listener net.TcpListener, open_session PgAuthenticatedSessionFactory, verifier PgPasswordVerifier, audit_failure PgAuthenticationFailure) ! {
-	mut state := &PgwireServer{ authenticated: open_session, verifier: verifier, audit_failure: audit_failure }
+fn serve_pgwire_authenticated(mut listener net.TcpListener, open_session PgAuthenticatedSessionFactory, verifier PgPasswordVerifier, audit_failure PgAuthenticationFailure, request_gate ?&sync.RwMutex) ! {
+	mut state := &PgwireServer{ request_gate: request_gate, authenticated: open_session, verifier: verifier, audit_failure: audit_failure }
 	if C.polly_pgwire_serve(listener.sock.handle, state, pgwire_dispatch, false) != 0 {
 		return error('pgwire listener failed')
 	}
@@ -136,7 +138,7 @@ fn serve_pgwire_authenticated(mut listener net.TcpListener, open_session PgAuthe
 
 fn pgwire_dispatch(context voidptr, bytes voidptr, size u64, output voidptr, emit PgwireEmit) {
 	mut state := unsafe { &PgwireServer(context) }
-	reply := state.dispatch(unsafe { (&u8(bytes)).vbytes(int(size)).bytestr() }) or {
+	reply := state.gated_dispatch(unsafe { (&u8(bytes)).vbytes(int(size)).bytestr() }) or {
 		code := err.code()
 		state_code := if code >= vsql.sqlstate_to_int('01000') && code <= vsql.sqlstate_to_int('ZZZZZ') {
 			vsql.sqlstate_from_int(code)
@@ -147,6 +149,15 @@ fn pgwire_dispatch(context voidptr, bytes voidptr, size u64, output voidptr, emi
 	}
 	encoded := json2.encode(reply)
 	emit(output, encoded.str, u64(encoded.len))
+}
+
+fn (mut server PgwireServer) gated_dispatch(message string) !PgwireReply {
+	if mut gate := server.request_gate {
+		gate.rlock()
+		defer { gate.runlock() }
+		return server.dispatch(message)
+	}
+	return server.dispatch(message)
 }
 
 fn (mut server PgwireServer) dispatch(message string) !PgwireReply {

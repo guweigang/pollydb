@@ -1,6 +1,7 @@
 module main
 
 import net
+import sync
 import os
 import pollyhub
 import pollymeta
@@ -368,10 +369,10 @@ fn hub_can_manage(state pollyhub.SecurityState, user pollyhub.User, database_id 
 	return true
 }
 
-fn serve_hub_pg(mut listener net.TcpListener, registry pollymeta.Registry, factory pollypg.PgAuthenticatedSessionFactory) ! {
+fn serve_hub_pg(mut listener net.TcpListener, registry pollymeta.Registry, factory pollypg.PgAuthenticatedSessionFactory, gates ...&sync.RwMutex) ! {
 	pollypg.serve_pg_authenticated(mut listener, factory, fn [registry] (name string) !string {
 		return hub_password_verifier(registry, name)
 	}, fn [registry] (name string) {
 		audit_hub(registry, name, '', '', 'login', 'pg', false)
-	})!
+	}, ...gates)!
 }

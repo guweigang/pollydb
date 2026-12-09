@@ -2,6 +2,7 @@
 module pollypg
 
 import net
+import sync
 import vsql
 
 pub type PgConnectionFactory = fn () !&vsql.Connection
@@ -92,14 +93,14 @@ pub fn serve_pg_databases(mut listener net.TcpListener, router PgDatabaseRouter,
 }
 
 // serve_pg_sessions resolves the requested database when each client connects.
-pub fn serve_pg_sessions(mut listener net.TcpListener, open_session PgDatabaseSessionFactory, verbose bool) ! {
+pub fn serve_pg_sessions(mut listener net.TcpListener, open_session PgDatabaseSessionFactory, verbose bool, gates ...&sync.RwMutex) ! {
 	println('PostgreSQL listening on ${listener.addr()!}')
-	serve_pgwire(mut listener, open_session, verbose)!
+	serve_pgwire(mut listener, open_session, verbose, if gates.len > 0 { ?&sync.RwMutex(gates[0]) } else { none })!
 }
 
-pub fn serve_pg_authenticated(mut listener net.TcpListener, open_session PgAuthenticatedSessionFactory, verifier PgPasswordVerifier, audit_failure PgAuthenticationFailure) ! {
+pub fn serve_pg_authenticated(mut listener net.TcpListener, open_session PgAuthenticatedSessionFactory, verifier PgPasswordVerifier, audit_failure PgAuthenticationFailure, gates ...&sync.RwMutex) ! {
 	println('PostgreSQL listening on ${listener.addr()!}')
-	serve_pgwire_authenticated(mut listener, open_session, verifier, audit_failure)!
+	serve_pgwire_authenticated(mut listener, open_session, verifier, audit_failure, if gates.len > 0 { ?&sync.RwMutex(gates[0]) } else { none })!
 }
 
 fn pg_simple_query(statement string) string {

@@ -205,6 +205,38 @@ Provision role passwords after restore before those roles can log in. The
 logical backup excludes password verifiers, HTTP tokens, Meta audit history,
 and PollyTree repository history.
 
+### Native instance backup
+
+In Meta mode, run the backup command locally as the operating-system user
+that runs the source `pollyd`. Supply the archive passphrase in
+`POLLY_BACKUP_PASSPHRASE` on both machines. Use a private Meta directory and
+restore parent directory accessible only to the service account.
+
+```sh
+POLLYTREE_META_DIR=/srv/polly/source-meta polly backup create instance.pollybackup
+polly backup restore instance.pollybackup --meta-dir /srv/polly/restored-meta
+POLLYTREE_META_DIR=/srv/polly/restored-meta pollyd --pg-port 5432 --http-addr 127.0.0.1:8080
+```
+
+The source daemon pauses PostgreSQL and HTTP operations during capture. It
+locks Meta and the registered storage publishers and takes one snapshot of
+the committed instance. Active transactions can continue after capture.
+Pause any out-of-daemon writes, such as direct filesystem maintenance, while
+the backup is running. The daemon stages the snapshot in its private Meta
+directory. The client encrypts the archive with AES-256-GCM and a passphrase
+key derived by PBKDF2-HMAC-SHA256.
+
+The archive contains Meta, the complete registered local PollyTree
+repositories, single-file databases, and the live memory databases. A restore
+validates the archive in a staging directory before publishing a new Meta
+directory. Registered paths are relocated and identities, OIDs, grants,
+audit events, branch policies, and commit IDs are preserved. Start the
+destination without running `auth-bootstrap`. Existing passwords and valid
+HTTP tokens work against the restored Meta. A token retains the expiry and
+revocation state it had at the snapshot. A memory snapshot is loaded on the
+first start of the destination; those databases are process-local again
+afterward. Supply listener settings and service configuration at deployment.
+
 The loopback listener does not verify credentials and runs without TLS.
 With `psql`, use `\dt` to list tables and `\d table_name` to show their
 columns, exact types, defaults, keys, and indexes. Use `\dn`, `\dv`, `\di`,

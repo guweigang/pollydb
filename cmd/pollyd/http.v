@@ -5,6 +5,7 @@ import net.http
 import net.urllib
 import pollymeta
 import storage
+import sync
 
 struct RepositoryEndpoint {
 	root_dir       string
@@ -12,6 +13,7 @@ struct RepositoryEndpoint {
 }
 
 struct RepositoryHttpHandler {
+	request_gate   ?&sync.RwMutex
 	root_dir       string
 	default_branch string
 	repositories   map[string]RepositoryEndpoint
@@ -22,6 +24,15 @@ struct RepositoryHttpHandler {
 }
 
 fn (handler RepositoryHttpHandler) handle(req http.Request) http.Response {
+	if mut gate := handler.request_gate {
+		gate.rlock()
+		defer { gate.runlock() }
+		return handler.dispatch(req)
+	}
+	return handler.dispatch(req)
+}
+
+fn (handler RepositoryHttpHandler) dispatch(req http.Request) http.Response {
 	if security := handler.security {
 		return handler.handle_secured(security, req)
 	}

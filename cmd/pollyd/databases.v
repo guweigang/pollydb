@@ -2,6 +2,7 @@ module main
 
 import net
 import os
+import sync
 import pollypg
 import pollymeta
 import pollysql
@@ -162,35 +163,47 @@ fn run_named_databases(options DaemonOptions, secured bool) ! {
 fn run_meta_databases(options DaemonOptions, secured bool) ! {
 	mut registry := pollymeta.open_default()!
 	mut daemon_guard := registry.lock_daemon()!
+	mut running := false
 	defer {
-		registry.close_daemon_memory() or {}
+		if running {
+			registry.close_daemon_memory() or {}
+		}
 		registry.unlock_daemon(mut daemon_guard)
 	}
-	registry.close_daemon_memory()!
 	mut catalog := new_daemon_catalog(registry)!
+	restored := restore_daemon_memory(mut catalog)!
+	if !restored {
+		registry.close_daemon_memory()!
+	}
+	gate := sync.new_rwmutex()
 	mut listener := pollypg.listen_pg(options.pg_port) or {
 		return error('PostgreSQL listen failed on 127.0.0.1:${options.pg_port}: ${err}')
 	}
 	defer {
 		listener.close() or {}
 	}
-	start_http(RepositoryHttpHandler{ registry: registry, security: if secured {
+	start_backup_service(mut catalog, gate)!
+	start_http(RepositoryHttpHandler{ request_gate: gate, registry: registry, security: if secured {
 		?pollymeta.Registry(registry)
 	} else {
 		none
 	} }, options.http_addr)!
+	if restored {
+		consume_daemon_memory(registry)!
+	}
+	running = true
 	if secured {
 		serve_hub_pg(mut listener, registry, fn [mut catalog, registry] (user_name string, database string) !pollypg.PgDatabaseSession {
 			state := registry.read_security()!
 			user := state.active_user(user_name) or { return hub_permission_error(err) }
 			return catalog.open_session_as(database, user)
-		})!
+		}, gate)!
 		return
 	}
 	open_session := fn [mut catalog] (name string) !pollypg.PgDatabaseSession {
 		return catalog.open_session(name)
 	}
-	pollypg.serve_pg_sessions(mut listener, open_session, false)!
+	pollypg.serve_pg_sessions(mut listener, open_session, false, gate)!
 }
 
 fn run_secure_single(options DaemonOptions, registry pollymeta.Registry, default_branch string, mut listener net.TcpListener, factory pollypg.PgConnectionFactory) ! {

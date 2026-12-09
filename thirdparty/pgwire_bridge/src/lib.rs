@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
 mod copy;
+mod instance_backup;
 mod numeric;
 mod password;
 mod temporal;

@@ -250,7 +250,7 @@ fn registered_database(mut db storage.PersistentDatabase, id string) !(Database,
 // Each process-local memory database gets its own identity.
 pub fn (registry Registry) register(engine string, location string, branch string, created bool) !Database {
 	canonical := if engine == 'memory' { '' } else { os.real_path(location) }
-	id := if engine == 'memory' {
+	mut id := if engine == 'memory' {
 		rand.uuid_v4()
 	} else {
 		sha256.hexhash('${engine}\x00${canonical}')
@@ -264,8 +264,19 @@ pub fn (registry Registry) register(engine string, location string, branch strin
 		db.close_without_checkpoint()
 	}
 	existing, found := registered_database(mut db, id)!
-	if found {
+	if found && existing.engine == engine && existing.location == canonical {
 		return existing
+	}
+	if engine != 'memory' {
+		// A restored database keeps its identity when moved to a new path.
+		for database in read_registry_databases(mut db)! {
+			if database.engine == engine && database.location == canonical {
+				return database
+			}
+		}
+		if found {
+			id = sha256.hexhash(rand.uuid_v4())
+		}
 	}
 	now := time.utc().unix_nano()
 	entry := Database{

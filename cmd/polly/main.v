@@ -697,6 +697,8 @@ fn (cli PollyDbCli) usage() string {
   polly init --engine file <path>
   polly init --engine memory [<sql>]
   polly meta [path|list|history <database_id>]
+  polly backup create <archive>
+  polly backup restore <archive> --meta-dir <new-directory>
   polly status [root_dir]
   polly log [root_dir] [branch]
   polly show [commit|branch]
@@ -1206,6 +1208,9 @@ fn (mut cli PollyDbCli) run() ! {
 		return
 	}
 	command := cli.args[0]
+	if command == 'backup' {
+		return cli.run_backup()
+	}
 	if command == 'sql' {
 		return cli.run_sql()
 	}

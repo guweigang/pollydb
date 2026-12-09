@@ -74,10 +74,10 @@ fn build_cli(target string, flags []string) ! {
 	suffix := if os.user_os() == 'windows' { '.exe' } else { '' }
 	output := os.join_path('build', target + suffix)
 	mut args := flags.clone()
-	if target == 'pollyd' {
+	if target in ['polly', 'pollyd'] {
 		build_pgwire()!
 	}
-	if target == 'pollyd' || os.user_os() == 'windows' {
+	if target in ['polly', 'pollyd'] || os.user_os() == 'windows' {
 		args = native_compiler_flags(flags)
 	}
 	args << ['-o', output, cli_sources[target]]
