@@ -1,5 +1,9 @@
 # SQL on PollyDB
 
+See [PollyHub authorization](authorization.md) for PostgreSQL login, HTTP tokens,
+and shared permissions. See [Meta and PostgreSQL catalogs](meta-catalog.md) for
+the registry schema and the `pg_database` and `pg_roles` fields.
+
 `polly sql [root_dir] [branch] <sql>` runs vsql against the typed table catalog
 and data on the selected PollyDB branch. Omit the SQL argument to read a script
 from standard input. The command returns each statement's result in execution
@@ -55,7 +59,8 @@ psql 'host=127.0.0.1 port=5432 user=polly dbname=archive sslmode=disable'
 ```
 
 `current_database()` and `CURRENT_CATALOG` report the selected name.
-`pg_catalog.pg_database` lists the databases visible when a session connects.
+`pg_catalog.pg_database` lists databases visible to the current session.
+`pg_catalog.pg_roles` lists PollyHub accounts and the reserved system role.
 An unknown name fails during startup with SQLSTATE `3D000`. Committed
 changes to durable databases are recorded in Meta when sessions close.
 
@@ -82,10 +87,156 @@ The single-database command forms remain available. Use `--pg-port` and
 
 The PostgreSQL listener uses Rust pgwire. It supports simple and extended
 queries, named prepared statements, portals, and transaction pipelining.
+Common PostgreSQL query syntax includes `LIMIT` and `OFFSET` with bound
+integer parameters, and postfix casts such as `id::text` and `$1::bigint`.
+PostgreSQL connections support sorting by output alias or column position.
+Ascending order defaults to `NULLS LAST` and descending order to
+`NULLS FIRST`. An explicit NULL placement takes precedence.
+The wire adapter supports text and binary binds and results for
+`date`, `time`, `timetz`, `timestamp`, and `timestamptz`.
+`timetz` supports numeric UTC offsets with seconds and the end-of-day value
+`24:00:00`. `date`, `timestamp`, and `timestamptz` support `infinity` and
+`-infinity` in SQL, in bound parameters, and in stored columns.
+`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, and `RELEASE SAVEPOINT` work inside an
+explicit transaction. Rolling back to a savepoint preserves earlier writes
+and permits further statements after a failure in the transaction.
+On all three engines, `SELECT DISTINCT` removes duplicate output rows before
+pagination. `UNION`, `INTERSECT`, and `EXCEPT` support `DISTINCT` and `ALL`.
+`INTERSECT ALL` keeps the smaller duplicate count, and `EXCEPT ALL` subtracts
+the right operand's count. NULLs are treated as equal for set membership.
+`INTERSECT` binds more tightly than `UNION` and `EXCEPT`. An outer
+`ORDER BY`, `LIMIT`, or `OFFSET` applies to the combined result. Use
+parentheses to apply ordering or pagination within an operand.
+Scalar subqueries can refer to the outer query. A scalar subquery returns
+NULL for zero rows and reports SQLSTATE `21000` for more than one row.
+Use unique output aliases in `DISTINCT` and set operations.
+`CREATE OR REPLACE VIEW` runs transactionally. The replacement must preserve
+existing column names, order, and types. It can append columns when dependent
+views remain valid, and it does not change the columns exposed by existing
+dependent wildcard views.
+`psql` shows a capability message for `\df` and `\dp`. Use
+`SELECT * FROM POLLY_GRANTS('dbname')` to inspect PollyHub permissions.
+Through pollyd's PostgreSQL listener, use `COPY table [(columns)] FROM STDIN`
+and `COPY table [(columns)] TO STDOUT` with PostgreSQL's default tab-delimited
+text format. In `psql`, `\copy table FROM 'local.tsv'` and
+`\copy table TO 'local.tsv'` read and write files on the client.
+COPY FROM uses the same writer and branch permissions as INSERT. It commits
+as a unit outside an explicit transaction and follows that transaction's
+commit, rollback, and savepoint rules inside one. COPY TO requires reader
+access.
+
+Server-side COPY filenames and programs, query sources, CSV, binary COPY,
+and COPY over the extended query protocol report SQLSTATE `0A000`.
+PostgreSQL extension commands also report `0A000`.
+For a plain PostgreSQL dump of ordinary tables, use `pg_dump --no-owner
+--no-privileges` and restore the resulting SQL into an empty PollyDB database
+with `psql`. Create the destination database with the engine you want before
+running the restore.
+
+```sh
+pg_dump --no-owner --no-privileges --dbname "$SOURCE_DSN" --file backup.sql
+psql -X -v ON_ERROR_STOP=1 --dbname "$TARGET_DSN" --file backup.sql
+```
+
+For a custom archive, use `pg_dump -Fc` and restore directly into an empty
+PollyDB database with `pg_restore --dbname`. Create the destination database
+with the desired engine first.
+
+```sh
+pg_dump -Fc --no-privileges --dbname "$SOURCE_DSN" --file backup.dump
+pg_restore --exit-on-error --no-owner --no-privileges --dbname "$TARGET_DSN" backup.dump
+```
+
+Run `pg_restore --list backup.dump` to inspect the archive contents.
+For parallel direct restore, use `pg_restore -j 4` with the same options:
+
+```sh
+pg_restore -j 4 --exit-on-error --no-owner --no-privileges --dbname "$TARGET_DSN" backup.dump
+```
+
+Parallel restore loads newly created tables in separate transactions. The
+archive records dependencies so indexes and post-data constraints wait for
+their table data, and a foreign key waits for the referenced key. The restore
+preserves independent table loads when their commits overlap.
+
+For parallel export, use a directory archive:
+
+```sh
+pg_dump -Fd -j 4 --no-privileges --dbname "$SOURCE_DSN" --file backup.dir
+pg_restore -j 4 --exit-on-error --no-owner --no-privileges --dbname "$TARGET_DSN" backup.dir
+```
+
+The leader exports its read-only transaction snapshot. Each worker imports
+that snapshot, so all workers read the same table data and schema even when a
+writer commits during the export. The dump uses the sequence values captured
+by the leader. Snapshot identifiers are scoped to the database and branch
+and can be imported while the exporting transaction is active.
+
+The dump includes table rows, column definitions and defaults, primary keys,
+unique, check and foreign-key constraints, ordinary B-tree indexes, and
+sequence definitions and counters. Views included in the dump need
+schema-qualified relation references. The `--no-owner` and `--no-privileges`
+options leave ownership and grants under PollyHub management. The tested
+client is PostgreSQL 17.12.
+Cycling sequences need an explicit minimum when ascending or an explicit
+maximum when descending to preserve their wrap value in this format.
+Specialized PollyDB indexes, repository history, and the global Meta database
+are outside this backup format.
+
+### Whole-instance logical backup
+
+Connect to the `postgres` management database as a system administrator on
+each instance. Start the destination with a fresh data directory and its own
+bootstrap administrator before restoring.
+
+```sh
+pg_dumpall --no-owner --no-privileges --no-role-passwords --dbname "$SOURCE_DSN" --file instance.sql
+psql -X -v ON_ERROR_STOP=1 --dbname "$TARGET_DSN" --file instance.sql
+```
+
+The generated SQL recreates the user databases with their original engines.
+It restores roles, their administrator and login settings, database owners,
+and PollyHub database grants from Meta. Reserved `pollydb_*` tablespace names
+encode the engine in `CREATE DATABASE`. Database and role settings carry
+PollyHub ownership and grant levels. Restore the generated SQL directly into
+PollyDB to apply those settings.
+
+Provision role passwords after restore before those roles can log in. The
+logical backup excludes password verifiers, HTTP tokens, Meta audit history,
+and PollyTree repository history.
+
 The loopback listener does not verify credentials and runs without TLS.
-The `pg_catalog.pg_namespace`, `pg_catalog.pg_class`, and
-`pg_catalog.pg_attribute` views expose basic schema, relation, and column
-metadata. Embedders can start the listener through `pollypg.serve_pg`.
+With `psql`, use `\dt` to list tables and `\d table_name` to show their
+columns, exact types, defaults, keys, and indexes. Use `\dn`, `\dv`, `\di`,
+and `\ds` to list schemas, views, indexes, and sequences. These commands read the
+active engine's catalog on `pollytree`, `file`, and `memory`. The adapter
+projects database ownership from Meta for display. It derives primary-key
+index names because the engine records primary-key columns without a separate
+index name.
+
+Use `\d view_name`, `\d index_name`, or `\d sequence_name` for object details.
+View column types come from planning the saved query against the active
+catalog. Index details show the ordered key columns, their types, and the
+index method and table. Sequence details show the configured start, bounds,
+increment, and cycle setting. The cache size is one. The sequence catalog
+preserves the start separately from its runtime counter and restart value.
+Older catalogs supply the sequence's last saved initial value when they lack
+a separate start field.
+
+`\d+` extends these descriptions. For a view, `pg_get_viewdef` returns the
+saved query text from the active catalog, including its original aliases,
+quoting, and comments. Stock `psql` uses a fixed set of labels in its `Storage`
+column. PollyDB uses `plain` there to indicate the absence of a per-column
+TOAST policy. `Options` shows the actual storage: repository tree nodes for
+`pollytree`, tree node blobs in the SQLite `.pollydb` file for `file`, and
+in-process tree nodes for `memory`. Views report that their rows are computed.
+The same descriptions are available as `pg_catalog.pg_class.pollydb_storage`.
+
+The PostgreSQL relation catalogs include `pg_namespace`, `pg_class`,
+`pg_attribute`, `pg_attrdef`, `pg_constraint`, and `pg_index`. The
+adapter translates PostgreSQL-specific table-description queries to
+equivalent queries on these catalogs. Embedders can start the listener through
+`pollypg.serve_pg`.
 
 The SQL planner resolves parameter types from casts, column comparisons,
 and direct INSERT values. Text and binary formats cover booleans, integers,
@@ -254,8 +405,8 @@ TZ=Pacific/Chatham polly sql --engine memory 'VALUES CURRENT_TIMESTAMP(6)'
 | --- | --- |
 | `INSERT INTO ... VALUES` | Single-row and multi-row inserts with an optional target column list. Values can use expressions, parameters, `NULL`, `DEFAULT`, and `NEXT VALUE FOR`. |
 | `INSERT INTO ... DEFAULT VALUES` | Insert a single row using column defaults. |
-| `INSERT INTO ... SELECT` | Insert rows from a query in the current transaction. Maps source expressions to target columns by position and supports the source query's filters, ordering and row window. |
-| `INSERT ... ON CONFLICT` | Applies to `VALUES` and `SELECT` inserts. Supports `DO NOTHING` and `DO UPDATE SET ...` with an optional `WHERE`. An explicit conflict target names the columns of a primary or unique key. |
+| `INSERT INTO ... SELECT` | Insert rows from a query in the current transaction. Maps source expressions to target columns by position and supports filters, ordering, pagination, and set operations in the source query. |
+| `INSERT ... ON CONFLICT` | Applies to `VALUES` and `SELECT` inserts. Supports `DO NOTHING` and `DO UPDATE SET ...` with an optional `WHERE`. Use key columns or `ON CONSTRAINT name` with a named unique constraint or the catalog's generated primary-key name. |
 | `UPDATE ... SET` | One or more column assignments, including `SET column = DEFAULT`, with an optional `WHERE`. Omitting it updates every row. |
 | `DELETE FROM` | Optional `WHERE`. Omitting it deletes every row. |
 | `MERGE INTO ... USING ... ON` | Merge a table, view, or parenthesized query into a target table. Supports conditional `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, and `WHEN NOT MATCHED BY SOURCE` clauses. |
@@ -278,11 +429,15 @@ the target and source as they appeared before its own changes and fails with
 
 ### Queries and transactions
 
-`SELECT` supports `WHERE`, inner and left/right outer joins with `ON`, derived
+`SELECT` supports `WHERE`, inner and left/right/full outer joins with `ON`,
+`CROSS JOIN`, derived
 tables, aliases, nonrecursive `WITH` expressions, `GROUP BY`, `HAVING`,
 `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and `ORDER BY`. Ranking functions
 `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` support `OVER` with
 `PARTITION BY` and `ORDER BY`.
+`EXISTS`, `NOT EXISTS`, `IN (SELECT …)`, and `NOT IN (SELECT …)` accept
+correlated subqueries. `IN` requires one result column and preserves SQL's
+unknown result when there is no match and a comparison involves NULL.
 Paginate with `OFFSET ... ROWS` and `FETCH FIRST ... ROWS ONLY`. For grouped and
 paginated queries against another schema, set it as the current schema with
 `SET SCHEMA` so unqualified column names resolve there.
@@ -336,6 +491,134 @@ SELECT row_key_hex, operation FROM POLLY_DIFF('docs', :before_id, :after_id);
 
 `POLLY_LOG` follows the branch's first-parent history. `POLLY_DIFF` reports
 row inserts, updates, and deletes by physical key.
+
+## PollyTree branches in SQL
+
+Use the same statements in `polly sql` and through a PostgreSQL connection to
+`pollyd`. Branch commands and queries require the `pollytree` engine. The branch
+list includes the connection's current branch and each branch's committed head.
+
+```sql
+SELECT branch_name, head_commit, is_current FROM POLLY_BRANCHES();
+CREATE BRANCH review FROM main;
+SELECT target_commit, source_commit, base_commit, conflict_count, changed_keys
+FROM POLLY_MERGE_PREVIEW('main', 'review');
+```
+
+`CREATE BRANCH` starts at the source branch's current commit. Double-quote names
+such as `"feature/report"` in branch commands and pass them as string values to
+the preview. The preview takes the target branch first. In the merge, bind
+`$1` to its `source_commit` and `$2` to its `target_commit`.
+
+```sql
+MERGE BRANCH review INTO main EXPECT SOURCE $1 TARGET $2;
+```
+
+Use PostgreSQL driver parameters for `$1` and `$2`, or paste the full
+single-quoted commit IDs into the statement in `polly sql`. Both IDs are
+required. If either head changes before publication, the merge returns
+SQLSTATE `40001`. Run the preview again before retrying. Conflicts return
+`23000` and leave both branches intact. A successful merge advances the target
+branch and records both distinct commits as parents.
+
+Use `SWITCH BRANCH` to change the branch of the current SQL connection.
+Subsequent reads and writes use that branch. Send the switch as a standalone
+statement outside a transaction. The example uses PostgreSQL driver parameters for commit IDs.
+
+```sql
+CREATE BRANCH review_from_history FROM COMMIT $1;
+SWITCH BRANCH review_from_history;
+ALTER BRANCH review_from_history RENAME TO review_v2;
+ALTER BRANCH review_v2 RESET TO COMMIT $1 EXPECT $2;
+SWITCH BRANCH main;
+DROP BRANCH review_v2;
+```
+
+For `RESET`, bind the destination commit first and the expected current head
+second. Use `EXPECT NULL` when the branch has no commits. A stale expected head returns `40001`. Renaming the current branch
+moves the SQL connection to its new name. The repository's default branch is
+protected from rename and drop. Switch away from the current branch before
+dropping it.
+
+```sql
+SELECT row_key_hex, table_name, base_row, target_row, source_row,
+       target_commit, source_commit
+FROM POLLY_MERGE_CONFLICTS('main', 'review');
+
+MERGE BRANCH review INTO main EXPECT SOURCE $1 TARGET $2
+  ON CONFLICT USE SOURCE;
+```
+
+`ON CONFLICT USE SOURCE` takes the source value for each conflicting key.
+`ON CONFLICT USE TARGET` keeps the target value for each conflicting key.
+Both merge the nonconflicting changes and check the same two expected heads.
+
+A branch write publishes on commit. An explicit transaction may contain one
+branch write and read-only queries. `ROLLBACK` discards the branch change.
+Governed repositories require the authenticated repository API for branch writes.
+
+## PollyTree repository operations in SQL
+
+Group changes with `BEGIN` and `COMMIT MESSAGE 'description'` to give their
+repository commit a message. `COMMIT` uses the default message. Inspect an
+individual commit with `SELECT * FROM POLLY_COMMIT($1)`, which includes the
+ordered parent IDs as a JSON array in `parent_cids`.
+
+```sql
+AMEND COMMIT EXPECT $1 MESSAGE 'corrected description';
+REVERT COMMIT $1 EXPECT $2;
+CHERRY PICK COMMIT $1 EXPECT $2;
+REBASE BRANCH review ONTO main EXPECT SOURCE $1 TARGET $2;
+
+CREATE TAG release_1 FROM COMMIT $1;
+SELECT * FROM POLLY_TAGS();
+CREATE BRANCH maintenance FROM TAG release_1;
+DROP TAG release_1;
+```
+
+`AMEND` replaces the current branch head with a commit that keeps the same
+snapshot and parents. `REVERT` and `CHERRY PICK` add a new commit to the
+current branch. The second parameter is the expected current head. They
+operate on single-parent commits and initial commits. `REBASE` replays a
+linear sequence of commits and checks both original heads before publication.
+Replay uses the current repository-wide SQL catalog and the data snapshots
+stored in commits. Issue schema changes as SQL DDL. A stale head returns `40001`. Conflicts return `23000` without moving a
+branch.
+
+Register a database known to Meta or a PollyLink HTTP endpoint as a remote.
+`BRANCH` after the remote name selects the peer branch. It defaults to the
+local branch name. For an authenticated HTTP remote, pass the token with
+`WITH TOKEN $1`. Remote definitions store the endpoint and repository name.
+
+```sql
+CREATE REMOTE replica TO DATABASE archive;
+CREATE REMOTE origin TO URL 'https://polly.example' REPOSITORY projects;
+SELECT * FROM POLLY_REMOTES();
+PUSH BRANCH main TO replica;
+PULL BRANCH review FROM origin BRANCH main WITH TOKEN $1;
+DROP REMOTE origin;
+```
+
+Database remotes use fast-forward synchronization and transfer a source
+catalog into a fresh destination. They reject incompatible existing
+catalogs. PollyLink remotes use the PollyLink sync endpoint and transfer branch history.
+To prepare an empty SQL
+catalog on a PollyLink peer, query `POLLY_REPOSITORY_CATALOG()` on the source
+and pass its `catalog_base64` to `IMPORT REPOSITORY CATALOG $1` on the
+destination. Catalog transfer with SQL sequences requires migrating the
+sequence state separately.
+
+```sql
+SELECT * FROM POLLY_REPOSITORY_STATUS();
+CHECKPOINT REPOSITORY FULL;
+CHECKPOINT REPOSITORY DATA ONLY;
+REFRESH REPOSITORY INDEXES;
+REBUILD REPOSITORY INDEXES;
+```
+
+Repository-changing commands take effect at commit. Run them in their own
+write transaction. Repository governance is enforced by the authenticated
+PollyLink API.
 
 ## Types and storage behavior
 

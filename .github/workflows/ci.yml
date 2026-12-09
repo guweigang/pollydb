@@ -295,6 +295,11 @@ jobs:
         run: |
           sudo apt-get install --yes postgresql libpq-dev
           python3 scripts/pgwire_compare.py
+          python3 scripts/pgwire_auth.py
+          python3 scripts/pgwire_meta.py
+          python3 scripts/psql_describe.py
+          python3 scripts/pg_dump_roundtrip.py
+          python3 scripts/pg_dumpall_roundtrip.py
 
       - name: Run test suite with USearch enabled (Linux and macOS)
         if: runner.os != 'Windows' && inputs.scope != 'release-binaries'
