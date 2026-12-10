@@ -314,7 +314,7 @@ jobs:
         if: runner.os == 'Windows' && inputs.scope != 'release-binaries' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
         shell: pwsh
         run: |
-          $env:VTMP = 'D:\vtmp'
+          $env:VTMP = 'D:\v' + (New-Guid).ToString('N').Substring(0, 8)
           New-Item -ItemType Directory -Force $env:VTMP | Out-Null
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
           $env:VJOBS = '2'
@@ -324,7 +324,7 @@ jobs:
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-agentview'
         shell: pwsh
         run: |
-          $env:VTMP = 'D:\vtmp'
+          $env:VTMP = 'D:\v' + (New-Guid).ToString('N').Substring(0, 8)
           New-Item -ItemType Directory -Force $env:VTMP | Out-Null
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
           v -cc msvc -d usearch -stats agentview/agentview_test.v
