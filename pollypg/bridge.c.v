@@ -103,6 +103,7 @@ struct PgwireSession {
 	user string
 	handle   PgDatabaseSession
 	catalog_identity PgObjectCatalogIdentity
+	restore_writes &sync.Mutex
 mut:
 	catalog_batches       core.FifoCache[PgCatalogBatch] = core.FifoCache[PgCatalogBatch]{ capacity: 32 }
 	statements            map[int]PgwirePrepared
@@ -129,6 +130,7 @@ struct PgwireServer {
 mut:
 	sessions map[i64]&PgwireSession
 	snapshots map[string]PgwireExportedSnapshot
+	restore_writes map[string]&sync.Mutex
 }
 
 fn serve_pgwire(mut listener net.TcpListener, open_session PgDatabaseSessionFactory, verbose bool, request_gate ?&sync.RwMutex) ! {
@@ -179,6 +181,17 @@ fn (server &PgwireServer) get_session(id i64) ?&PgwireSession {
 	mutex.@lock()
 	defer { mutex.unlock() }
 	return server.sessions[id] or { none }
+}
+
+fn (mut server PgwireServer) restore_mutex(database string) &sync.Mutex {
+	mut mutex := server.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	return server.restore_writes[database] or {
+		gate := sync.new_mutex()
+		server.restore_writes[database] = gate
+		gate
+	}
 }
 
 fn (mut server PgwireServer) remove_session(id i64) {
@@ -244,7 +257,8 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			db.close()
 			return err
 		}
-		server.add_session(request.session, &PgwireSession{ database: request.database, user: request.user, handle: handle, catalog_identity: identity })
+		restore_writes := server.restore_mutex(request.database)
+		server.add_session(request.session, &PgwireSession{ database: request.database, user: request.user, handle: handle, catalog_identity: identity, restore_writes: restore_writes })
 		return PgwireReply{}
 	}
 	mut session := server.get_session(request.session) or {
@@ -346,10 +360,20 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			}
 			mut query := db.prepare(pg_simple_query(vsql.pg_restore_ddl_sql(sql_body, session.dump_catalog)!))!
 			command := query.pg_transaction_command()
-			if status == `T` && previous_load == .complete && command == .commit {
+			committing_load := status == `T` && previous_load == .complete && command == .commit
+			if committing_load {
 				db.pg_mark_table_load(session.load_table)!
 			}
-			reply := session.execute(mut db, mut query, {}, false)!
+			reply := if session.dump_catalog && status == `I` && query.is_pg_restore_post_data_ddl() {
+				session.execute_restore_ddl(mut db, mut query)!
+			} else if session.dump_catalog && committing_load {
+				mut gate := session.restore_writes
+				gate.@lock()
+				defer { gate.unlock() }
+				session.execute(mut db, mut query, {}, false)!
+			} else {
+				session.execute(mut db, mut query, {}, false)!
+			}
 			if command == .begin && status == `I` {
 				session.load_phase = .begun
 				session.snapshot_importable = true

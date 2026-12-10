@@ -51,8 +51,8 @@ pub fn (mut conn Connection) pg_sequence_state(raw_name string) !Sequence {
 	return catalog.storage.sequence(name)
 }
 
-// pg_restore_sequence_value parses the three-argument form emitted by pg_dump.
-pub fn (mut conn Connection) pg_restore_sequence_value(statement string) !i64 {
+// pg_prepare_restore_sequence_value parses the three-argument form emitted by pg_dump.
+pub fn (mut conn Connection) pg_prepare_restore_sequence_value(statement string) !(PreparedStmt, i64) {
 	tokens := tokenize(statement.trim_space())!
 	mut i := 5
 	if tokens.len < 10 || tokens[4].token != token_operator_left_paren
@@ -74,7 +74,7 @@ pub fn (mut conn Connection) pg_restore_sequence_value(statement string) !i64 {
 	}
 	value := strconv.parse_int(raw + (tokens[i].sym.v as string), 10, 64)!
 	name := new_pg_table_identifier(raw_name)!
-	mut stmt := PreparedStmt{
+	stmt := PreparedStmt{
 		stmt: AlterSequenceGeneratorStatement{
 			name:          name
 			pg_set_value:  value
@@ -82,6 +82,11 @@ pub fn (mut conn Connection) pg_restore_sequence_value(statement string) !i64 {
 		}
 		c:    &conn
 	}
+	return stmt, value
+}
+
+pub fn (mut conn Connection) pg_restore_sequence_value(statement string) !i64 {
+	mut stmt, value := conn.pg_prepare_restore_sequence_value(statement)!
 	stmt.query({})!
 	return value
 }
@@ -113,6 +118,11 @@ pub fn pg_restore_ddl_sql(statement string, dump_session bool) !string {
 		}
 	}
 	return statement
+}
+
+// These statements are emitted as independently committed parallel restore jobs.
+pub fn (p PreparedStmt) is_pg_restore_post_data_ddl() bool {
+	return p.stmt is AlterTableConstraintStatement || p.stmt is CreateIndexStatement
 }
 
 fn pg_restore_sequence_ddl(statement string, tokens []Token, dump_session bool) string {

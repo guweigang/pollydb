@@ -51,9 +51,10 @@ def check_engine(psql, pq, pg, process, engine):
         assert admin.sql("SELECT NEXT VALUE FOR order_seq FROM singlerow") == [(b"20",)]
         admin.sql("CREATE SEQUENCE inventory.stock_seq START WITH 20")
     for user in ("root", "alice"):
-        for command in (r"\df", r"\df pg_catalog.*"):
-            help_text = psql_command(psql, pg, user, database, command)
-            assert "routine catalog (psql function listing) is not supported" in help_text, help_text
+        routines = psql_command(psql, pg, user, database, r"\df")
+        assert "markdown_selector" in routines and "markdown_metric" in routines, routines
+        catalog_routines = psql_command(psql, pg, user, database, r"\df pg_catalog.*")
+        assert "pg_get_functiondef" in catalog_routines, catalog_routines
         for command in (r"\dp", r"\dp orders"):
             help_text = psql_command(psql, pg, user, database, command)
             assert "object ACLs are not supported" in help_text and "POLLY_GRANTS" in help_text, help_text
@@ -68,7 +69,7 @@ def check_engine(psql, pq, pg, process, engine):
             assert public_name in entries and inventory_name not in entries, entries
             qualified_entries = psql_command(psql, pg, user, database, command + " inventory.*")
             assert inventory_name in qualified_entries and public_name not in qualified_entries, qualified_entries
-            current_entries = psql_command(psql, pg, user, database, "SET SCHEMA 'INVENTORY'", command)
+            current_entries = psql_command(psql, pg, user, database, "SET SCHEMA 'inventory'", command)
             assert inventory_name in current_entries and public_name not in current_entries, current_entries
             if command == r"\di":
                 assert "orders_pkey" in entries and "stock_pkey" in qualified_entries, (entries, qualified_entries)

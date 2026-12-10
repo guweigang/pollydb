@@ -5,6 +5,24 @@ import vsql
 
 const pg_dump_null = '\x00'
 
+// Serialize schema and sequence writes with the final publication of each
+// table load. COPY input still runs in parallel. External writers can advance
+// the branch, so retry conflicts from a fresh transaction.
+fn (mut session PgwireSession) execute_restore_ddl(mut db vsql.Connection, mut query vsql.PreparedStmt) !PgwireReply {
+	mut gate := session.restore_writes
+	gate.@lock()
+	defer { gate.unlock() }
+	for _ in 0 .. 7 {
+		return session.execute(mut db, mut query, {}, false) or {
+			if err.code() in [40001, vsql.sqlstate_to_int('40001')] {
+				continue
+			}
+			return err
+		}
+	}
+	return session.execute(mut db, mut query, {}, false)
+}
+
 // pg_dump reads PostgreSQL's physical catalogs using constructs such as regclass
 // casts, array unnesting and ACL functions. Adapt its catalog reads to the same
 // live catalogs that serve psql, within the transaction opened by the client.
@@ -15,7 +33,12 @@ fn (mut session PgwireSession) dump_query(mut db vsql.Connection, statement stri
 		return dump_result('set_config', [['']])
 	}
 	if q.starts_with('select pg_catalog.setval(') {
-		value := db.pg_restore_sequence_value(statement)!
+		mut prepared, value := db.pg_prepare_restore_sequence_value(statement)!
+		if session.dump_catalog && db.pg_transaction_status() == `I` {
+			session.execute_restore_ddl(mut db, mut prepared)!
+		} else {
+			prepared.query({})!
+		}
 		return dump_result('setval', [[value.str()]])
 	}
 	if pg_dump_setting(q) {
