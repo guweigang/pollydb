@@ -215,6 +215,9 @@ fn (mut store PersistentCommitStore) flush_pending() ! {
 	}
 	mut payloads := []ChunkPayload{cap: store.pending.len}
 	for cid, data in store.pending {
+		if store.chunks.has(cid.bytes()) {
+			continue
+		}
 		payloads << ChunkPayload{
 			cid:  cid.bytes()
 			data: data

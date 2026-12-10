@@ -251,7 +251,7 @@ pub fn (mut database PersistentDatabase) ensure_vector_target_bindings(branch_na
 			}
 			spec := database.table_spec(op.table_name)!
 			codec := TypedRowCodec.new(spec.table)
-			table_view := TableView.new(Tree{}, spec.table.name)
+			table_view := TableView.new(Tree{}, spec.table.storage_name())
 			items << KVPair{
 				key:   table_view.key_for(op.primary_key)
 				value: codec.encode(op.row)!
@@ -741,4 +741,63 @@ pub fn vector_cosine_similarity(a []f32, b []f32) f64 {
 		return 0.0
 	}
 	return dot / (math.sqrt(a_norm) * math.sqrt(b_norm))
+}
+
+// Read vector records from the same immutable commit as their source rows.
+pub fn (mut database PersistentDatabase) search_vector_snapshot(session DatabaseSession, table_name string, column_name string, vector []f32, limit int) ![]VectorSearchHit {
+	if limit < 1 {
+		return error('vector snapshot search requires a positive limit')
+	}
+	if session.commit_cid == '' || !session.table_names().contains(vector_records_table_name) {
+		return []
+	}
+	rows := session.scan_table(mut database, vector_records_table_name, 0)!
+	mut hits := []VectorSearchHit{}
+	for row in rows {
+		entry := vector_row_from_typed(session.branch_name, row)!
+		if entry.table_name != table_name || entry.column_name != column_name || entry.vector.len != vector.len {
+			continue
+		}
+		hits << VectorSearchHit{
+			int_id:        entry.int_id
+			target_id:     entry.target_id
+			branch_name:   entry.branch_name
+			table_name:    entry.table_name
+			column_name:   entry.column_name
+			primary_key:   entry.primary_key
+			score:         vector_cosine_similarity(vector, entry.vector)
+			scope:         entry.scope
+			kind:          entry.kind
+			content_id:    entry.content_id
+			occurrence_id: entry.occurrence_id
+			parent_id:     entry.parent_id
+			anchor:        entry.anchor
+			order:         entry.order
+			path_hint:     entry.path_hint
+			text:          entry.text
+			dimensions:    entry.vector.len
+		}
+	}
+	hits.sort_with_compare(fn (left &VectorSearchHit, right &VectorSearchHit) int {
+		if left.score != right.score {
+			return if left.score > right.score { -1 } else { 1 }
+		}
+		return compare_key_bytes(left.target_id.bytes(), right.target_id.bytes())
+	})
+	// A deleted source row must not be returned from older derived vector records.
+	mut reader := database.snapshot_table_reader_for_commit(session.commit_cid, table_name)!
+	mut live := []VectorSearchHit{cap: if limit < hits.len { limit } else { hits.len }}
+	for hit in hits {
+		_ = reader.get_row(hit.primary_key) or {
+			if err.msg().contains('not found') {
+				continue
+			}
+			return err
+		}
+		live << hit
+		if live.len == limit {
+			break
+		}
+	}
+	return live
 }

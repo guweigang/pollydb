@@ -2,8 +2,9 @@ module storage
 
 import core
 import encoding.base64
-import json
+import json2
 import time
+import strconv
 
 enum QueryFilterOp {
 	eq
@@ -700,19 +701,21 @@ struct QueryContinuationDto {
 	order_desc        bool
 	start_primary_key string
 	start_index_value string
+	start_index_is_float bool
 }
 
 fn encode_query_continuation_token(table_name string, index_filter QueryFilter, next_primary_key []u8, next_index_value ColumnValue) string {
 	if next_primary_key.len == 0 {
 		return ''
 	}
-	payload := json.encode(QueryContinuationDto{
+	payload := json2.encode(QueryContinuationDto{
 		table_name:        table_name
 		column_name:       index_filter.column_name
 		plugin_name:       index_filter.plugin_name
 		selector:          index_filter.selector
 		query_kind:        query_filter_op_name(index_filter.op)
 		start_primary_key: next_primary_key.bytestr()
+		start_index_is_float: next_index_value is f64
 		start_index_value: if next_index_value is NullValue {
 			''
 		} else {
@@ -726,7 +729,7 @@ fn encode_query_continuation_token_for_plan(plan QueryPlan, next_primary_key []u
 	if next_primary_key.len == 0 {
 		return ''
 	}
-	payload := json.encode(QueryContinuationDto{
+	payload := json2.encode(QueryContinuationDto{
 		table_name:        plan.table_name
 		column_name:       plan.index_filter.column_name
 		plugin_name:       plan.index_filter.plugin_name
@@ -735,6 +738,7 @@ fn encode_query_continuation_token_for_plan(plan QueryPlan, next_primary_key []u
 		order_by_column:   plan.order_by.column_name
 		order_desc:        plan.order_by.direction == .desc
 		start_primary_key: next_primary_key.bytestr()
+		start_index_is_float: next_index_value is f64
 		start_index_value: if next_index_value is NullValue {
 			''
 		} else {
@@ -751,7 +755,9 @@ fn query_request_with_continuation_token(request QueryRequest, plan QueryPlan) !
 	token := decode_query_continuation_token(request.continuation_token)!
 	validate_query_continuation_token_for_plan(token, plan)!
 	anchor_filter := query_plan_anchor_filter(plan)
-	start_index_value := if anchor_filter.column_name.len > 0 && token.start_index_value.len > 0 {
+	start_index_value := if token.start_index_is_float {
+		ColumnValue(strconv.atof64(token.start_index_value)!)
+	} else if anchor_filter.column_name.len > 0 && token.start_index_value.len > 0 {
 		decode_query_cursor_value(token.start_index_value, anchor_filter)!
 	} else {
 		NullValue{}
@@ -768,7 +774,7 @@ fn decode_query_continuation_token(raw string) !QueryContinuationDto {
 	if raw.len == 0 {
 		return error('empty continuation token')
 	}
-	return json.decode(QueryContinuationDto, base64.decode_str(raw))
+	return json2.decode[QueryContinuationDto](base64.decode_str(raw))
 }
 
 fn validate_query_continuation_token(token QueryContinuationDto, table_name string, index_filter QueryFilter) ! {
@@ -837,6 +843,7 @@ fn decode_query_cursor_value(raw string, filter QueryFilter) !ColumnValue {
 		.i64_ {
 			ColumnValue(raw.i64())
 		}
+		.f32_, .f64_ { ColumnValue(strconv.atof64(raw)!) }
 		.bytes_ {
 			if !raw.starts_with('hex:') {
 				return error('invalid bytes cursor value: ${raw}')
@@ -870,6 +877,7 @@ fn query_cursor_render_value(value ColumnValue) string {
 		i64 {
 			value.str()
 		}
+		f64 { value.strsci(16) }
 		string {
 			value
 		}
@@ -1896,7 +1904,7 @@ fn fts_union_transaction_index_rows(session TransactionSession, table_name strin
 
 fn fts_filter_rows_by_scan(root_dir string, table TableDef, query FtsQuery, rows []TypedSchemaRow) ![]TypedSchemaRow {
 	column := table.column(query.column_name)!
-	index := SchemaIndexDef.field_selector('__fts_scan__', column.name, 'markdown',
+	index := SchemaIndexDef.from_field_selector('__fts_scan__', column.name, 'markdown',
 		fts_selector(query.scope), .string_, false)!
 	mut matched := []TypedSchemaRow{}
 	for row in rows {
@@ -2731,7 +2739,7 @@ fn best_index_for_order_for_projection(spec TypedTableSpec, order QueryOrder, se
 	mut best := SchemaIndexDef{}
 	mut best_score := -1
 	for index in spec.indexes {
-		if !core.query_order_index_eligible(index.is_field_selector(), index.is_json_path(),
+		if index.is_composite() || !core.query_order_index_eligible(index.is_field_selector(), index.is_json_path(),
 			index.is_fts(), index.column == order.column_name) {
 			continue
 		}
@@ -2768,7 +2776,7 @@ fn validate_query_filter(table TableDef, filter QueryFilter) ! {
 			filter.has_second_value)!
 		match column.typ {
 			.string_, .bytes_, .enum_, .datetime_ {}
-			.i64_ {
+			.i64_, .f32_, .f64_ {
 				if filter.op == .prefix {
 					return error('query prefix filters require string-like column: ${filter.column_name}')
 				}
@@ -2813,6 +2821,7 @@ fn query_values_use_same_kind(left ColumnValue, right ColumnValue) bool {
 				return true
 			}
 		}
+		f64 { if right is f64 { return true } }
 		string {
 			if right is string {
 				return true
@@ -2875,7 +2884,7 @@ fn query_index_matches_filter(table TableDef, index SchemaIndexDef, filter Query
 	selector_plugin_matches := index.field_selector_plugin() == filter.plugin_name
 	selector_name_matches := index.field_selector() == filter.selector
 	column := index.value_column(table) or { return false }
-	return core.query_filter_index_eligible(filter.is_field_selector(), index.is_field_selector(),
+	return !index.is_composite() && core.query_filter_index_eligible(filter.is_field_selector(), index.is_field_selector(),
 		index.is_json_path(), index.is_fts(), column_matches, selector_plugin_matches,
 		selector_name_matches, query_column_type_supports_filter_op(column.typ, filter.op))
 }
@@ -3004,6 +3013,7 @@ fn query_value_type(value ColumnValue) !ColumnType {
 		NullValue { return error('query filters do not support null values') }
 		bool { .bool_ }
 		i64 { .i64_ }
+		f64 { .f64_ }
 		string { .string_ }
 		[]u8 { .bytes_ }
 	}
@@ -3030,6 +3040,22 @@ fn query_compare_column_values(left ColumnValue, right ColumnValue) int {
 		i64 {
 			match right {
 				i64 {
+					if left < right {
+						-1
+					} else if left > right {
+						1
+					} else {
+						0
+					}
+				}
+				else {
+					0
+				}
+			}
+		}
+		f64 {
+			match right {
+				f64 {
 					if left < right {
 						-1
 					} else if left > right {
@@ -3223,7 +3249,7 @@ fn query_row_anchor_value(root_dir string, table TableDef, row TypedSchemaRow, f
 	if !filter.is_field_selector() {
 		return row.data.get(column.name)!
 	}
-	index := SchemaIndexDef.field_selector('__query_anchor__', column.name, filter.plugin_name,
+	index := SchemaIndexDef.from_field_selector('__query_anchor__', column.name, filter.plugin_name,
 		filter.selector, query_value_type(filter.value)!, false)!
 	values := expand_field_selector_index_values(root_dir, column, row.data.get(column.name)!,
 		index)!
@@ -3259,7 +3285,7 @@ fn query_row_matches_filter(root_dir string, table TableDef, row TypedSchemaRow,
 	if filter.is_field_selector() {
 		stored := if row.data.has(column.name) { row.data.get(column.name)! } else { NullValue{} }
 		value_type := query_value_type(filter.value)!
-		index := SchemaIndexDef.field_selector('__query_filter__', column.name, filter.plugin_name,
+		index := SchemaIndexDef.from_field_selector('__query_filter__', column.name, filter.plugin_name,
 			filter.selector, value_type, false)!
 		values := expand_field_selector_index_values(root_dir, column, stored, index)!
 		for candidate in values {
@@ -3272,7 +3298,23 @@ fn query_row_matches_filter(root_dir string, table TableDef, row TypedSchemaRow,
 	if !row.data.has(column.name) {
 		return false
 	}
+	if column.typ in [.f32_, .f64_] {
+		value := normalize_float_filter_value(filter.value, column.typ)!
+		second := normalize_float_filter_value(filter.second_value, column.typ)!
+		return query_value_matches_filter(row.data.get(column.name)!, QueryFilter{
+			...filter
+			value: value
+			second_value: second
+		})
+	}
 	return query_value_matches_filter(row.data.get(column.name)!, filter)
+}
+
+fn normalize_float_filter_value(value ColumnValue, typ ColumnType) !ColumnValue {
+	if value is f64 {
+		return ColumnValue(TypedValueEncoder.normalize_float(value, typ)!)
+	}
+	return value
 }
 
 fn query_value_matches_filter(value ColumnValue, filter QueryFilter) bool {
@@ -3818,6 +3860,7 @@ fn query_sample_value_for_type(typ ColumnType) ColumnValue {
 	return match core.query_sample_value_kind(typ.str()) {
 		'bool' { ColumnValue(true) }
 		'i64' { ColumnValue(i64(1)) }
+		'f64' { ColumnValue(f64(1)) }
 		'string' { ColumnValue('x') }
 		'bytes' { ColumnValue('x'.bytes()) }
 		'markdown' { ColumnValue(MarkdownRef{}) }

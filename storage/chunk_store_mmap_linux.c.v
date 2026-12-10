@@ -2,8 +2,8 @@ module storage
 
 #include <sys/mman.h>
 
-fn C.mmap(addr voidptr, len usize, prot int, flags int, fd int, offset i64) voidptr
-fn C.munmap(addr voidptr, len usize) int
+fn C.mmap(addr voidptr, len uint, prot int, flags int, fd int, offset i64) voidptr
+fn C.munmap(addr voidptr, len uint) int
 
 fn chunk_store_read_u64_be_ptr(base &u8, cid_len int, start int) u64 {
 	mut value := u64(0)
@@ -21,12 +21,12 @@ fn (mut store ChunkStore) rebuild_index_from_mmap() ! {
 	}
 	unsafe {
 		mapped :=
-			C.mmap(nil, usize(store.write_offset), C.PROT_READ, C.MAP_SHARED, store.file.fd, 0)
+			C.mmap(nil, uint(store.write_offset), C.PROT_READ, C.MAP_SHARED, store.file.fd, 0)
 		if mapped == voidptr(-1) {
 			return error('mmap failed for chunk store index rebuild')
 		}
 		defer {
-			C.munmap(mapped, usize(store.write_offset))
+			C.munmap(mapped, uint(store.write_offset))
 		}
 		base := &u8(mapped)
 		mut offset := u64(0)

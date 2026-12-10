@@ -1,0 +1,16 @@
+CREATE SEQUENCE seq1;
+CREATE TABLE bar (baz INTEGER);
+INSERT INTO bar (baz) VALUES (NEXT VALUE FOR seq1);
+INSERT INTO bar (baz) VALUES (NEXT VALUE FOR seq1);
+SELECT * FROM bar;
+UPDATE bar SET baz = NEXT VALUE FOR seq1;
+SELECT * FROM bar;
+-- msg: CREATE SEQUENCE 1
+-- msg: CREATE TABLE 1
+-- msg: INSERT 1
+-- msg: INSERT 1
+-- BAZ: 1
+-- BAZ: 2
+-- msg: UPDATE 2
+-- BAZ: 3
+-- BAZ: 4

@@ -26,7 +26,11 @@ struct C.sqlite3 {}
 
 struct C.sqlite3_stmt {}
 
-fn C.sqlite3_open(&char, &&C.sqlite3) int
+fn C.sqlite3_open_v2(&char, &&C.sqlite3, int, &char) int
+
+fn C.sqlite3_bind_blob(&C.sqlite3_stmt, int, voidptr, int, voidptr) int
+
+fn C.sqlite3_column_blob(&C.sqlite3_stmt, int) &u8
 
 fn C.sqlite3_close(&C.sqlite3) int
 
@@ -67,7 +71,7 @@ fn C.sqlite3_changes(&C.sqlite3) int
 fn C.sqlite3_free(voidptr)
 
 @[heap]
-struct FtsSqliteDb {
+struct SqliteDatabase {
 mut:
 	conn            &C.sqlite3 = unsafe { nil }
 	ensured_indexes map[string]bool
@@ -137,26 +141,28 @@ fn ensure_fts_sidecar_layout(root_dir string) ! {
 	os.mkdir_all(fts_sidecar_dir(root_dir))!
 }
 
-fn open_fts_sidecar(root_dir string) !FtsSqliteDb {
+fn open_fts_sidecar(root_dir string) !SqliteDatabase {
 	ensure_fts_sidecar_layout(root_dir)!
-	mut conn := &C.sqlite3(unsafe { nil })
-	path := fts_sidecar_path(root_dir)
-	code := C.sqlite3_open(&char(path.str), &conn)
-	if code != sqlite_ok_code {
-		if conn != unsafe { nil } {
-			return error(unsafe { cstring_to_vstring(&char(C.sqlite3_errmsg(conn))) })
-		}
-		return error('failed to open FTS sidecar sqlite database')
-	}
-	mut db := FtsSqliteDb{
-		conn:            conn
-		ensured_indexes: map[string]bool{}
-		docid_backfills: map[string]bool{}
-	}
-	_ = C.sqlite3_busy_timeout(db.conn, 5000)
+	mut db := open_sqlite_database(fts_sidecar_path(root_dir), true)!
 	db.exec_none('pragma journal_mode = WAL;') or {}
 	db.exec_none('pragma synchronous = NORMAL;') or {}
 	return db
+}
+
+fn open_sqlite_database(path string, create bool) !SqliteDatabase {
+	mut conn := &C.sqlite3(unsafe { nil })
+	flags := C.SQLITE_OPEN_READWRITE | if create { C.SQLITE_OPEN_CREATE } else { 0 }
+	code := C.sqlite3_open_v2(&char(path.str), &conn, flags, unsafe { nil })
+	if code != sqlite_ok_code {
+		if conn != unsafe { nil } {
+			message := unsafe { cstring_to_vstring(&char(C.sqlite3_errmsg(conn))) }.clone()
+			_ = C.sqlite3_close(conn)
+			return error(message)
+		}
+		return error('failed to open SQLite database')
+	}
+	_ = C.sqlite3_busy_timeout(conn, 5000)
+	return SqliteDatabase{ conn: conn }
 }
 
 fn (mut database PersistentDatabase) ensure_fts_sidecar_open() ! {
@@ -168,7 +174,7 @@ fn (mut database PersistentDatabase) ensure_fts_sidecar_open() ! {
 	ensure_fts_sidecar_base(mut database.fts_sidecar)!
 }
 
-fn (mut db FtsSqliteDb) close() ! {
+fn (mut db SqliteDatabase) close() ! {
 	if db.conn == unsafe { nil } {
 		return
 	}
@@ -179,21 +185,21 @@ fn (mut db FtsSqliteDb) close() ! {
 	db.conn = unsafe { nil }
 }
 
-fn (db &FtsSqliteDb) exec_none(query string) ! {
+fn (db &SqliteDatabase) exec_none(query string) ! {
 	mut err_msg := &char(unsafe { nil })
 	code := C.sqlite3_exec(db.conn, &char(query.str), unsafe { nil }, unsafe { nil }, &err_msg)
 	if code == sqlite_ok_code {
 		return
 	}
 	if err_msg != unsafe { nil } {
-		msg := unsafe { cstring_to_vstring(err_msg) }
+		msg := unsafe { cstring_to_vstring(err_msg).clone() }
 		C.sqlite3_free(err_msg)
 		return error(msg)
 	}
 	return error(unsafe { cstring_to_vstring(&char(C.sqlite3_errmsg(db.conn))) })
 }
 
-fn (db &FtsSqliteDb) prepare(query string) !&C.sqlite3_stmt {
+fn (db &SqliteDatabase) prepare(query string) !&C.sqlite3_stmt {
 	mut stmt := &C.sqlite3_stmt(unsafe { nil })
 	pres := C.sqlite3_prepare_v2(db.conn, &char(query.str), -1, &stmt, 0)
 	if pres != sqlite_ok_code {
@@ -202,21 +208,21 @@ fn (db &FtsSqliteDb) prepare(query string) !&C.sqlite3_stmt {
 	return stmt
 }
 
-fn (db &FtsSqliteDb) bind_text(stmt &C.sqlite3_stmt, idx int, value string) ! {
+fn (db &SqliteDatabase) bind_text(stmt &C.sqlite3_stmt, idx int, value string) ! {
 	code := C.sqlite3_bind_text(stmt, idx, &char(value.str), -1, unsafe { nil })
 	if code != sqlite_ok_code {
 		return error(unsafe { cstring_to_vstring(&char(C.sqlite3_errmsg(db.conn))) })
 	}
 }
 
-fn (db &FtsSqliteDb) bind_i64(stmt &C.sqlite3_stmt, idx int, value i64) ! {
+fn (db &SqliteDatabase) bind_i64(stmt &C.sqlite3_stmt, idx int, value i64) ! {
 	code := C.sqlite3_bind_int64(stmt, idx, value)
 	if code != sqlite_ok_code {
 		return error(unsafe { cstring_to_vstring(&char(C.sqlite3_errmsg(db.conn))) })
 	}
 }
 
-fn (db &FtsSqliteDb) step_done(stmt &C.sqlite3_stmt) ! {
+fn (db &SqliteDatabase) step_done(stmt &C.sqlite3_stmt) ! {
 	code := C.sqlite3_step(stmt)
 	if code != sqlite_done_code {
 		return error(unsafe { cstring_to_vstring(&char(C.sqlite3_errmsg(db.conn))) })
@@ -228,7 +234,7 @@ fn sqlite_stmt_reset(stmt &C.sqlite3_stmt) {
 	C.sqlite3_clear_bindings(stmt)
 }
 
-fn (db &FtsSqliteDb) q_int(query string) !int {
+fn (db &SqliteDatabase) q_int(query string) !int {
 	mut stmt := &C.sqlite3_stmt(unsafe { nil })
 	pres := C.sqlite3_prepare_v2(db.conn, &char(query.str), -1, &stmt, 0)
 	if pres != sqlite_ok_code {
@@ -249,7 +255,7 @@ fn (db &FtsSqliteDb) q_int(query string) !int {
 	return value
 }
 
-fn (db &FtsSqliteDb) q_strings(query string) ![]string {
+fn (db &SqliteDatabase) q_strings(query string) ![]string {
 	mut stmt := &C.sqlite3_stmt(unsafe { nil })
 	pres := C.sqlite3_prepare_v2(db.conn, &char(query.str), -1, &stmt, 0)
 	if pres != sqlite_ok_code {
@@ -277,7 +283,7 @@ fn (db &FtsSqliteDb) q_strings(query string) ![]string {
 	return out
 }
 
-fn (db &FtsSqliteDb) q_fts_hits(query string) ![]FtsSidecarHit {
+fn (db &SqliteDatabase) q_fts_hits(query string) ![]FtsSidecarHit {
 	mut stmt := &C.sqlite3_stmt(unsafe { nil })
 	pres := C.sqlite3_prepare_v2(db.conn, &char(query.str), -1, &stmt, 0)
 	if pres != sqlite_ok_code {
@@ -315,7 +321,7 @@ fn sqlite_stmt_text(stmt &C.sqlite3_stmt, idx int) string {
 	return unsafe { (&char(value)).vstring_with_len(value_len).clone() }
 }
 
-fn (db &FtsSqliteDb) q_f64(query string) !f64 {
+fn (db &SqliteDatabase) q_f64(query string) !f64 {
 	mut stmt := &C.sqlite3_stmt(unsafe { nil })
 	pres := C.sqlite3_prepare_v2(db.conn, &char(query.str), -1, &stmt, 0)
 	if pres != sqlite_ok_code {
@@ -336,8 +342,9 @@ fn (db &FtsSqliteDb) q_f64(query string) !f64 {
 	return value
 }
 
-fn ensure_fts_sidecar_base(mut sidecar FtsSqliteDb) ! {
+fn ensure_fts_sidecar_base(mut sidecar SqliteDatabase) ! {
 	sidecar.exec_none('create table if not exists pollydb_fts_meta (name text primary key, value text not null)')!
+	sidecar.exec_none('create table if not exists pollydb_fts_coverage (index_key text not null, branch_name text not null, commit_cid text not null, primary key(index_key, branch_name))')!
 	sidecar.exec_none("insert or replace into pollydb_fts_meta(name, value) values ('schema_version', '${fts_sidecar_schema_version}')")!
 	sidecar.exec_none('create table if not exists pollydb_fts_indexes (table_name text not null, index_name text primary key, column_name text not null, source_plugin text not null, text_mode text not null, tokenizer text not null, prefix_lengths text not null)')!
 	sidecar.exec_none('create table if not exists pollydb_fts_docid_backfills (docid_table_name text not null, branch_name text not null, primary key(docid_table_name, branch_name))')!
@@ -358,7 +365,7 @@ fn ensure_fts_sidecar_for_specs(mut database PersistentDatabase, specs []TypedTa
 	}
 }
 
-fn ensure_fts_sidecar_index_table(mut sidecar FtsSqliteDb, spec TypedTableSpec, index SchemaIndexDef) ! {
+fn ensure_fts_sidecar_index_table(mut sidecar SqliteDatabase, spec TypedTableSpec, index SchemaIndexDef) ! {
 	table_name := fts_sidecar_table_name(spec.table.name, index.name)
 	docid_table_name := fts_sidecar_docid_table_name(spec.table.name, index.name)
 	cache_key := '${table_name}|${docid_table_name}'
@@ -384,7 +391,7 @@ fn ensure_fts_sidecar_index_table(mut sidecar FtsSqliteDb, spec TypedTableSpec, 
 	sidecar.ensured_indexes[cache_key] = true
 }
 
-fn ensure_fts_sidecar_docid_table(mut sidecar FtsSqliteDb, docid_table_name string) ! {
+fn ensure_fts_sidecar_docid_table(mut sidecar SqliteDatabase, docid_table_name string) ! {
 	table_ident := sqlite_ident(docid_table_name)
 	sidecar.exec_none('create table if not exists ${table_ident} (docid integer primary key, branch_name text not null, row_pk text not null, source_hash text not null default \'\', unique(branch_name, row_pk))')!
 	sidecar.exec_none('alter table ${table_ident} add column source_hash text not null default \'\'') or {}
@@ -457,14 +464,14 @@ fn fts_text_for_row_data(database &PersistentDatabase, table TableDef, row Typed
 	}
 }
 
-fn fts_sidecar_delete_row_prepared(sidecar &FtsSqliteDb, stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string) ! {
+fn fts_sidecar_delete_row_prepared(sidecar &SqliteDatabase, stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string) ! {
 	sidecar.bind_text(stmt, 1, branch_name)!
 	sidecar.bind_text(stmt, 2, row_pk_hex)!
 	sidecar.step_done(stmt)!
 	sqlite_stmt_reset(stmt)
 }
 
-fn fts_sidecar_select_docid_prepared(sidecar &FtsSqliteDb, stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string) !i64 {
+fn fts_sidecar_select_docid_prepared(sidecar &SqliteDatabase, stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string) !i64 {
 	sidecar.bind_text(stmt, 1, branch_name)!
 	sidecar.bind_text(stmt, 2, row_pk_hex)!
 	code := C.sqlite3_step(stmt)
@@ -484,7 +491,7 @@ fn fts_sidecar_select_docid_prepared(sidecar &FtsSqliteDb, stmt &C.sqlite3_stmt,
 	return docid
 }
 
-fn fts_sidecar_select_docids_for_rows(sidecar &FtsSqliteDb, docid_table_name string, branch_name string, row_pk_hexes []string) !map[string]i64 {
+fn fts_sidecar_select_docids_for_rows(sidecar &SqliteDatabase, docid_table_name string, branch_name string, row_pk_hexes []string) !map[string]i64 {
 	if row_pk_hexes.len == 0 {
 		return map[string]i64{}
 	}
@@ -524,7 +531,7 @@ fn fts_sidecar_select_docids_for_rows(sidecar &FtsSqliteDb, docid_table_name str
 	return out
 }
 
-fn fts_sidecar_select_docid_entries_for_rows(sidecar &FtsSqliteDb, docid_table_name string, branch_name string, row_pk_hexes []string) !map[string]FtsDocidEntry {
+fn fts_sidecar_select_docid_entries_for_rows(sidecar &SqliteDatabase, docid_table_name string, branch_name string, row_pk_hexes []string) !map[string]FtsDocidEntry {
 	if row_pk_hexes.len == 0 {
 		return map[string]FtsDocidEntry{}
 	}
@@ -580,7 +587,7 @@ fn fts_text_source_hash(text string) string {
 	return '${text.len}:${crc32.sum(text.bytes())}'
 }
 
-fn fts_sidecar_backfill_docid_map_for_branch(mut sidecar FtsSqliteDb, table_name string, docid_table_name string, branch_name string) ! {
+fn fts_sidecar_backfill_docid_map_for_branch(mut sidecar SqliteDatabase, table_name string, docid_table_name string, branch_name string) ! {
 	cache_key := '${docid_table_name}|${branch_name}'
 	if cache_key in sidecar.docid_backfills {
 		return
@@ -596,7 +603,7 @@ fn fts_sidecar_backfill_docid_map_for_branch(mut sidecar FtsSqliteDb, table_name
 	sidecar.docid_backfills[cache_key] = true
 }
 
-fn fts_sidecar_delete_mapped_row_prepared(sidecar &FtsSqliteDb, select_docid_stmt &C.sqlite3_stmt, delete_fts_stmt &C.sqlite3_stmt, delete_map_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string) ! {
+fn fts_sidecar_delete_mapped_row_prepared(sidecar &SqliteDatabase, select_docid_stmt &C.sqlite3_stmt, delete_fts_stmt &C.sqlite3_stmt, delete_map_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string) ! {
 	docid := fts_sidecar_select_docid_prepared(sidecar, select_docid_stmt, branch_name, row_pk_hex)!
 	if docid > 0 {
 		sidecar.bind_i64(delete_fts_stmt, 1, docid)!
@@ -606,7 +613,7 @@ fn fts_sidecar_delete_mapped_row_prepared(sidecar &FtsSqliteDb, select_docid_stm
 	fts_sidecar_delete_row_prepared(sidecar, delete_map_stmt, branch_name, row_pk_hex)!
 }
 
-fn fts_sidecar_delete_mapped_docid_prepared(sidecar &FtsSqliteDb, delete_fts_stmt &C.sqlite3_stmt, delete_map_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string, docid i64) ! {
+fn fts_sidecar_delete_mapped_docid_prepared(sidecar &SqliteDatabase, delete_fts_stmt &C.sqlite3_stmt, delete_map_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string, docid i64) ! {
 	if docid > 0 {
 		sidecar.bind_i64(delete_fts_stmt, 1, docid)!
 		sidecar.step_done(delete_fts_stmt)!
@@ -615,7 +622,7 @@ fn fts_sidecar_delete_mapped_docid_prepared(sidecar &FtsSqliteDb, delete_fts_stm
 	fts_sidecar_delete_row_prepared(sidecar, delete_map_stmt, branch_name, row_pk_hex)!
 }
 
-fn fts_sidecar_allocate_docid_prepared(sidecar &FtsSqliteDb, insert_map_new_stmt &C.sqlite3_stmt, select_docid_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string, source_hash string) !FtsDocidAllocation {
+fn fts_sidecar_allocate_docid_prepared(sidecar &SqliteDatabase, insert_map_new_stmt &C.sqlite3_stmt, select_docid_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string, source_hash string) !FtsDocidAllocation {
 	sidecar.bind_text(insert_map_new_stmt, 1, branch_name)!
 	sidecar.bind_text(insert_map_new_stmt, 2, row_pk_hex)!
 	sidecar.bind_text(insert_map_new_stmt, 3, source_hash)!
@@ -634,7 +641,7 @@ fn fts_sidecar_allocate_docid_prepared(sidecar &FtsSqliteDb, insert_map_new_stmt
 	}
 }
 
-fn fts_sidecar_upsert_docid_map_prepared(sidecar &FtsSqliteDb, insert_map_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string, docid i64, source_hash string) ! {
+fn fts_sidecar_upsert_docid_map_prepared(sidecar &SqliteDatabase, insert_map_stmt &C.sqlite3_stmt, branch_name string, row_pk_hex string, docid i64, source_hash string) ! {
 	sidecar.bind_text(insert_map_stmt, 1, branch_name)!
 	sidecar.bind_text(insert_map_stmt, 2, row_pk_hex)!
 	sidecar.bind_i64(insert_map_stmt, 3, docid)!
@@ -643,7 +650,7 @@ fn fts_sidecar_upsert_docid_map_prepared(sidecar &FtsSqliteDb, insert_map_stmt &
 	sqlite_stmt_reset(insert_map_stmt)
 }
 
-fn fts_sidecar_insert_rowid_prepared(sidecar &FtsSqliteDb, insert_fts_stmt &C.sqlite3_stmt, docid i64, branch_name string, row_pk_hex string, text string) ! {
+fn fts_sidecar_insert_rowid_prepared(sidecar &SqliteDatabase, insert_fts_stmt &C.sqlite3_stmt, docid i64, branch_name string, row_pk_hex string, text string) ! {
 	sidecar.bind_i64(insert_fts_stmt, 1, docid)!
 	sidecar.bind_text(insert_fts_stmt, 2, branch_name)!
 	sidecar.bind_text(insert_fts_stmt, 3, row_pk_hex)!
@@ -671,7 +678,7 @@ fn fts_write_set_has_relevant_ops(spec_by_name map[string]TypedTableSpec, operat
 	return false
 }
 
-fn fts_sidecar_apply_write_set_for_index(mut sidecar FtsSqliteDb, database &PersistentDatabase, branch_name string, spec TypedTableSpec, index SchemaIndexDef, operations []TypedWriteOp) !FtsSidecarWriteTimings {
+fn fts_sidecar_apply_write_set_for_index(mut sidecar SqliteDatabase, database &PersistentDatabase, branch_name string, spec TypedTableSpec, index SchemaIndexDef, operations []TypedWriteOp) !FtsSidecarWriteTimings {
 	mut timings := FtsSidecarWriteTimings{}
 	mut relevant_ops := []TypedWriteOp{}
 	for op in operations {
@@ -827,6 +834,10 @@ pub fn (mut database PersistentDatabase) apply_fts_write_set(branch_name string,
 	timings.ensure_us += ensure_sw.elapsed().microseconds()
 	mut begin_sw := time.new_stopwatch()
 	database.fts_sidecar.exec_none('begin immediate')!
+	defer {
+		database.fts_sidecar.exec_none('rollback') or {}
+	}
+	database.fts_sidecar.exec_none('delete from pollydb_fts_coverage where branch_name = ${sqlite_text(branch_name)}')!
 	timings.begin_us += begin_sw.elapsed().microseconds()
 	for spec in spec_by_name.values() {
 		for index in spec_fts_indexes(spec) {
@@ -841,7 +852,7 @@ pub fn (mut database PersistentDatabase) apply_fts_write_set(branch_name string,
 	return timings
 }
 
-fn fts_sidecar_optimize_index_table(mut sidecar FtsSqliteDb, table_name string) ! {
+fn fts_sidecar_optimize_index_table(mut sidecar SqliteDatabase, table_name string) ! {
 	sidecar.exec_none("insert into ${sqlite_ident(table_name)}(${sqlite_ident(table_name)}) values('optimize')")!
 }
 
@@ -888,10 +899,14 @@ pub fn (mut database PersistentDatabase) rebuild_fts_indexes_at_branch(branch_na
 	}
 	ensure_fts_sidecar_for_specs(mut database, specs)!
 	database.ensure_fts_sidecar_open()!
-	session := database.begin_session(SessionOptions.for_branch(branch_name))!
+	head := database.branch(branch_name)!.commit_cid
+	session := database.begin_session(SessionOptions{ branch_name: branch_name, commit_cid: head })!
 	database.fts_sidecar.exec_none('begin immediate')!
+	defer {
+		database.fts_sidecar.exec_none('rollback') or {}
+	}
 	for spec in specs {
-		rows := session.scan_table(mut database, spec.table.name, 0) or { []TypedSchemaRow{} }
+		rows := if head == '' { []TypedSchemaRow{} } else { session.scan_table(mut database, spec.table.name, 0)! }
 		for index in spec.indexes {
 			if !index.is_fts() {
 				continue
@@ -915,8 +930,7 @@ pub fn (mut database PersistentDatabase) rebuild_fts_indexes_at_branch(branch_na
 				C.sqlite3_finalize(select_docid_stmt)
 			}
 			for row in rows {
-				text :=
-					(fts_sidecar_document_text(database, spec.table, row, index) or { continue }).clone()
+				text := fts_sidecar_document_text(database, spec.table, row, index)!
 				if text.len == 0 || text.trim_space().len == 0 {
 					continue
 				}
@@ -929,6 +943,8 @@ pub fn (mut database PersistentDatabase) rebuild_fts_indexes_at_branch(branch_na
 			}
 			database.fts_sidecar.exec_none('insert or ignore into pollydb_fts_docid_backfills(docid_table_name, branch_name) values (${sqlite_text(docid_table_name)}, ${sqlite_text(branch_name)})')!
 			fts_sidecar_optimize_index_table(mut database.fts_sidecar, table_name)!
+			key := fts_coverage_key(spec, index)
+			database.fts_sidecar.exec_none('insert or replace into pollydb_fts_coverage(index_key, branch_name, commit_cid) values (${sqlite_text(key)}, ${sqlite_text(branch_name)}, ${sqlite_text(head)})')!
 		}
 	}
 	database.fts_sidecar.exec_none('commit')!
@@ -1077,6 +1093,7 @@ fn markdown_block_visible_text(node vmarkdown.BlockNode, include_code_blocks boo
 			}
 			texts.join(' ').trim_space()
 		}
+		else { '' }
 	}
 }
 

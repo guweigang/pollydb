@@ -170,7 +170,7 @@ fn sync_known_sets_for_branch(mut repo PersistentRepository, branch_name string)
 	for cid in collect_commit_lineage_cids(branch.commit_cid, mut repo.commit_store)! {
 		known_commit_map[cid] = true
 	}
-	commit := repo.commit_store.get(branch.commit_cid)!
+	commit := repo.checkout(branch_name)!
 	for cid in collect_tree_cids(commit.root_cid, mut repo.node_store)! {
 		known_node_map[cid] = true
 	}
@@ -594,10 +594,22 @@ pub fn sync_exchange_for_missing(mut repo PersistentRepository, offer SyncOffer,
 }
 
 pub fn full_sync_exchange_for_offer(mut repo PersistentRepository, offer SyncOffer) !SyncExchange {
-	return build_exchange_from_offer(offer, mut repo.commit_store, mut repo.node_store, SyncCidSet{
-		known: map[string]bool{}
-	}, SyncCidSet{
-		known: map[string]bool{}
+	cids := collect_commit_lineage_cids(offer.target_commit_cid, mut repo.commit_store)!
+	mut roots := []string{cap: cids.len}
+	for cid in cids {
+		commit := repo.commit_store.get(cid)!
+		roots << commit.root_cid
+		for reference in commit.virtual_roots {
+			if reference.root_cid != '' && repo.node_store.has(reference.root_cid) {
+				roots << reference.root_cid
+			}
+		}
+	}
+	known := SyncCidSet{}
+	nodes := discover_missing_tree_cids_from_roots(roots, mut repo.node_store, known)!
+	return sync_exchange_for_missing(mut repo, offer, SyncMissingSet{
+		missing_commit_cids: cids
+		missing_node_cids:   nodes
 	})
 }
 
@@ -682,6 +694,18 @@ pub fn apply_exchange_to_repo(mut repo PersistentRepository, exchange SyncExchan
 
 pub fn import_sync_exchange_objects(mut repo PersistentRepository, exchange SyncExchange) ! {
 	exchange.apply(mut repo.node_store, mut repo.commit_store)!
+}
+
+// sync_branch_fast_forward copies a commit graph without overwriting divergent history.
+pub fn sync_branch_fast_forward(mut source PersistentRepository, source_branch string, mut target PersistentRepository, target_branch string) !Branch {
+	expected := if target.has_branch(target_branch) { target.branch(target_branch)!.commit_cid } else { '' }
+	offer := offer_fast_forward_sync(mut source, source_branch, target_branch, expected)!
+	source_catalog := sync_repository_catalog(source, Branch{ name: source_branch, commit_cid: offer.target_commit_cid })!
+	target_catalog := sync_repository_catalog(target, Branch{ name: target_branch, commit_cid: expected })!
+	publication := catalog_for_repository_import(target_catalog, source_catalog)!
+	exchange := full_sync_exchange_for_offer(mut source, offer)!
+	import_sync_exchange_objects(mut target, exchange)!
+	return target.publish_branch_head(target_branch, expected, offer.target_commit_cid, publication)
 }
 
 pub fn push_branch_to_repo(mut source_repo PersistentRepository, mut target_repo PersistentRepository, branch_name string) !SyncPushResult {
@@ -878,4 +902,28 @@ pub fn pull_branch_to_repo_with_manifest_depth(mut target_repo PersistentReposit
 		exchange: exchange
 		branch: branch
 	}
+}
+
+pub fn offer_fast_forward_sync(mut repo PersistentRepository, source string, target string, expected string) !SyncOffer {
+	head := repo.checkout(source)!
+	if head.cid == '' {
+		return error_with_code('source branch has no commits: ${source}', 55000)
+	}
+	if !commit_is_ancestor(mut repo, expected, head)! {
+		return error_with_code('target branch has diverged; merge before synchronizing', 40001)
+	}
+	session := SyncSession.for_commit(SyncRequest{
+		branch_name:     target
+		local_root_hash: head.root_cid
+	}, expected, head.cid)
+	return session.offer(mut repo.commit_store)
+}
+
+pub fn accept_fast_forward_sync(mut repo PersistentRepository, target string, expected string, exchange SyncExchange) !Branch {
+	import_sync_exchange_objects(mut repo, exchange)!
+	head := repo.commit_store.get(exchange.plan.target_commit_cid)!
+	if !commit_is_ancestor(mut repo, expected, head)! {
+		return error_with_code('target branch has diverged; merge before synchronizing', 40001)
+	}
+	return repo.compare_and_swap_branch_head(target, expected, head.cid)
 }

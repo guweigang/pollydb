@@ -853,3 +853,49 @@ fn test_query_facade_general_fts() {
 	assert result.rows.len == 1
 	assert result.plan.index_name == 'content_text_fts_idx'
 }
+
+fn test_float_index_order_resumes_at_exact_numeric_cursor() ! {
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-query-float-cursor-${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut native := storage.PersistentDatabase.init(dir, 'main')!
+	table := storage.TableDef.new('readings', [
+		storage.ColumnDef.new('id', .string_, false)!,
+		storage.ColumnDef.new('value', .f64_, false)!,
+	], ['id'])!
+	native.register_table(storage.TypedTableSpec.new(table, [
+		storage.SchemaIndexDef.new('by_value', 'value')!,
+	])!)!
+	session := native.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for index, value in [0.00012345678901234567, 0.00012345678901234569, 2.0] {
+		key := index.str()
+		mut row := storage.TypedRowData.new()
+		row.set('id', key)
+		row.set('value', value)
+		writes.put('readings', key.bytes(), row)
+	}
+	session.apply_write_set(mut native, writes, storage.ChunkConfig.default(),
+		storage.CommitMeta{ message: 'float cursor rows' })!
+	native.close()!
+
+	mut database := open_database(dir, 'main')!
+	defer {
+		database.close() or {}
+	}
+	query_session := database.begin_session('main')!
+	request := Request{
+		table_name: 'readings'
+		order_by: Order{ column_name: 'value' }
+		limit: 1
+	}
+	first := query_page(query_session, mut database, request)!
+	assert first.rows[0].primary_key.bytestr() == '0'
+	assert first.cursor.next_continuation_token != ''
+	second := query_page(query_session, mut database, Request{
+		...request
+		continuation_token: first.cursor.next_continuation_token
+	})!
+	assert second.rows[0].primary_key.bytestr() == '1'
+}

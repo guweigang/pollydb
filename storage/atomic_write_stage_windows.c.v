@@ -4,8 +4,8 @@ import time
 
 #include <windows.h>
 
-fn C.FlushFileBuffers(file voidptr) int
-fn C.CloseHandle(object voidptr) int
+fn C.FlushFileBuffers(file voidptr) bool
+fn C.CloseHandle(object voidptr) bool
 fn C.GetLastError() u32
 
 fn write_atomic_stage_windows(path string, data []u8) ! {
@@ -34,7 +34,7 @@ fn write_atomic_stage_windows(path string, data []u8) ! {
 		remaining := data.len - cursor
 		chunk_size := u32(remaining)
 		mut written := u32(0)
-		start := unsafe { &u8(voidptr(usize(data.data) + usize(cursor))) }
+		start := unsafe { &u8(voidptr(uint(data.data) + uint(cursor))) }
 		if !C.WriteFile(handle, start, chunk_size, &written, unsafe { nil }) {
 			return error('failed to write Windows staging file: ${C.GetLastError()}')
 		}
@@ -43,7 +43,7 @@ fn write_atomic_stage_windows(path string, data []u8) ! {
 		}
 		cursor += int(written)
 	}
-	if C.FlushFileBuffers(handle) == 0 {
+	if !C.FlushFileBuffers(handle) {
 		return error('failed to flush Windows staging file: ${C.GetLastError()}')
 	}
 }

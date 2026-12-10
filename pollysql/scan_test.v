@@ -1,0 +1,189 @@
+module pollysql
+
+import os
+import storage
+import time
+import vsql
+
+fn test_filtered_fetch_stops_before_unneeded_native_rows() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-scan-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('samples', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('body', .markdown_, true)!,
+	], ['id'])!
+	db.register_table(storage.TypedTableSpec.new(table, [])!)!
+	native := db.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for id in 1 .. 6 {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i64(id))
+		if id == 5 {
+			row.set('body', storage.MarkdownRef{
+				doc_root_id: 'missing-markdown-content'
+				source_hash: 'missing-source'
+			})
+		} else {
+			row.set_null('body')
+		}
+		writes.put('samples', id.str().bytes(), row)
+	}
+	native.apply_write_set(mut db, writes, storage.ChunkConfig.default(),
+		storage.CommitMeta{ message: 'cursor regression source' })!
+	db.close()!
+
+	mut sql := open(root, 'main', 'main')!
+	defer {
+		sql.close()
+	}
+	mut query := sql.prepare('SELECT id FROM samples WHERE id > 1 OFFSET :offset_count ROWS FETCH FIRST :fetch_count ROWS ONLY')!
+	params := {
+		'offset_count': vsql.new_integer_value(1)
+		'fetch_count':  vsql.new_integer_value(1)
+	}
+	mut rows := query.query(params)!
+	assert (rows.next() or { panic('missing row from limited scan') }).get_int('ID')! == 3
+	assert rows.next() == none
+	rows = sql.query('SELECT id FROM samples FETCH FIRST 0 ROWS ONLY')!
+	assert rows.next() == none
+
+	sql.query('BEGIN')!
+	rows = query.query(params)!
+	assert (rows.next() or { panic('missing row from transaction scan') }).get_int('ID')! == 3
+	assert rows.next() == none
+	sql.query('ROLLBACK')!
+
+	mut scanned_tail := false
+	sql.query('SELECT id FROM samples WHERE id > 1') or {
+		assert err.msg().contains('markdown') && err.msg().contains('.md'), err.msg()
+		scanned_tail = true
+	}
+	assert scanned_tail
+}
+
+fn test_sql_cursor_uses_exact_index_keys_and_loads_projected_index_base_rows() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-index-cursor-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('measurements', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('name', .string_, false)!,
+	], ['id'])!
+	index := storage.SchemaIndexDef.covering_projected('by_id', 'id', ['id'])!
+	spec := storage.TypedTableSpec.new(table, [index])!
+	db.register_table(spec)!
+	native := db.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for id in 1 .. 4 {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i64(id))
+		row.set('name', 'native ${id}')
+		writes.put('measurements', 'native|${id}'.bytes(), row)
+	}
+	native.apply_write_set(mut db, writes, storage.ChunkConfig.default(),
+		storage.CommitMeta{ message: 'native index rows' })!
+	assert native.equality_index_ready(mut db, spec, index)!
+	db.close()!
+
+	mut sql := open(root, 'main', 'main')!
+	defer {
+		sql.close()
+	}
+	mut rows := sql.query('SELECT name FROM measurements WHERE id = 2')!
+	assert (rows.next() or { panic('missing published indexed row') }).get_string('NAME')! == 'native 2'
+	assert rows.next() == none
+	sql.query('BEGIN')!
+	sql.query("UPDATE measurements SET name = 'staged' WHERE id = 2")!
+	rows = sql.query('SELECT name FROM measurements WHERE id = 2')!
+	assert (rows.next() or { panic('missing staged indexed row') }).get_string('NAME')! == 'staged'
+	assert rows.next() == none
+	sql.query('ROLLBACK')!
+}
+
+fn test_sql_equality_scan_waits_for_branch_index_backfill() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-index-backfill-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('readings', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('score', .i64_, false)!,
+	], ['id'])!
+	cfg := storage.ChunkConfig{ ...storage.ChunkConfig.default(), enable_split_backed_working_set: true }
+	db.register_table(storage.TypedTableSpec.new(table, [])!)!
+	mut writes := storage.TypedWriteSet.new()
+	for id, score in [i64(0), 9, 9] {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i64(id + 1))
+		row.set('score', score)
+		writes.put('readings', (id + 1).str().bytes(), row)
+	}
+	db.apply_typed_write_set('main', writes, cfg, storage.CommitMeta{})!
+	index := storage.SchemaIndexDef.covering_projected('by_score', 'score', ['id'])!
+	spec := storage.TypedTableSpec.new(table, [index])!
+	db.register_or_update_table(spec)!
+	mut extra := storage.TypedRowData.new()
+	extra.set('id', i64(4))
+	extra.set('score', i64(9))
+	mut extra_write := storage.TypedWriteSet.new()
+	extra_write.put('readings', '4'.bytes(), extra)
+	partial := db.apply_typed_write_set('main', extra_write, cfg, storage.CommitMeta{})!
+	db.create_branch('before-backfill', partial.update.snapshot.commit.cid)!
+	session := db.open_session('main')!
+	assert !session.equality_index_ready(mut db, spec, index)!
+	assert session.lookup_index(mut db, 'readings', 'by_score', i64(9), 0)!.len == 1
+	db.close()!
+
+	mut sql := open(root, 'main', 'main')!
+	mut rows := sql.query('SELECT id FROM readings WHERE score = 9 ORDER BY id')!
+	for id in 2 .. 5 {
+		assert (rows.next() or { panic('incomplete scan before backfill') }).get_int('ID')! == id
+	}
+	assert rows.next() == none
+	rows = sql.query('SELECT id FROM readings WHERE score = 9 FETCH FIRST 1 ROW ONLY')!
+	assert rows.next() != none
+	assert rows.next() == none
+	sql.query('BEGIN')!
+	sql.query('UPDATE readings SET score = 10 WHERE score = 9')!
+	rows = sql.query('SELECT id FROM readings WHERE score = 10 ORDER BY id')!
+	for id in 2 .. 5 {
+		assert (rows.next() or { panic('incomplete UPDATE before backfill') }).get_int('ID')! == id
+	}
+	assert rows.next() == none
+	sql.query('ROLLBACK')!
+	sql.close()
+
+	db = storage.open_database(root, 'main')!
+	rebuilt := db.rebuild_indexes_at_branch('main', ['readings'], cfg)!
+	assert rebuilt.snapshot.commit.virtual_roots.any(it.name == 'typed_split:readings:rows')
+	main := db.open_session('main')!
+	before := db.open_session('before-backfill')!
+	assert main.equality_index_ready(mut db, spec, index)!
+	assert !before.equality_index_ready(mut db, spec, index)!
+	db.close()!
+
+	sql = open(root, 'main', 'before-backfill')!
+	rows = sql.query('SELECT COUNT(*) AS hit_count FROM readings WHERE score = 9')!
+	assert (rows.next() or { panic('missing branch count') }).get_int('HIT_COUNT')! == 3
+	sql.close()
+
+	sql = open(root, 'main', 'main')!
+	sql.query('DELETE FROM readings WHERE score = 9')!
+	rows = sql.query('SELECT id FROM readings ORDER BY id')!
+	assert (rows.next() or { panic('missing unmatched row') }).get_int('ID')! == 1
+	assert rows.next() == none
+	sql.close()
+
+	db = storage.open_database(root, 'main')!
+	assert db.open_session('main')!.equality_index_ready(mut db, spec, index)!
+	tree := db.tree_at_branch('main')!
+	db.commit_to_branch('main', tree, storage.CommitMeta{ message: 'raw tree publication' })!
+	assert !db.open_session('main')!.equality_index_ready(mut db, spec, index)!
+	db.close()!
+}

@@ -77,6 +77,7 @@ pub:
 	json_field_type         ColumnType
 	stores_row              bool
 	stored_columns          []string
+	key_columns             []string
 }
 
 pub struct IndexedSchemaView {
@@ -673,7 +674,7 @@ pub fn SchemaIndexDef.embedding_markdown(name string, column string, scope memor
 	}
 }
 
-pub fn SchemaIndexDef.field_selector(name string, column string, plugin_name string, selector string, value_type ColumnType, stores_row bool) !SchemaIndexDef {
+pub fn SchemaIndexDef.from_field_selector(name string, column string, plugin_name string, selector string, value_type ColumnType, stores_row bool) !SchemaIndexDef {
 	if name.len == 0 {
 		return error('schema index name cannot be empty')
 	}
@@ -838,7 +839,18 @@ pub fn (index SchemaIndexDef) target_label() string {
 	return '${index.column}.${index.json_field}'
 }
 
+pub fn (index SchemaIndexDef) is_composite() bool {
+	return index.key_columns.len > 0
+}
+
+pub fn (index SchemaIndexDef) indexes_column(name string) bool {
+	return index.column == name || name in index.key_columns
+}
+
 pub fn (index SchemaIndexDef) value_column(table TableDef) !ColumnDef {
+	if index.is_composite() {
+		return ColumnDef.new('composite_key', .bytes_, false)
+	}
 	if index.is_fts() {
 		return ColumnDef.new('fts_text', .string_, false)
 	}
@@ -863,7 +875,7 @@ pub fn IndexedSchemaView.new(schema SchemaView, indexes []SchemaIndexDef) !Index
 		if !schema.codec.has_column(index.column) {
 			return error('schema index column not in codec: ${index.column}')
 		}
-		if index.is_json_path() || index.is_field_selector() || index.is_fts()
+		if index.is_composite() || index.is_json_path() || index.is_field_selector() || index.is_fts()
 			|| index.is_embedding() {
 			return error('schema json-path indexes are only supported by typed tables')
 		}

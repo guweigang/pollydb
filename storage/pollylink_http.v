@@ -1,7 +1,7 @@
 module storage
 
 import encoding.base64
-import json
+import json2
 import net.http
 import os
 import pollyhub
@@ -108,6 +108,14 @@ struct SidecarColumnDefDto {
 	nullable    bool
 	aggregate   string
 	enum_values []string
+	integer_bits u8
+	character_width int
+	fixed_characters bool
+	sql_temporal_kind string
+	sql_temporal_precision int
+	sql_fixed_kind string
+	sql_fixed_precision int
+	sql_fixed_scale int
 }
 
 struct SidecarIndexDefDto {
@@ -594,6 +602,14 @@ pub:
 	nullable    bool
 	aggregate   string
 	enum_values []string
+	integer_bits u8
+	character_width int
+	fixed_characters bool
+	sql_temporal_kind string
+	sql_temporal_precision int
+	sql_fixed_kind string
+	sql_fixed_precision int
+	sql_fixed_scale int
 }
 
 struct SidecarIndexDef {
@@ -1317,7 +1333,7 @@ fn json_ok(body string) http.Response {
 }
 
 fn json_error(status http.Status, message string) http.Response {
-	payload := json.encode(ErrorDto{
+	payload := json2.encode(ErrorDto{
 		error: message
 	})
 	mut resp := http.Response{
@@ -1371,6 +1387,7 @@ fn sidecar_decode_index_query_value(raw string, column ColumnDef) !ColumnValue {
 		.i64_ {
 			ColumnValue(raw.i64())
 		}
+		.f32_, .f64_ { ColumnValue(parse_float_column_value(column, raw)!) }
 		.string_, .enum_, .json_, .datetime_ {
 			ColumnValue(raw)
 		}
@@ -1401,6 +1418,7 @@ fn sidecar_render_column_value(value ColumnValue) string {
 		i64 {
 			value.str()
 		}
+		f64 { value.strsci(16) }
 		string {
 			value
 		}
@@ -1414,6 +1432,8 @@ fn sidecar_column_type_name(typ ColumnType) string {
 	return match typ {
 		.bool_ { 'bool' }
 		.i64_ { 'i64' }
+		.f32_ { 'f32' }
+		.f64_ { 'f64' }
 		.string_ { 'string' }
 		.bytes_ { 'bytes' }
 		.enum_ { 'enum' }
@@ -1985,14 +2005,22 @@ struct PollyLinkSidecarHandler {
 pub:
 	root_dir       string
 	default_branch string
+	authorized_identity ?pollyhub.RequestIdentity
+	managed_branch_modes map[string]pollyhub.WriteMode
 }
 
 fn (handler PollyLinkSidecarHandler) request_identity(req http.Request) !PollyHubRequestIdentity {
+	if identity := handler.authorized_identity {
+		return identity
+	}
 	authorization := req.header.get(.authorization) or { '' }
 	return authenticate_pollyhub_request(handler.root_dir, authorization)
 }
 
 fn (handler PollyLinkSidecarHandler) audit(identity PollyHubRequestIdentity, action string, repo_name string, branch_name string, allowed bool, detail string) {
+	if handler.authorized_identity != none {
+		return
+	}
 	append_pollyhub_audit_entry(handler.root_dir, PollyHubAuditEntry{
 		timestamp:   pollyhub_now_unix()
 		actor:       identity.actor
@@ -2005,6 +2033,9 @@ fn (handler PollyLinkSidecarHandler) audit(identity PollyHubRequestIdentity, act
 }
 
 fn (handler PollyLinkSidecarHandler) audit_auth_failure(action string, repo_name string, branch_name string, detail string) {
+	if handler.authorized_identity != none {
+		return
+	}
 	append_pollyhub_audit_entry(handler.root_dir, PollyHubAuditEntry{
 		timestamp:   pollyhub_now_unix()
 		actor:       'anonymous'
@@ -2017,6 +2048,9 @@ fn (handler PollyLinkSidecarHandler) audit_auth_failure(action string, repo_name
 }
 
 fn (handler PollyLinkSidecarHandler) enforce_rate_limit(identity PollyHubRequestIdentity, action string, repo_name string, branch_name string) ! {
+	if handler.authorized_identity != none {
+		return
+	}
 	policy := pollyhub_rate_limit_policy(handler.root_dir) or { return }
 	if policy.requests_per_minute <= 0 {
 		return
@@ -2049,7 +2083,7 @@ fn (handler PollyLinkSidecarHandler) serve_offer(req http.Request) http.Response
 		handler.audit_auth_failure('sync_offer', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SyncOfferRequestDto, req.data) or {
+	payload := json2.decode[SyncOfferRequestDto](req.data) or {
 		handler.audit(identity, 'sync_offer', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2093,7 +2127,7 @@ fn (handler PollyLinkSidecarHandler) serve_offer(req http.Request) http.Response
 		}
 		handler.audit(identity, 'sync_offer', payload.repo_name, payload.branch_name,
 			true, 'manifest')
-		return json_ok(json.encode(SyncOfferEnvelopeDto{
+		return json_ok(json2.encode(SyncOfferEnvelopeDto{
 			offer:        sync_offer_to_dto(effective_offer)
 			manifest:     sync_manifest_to_dto(manifest)
 			has_manifest: true
@@ -2101,7 +2135,7 @@ fn (handler PollyLinkSidecarHandler) serve_offer(req http.Request) http.Response
 	}
 	handler.audit(identity, 'sync_offer', payload.repo_name, payload.branch_name, true,
 		'regular')
-	return json_ok(json.encode(SyncOfferEnvelopeDto{
+	return json_ok(json2.encode(SyncOfferEnvelopeDto{
 		offer:        sync_offer_to_dto(effective_offer)
 		has_manifest: false
 	}))
@@ -2112,7 +2146,7 @@ fn (handler PollyLinkSidecarHandler) serve_missing(req http.Request) http.Respon
 		handler.audit_auth_failure('sync_missing', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SyncNegotiateRequestDto, req.data) or {
+	payload := json2.decode[SyncNegotiateRequestDto](req.data) or {
 		handler.audit(identity, 'sync_missing', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2147,7 +2181,7 @@ fn (handler PollyLinkSidecarHandler) serve_missing(req http.Request) http.Respon
 	}
 	handler.audit(identity, 'sync_missing', payload.repo_name, payload.offer.request_branch_name,
 		true, '')
-	return json_ok(json.encode(sync_missing_set_to_dto(missing)))
+	return json_ok(json2.encode(sync_missing_set_to_dto(missing)))
 }
 
 fn (handler PollyLinkSidecarHandler) serve_exchange(req http.Request) http.Response {
@@ -2155,7 +2189,7 @@ fn (handler PollyLinkSidecarHandler) serve_exchange(req http.Request) http.Respo
 		handler.audit_auth_failure('sync_exchange', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SyncExchangeRequestDto, req.data) or {
+	payload := json2.decode[SyncExchangeRequestDto](req.data) or {
 		handler.audit(identity, 'sync_exchange', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2183,7 +2217,7 @@ fn (handler PollyLinkSidecarHandler) serve_exchange(req http.Request) http.Respo
 	}
 	handler.audit(identity, 'sync_exchange', payload.repo_name, payload.offer.request_branch_name,
 		true, 'packets=${exchange.packets.len}')
-	return json_ok(json.encode(sync_exchange_to_dto(exchange)))
+	return json_ok(json2.encode(sync_exchange_to_dto(exchange)))
 }
 
 fn (handler PollyLinkSidecarHandler) serve_exchange_full(req http.Request) http.Response {
@@ -2191,7 +2225,7 @@ fn (handler PollyLinkSidecarHandler) serve_exchange_full(req http.Request) http.
 		handler.audit_auth_failure('sync_exchange_full', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SyncFullExchangeRequestDto, req.data) or {
+	payload := json2.decode[SyncFullExchangeRequestDto](req.data) or {
 		handler.audit(identity, 'sync_exchange_full', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2218,7 +2252,7 @@ fn (handler PollyLinkSidecarHandler) serve_exchange_full(req http.Request) http.
 	}
 	handler.audit(identity, 'sync_exchange_full', payload.repo_name, payload.offer.request_branch_name,
 		true, 'packets=${exchange.packets.len}')
-	return json_ok(json.encode(sync_exchange_to_dto(exchange)))
+	return json_ok(json2.encode(sync_exchange_to_dto(exchange)))
 }
 
 fn (handler PollyLinkSidecarHandler) serve_apply(req http.Request) http.Response {
@@ -2226,7 +2260,7 @@ fn (handler PollyLinkSidecarHandler) serve_apply(req http.Request) http.Response
 		handler.audit_auth_failure('sync_apply', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SyncApplyRequestDto, req.data) or {
+	payload := json2.decode[SyncApplyRequestDto](req.data) or {
 		handler.audit(identity, 'sync_apply', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2250,8 +2284,12 @@ fn (handler PollyLinkSidecarHandler) serve_apply(req http.Request) http.Response
 	defer {
 		repo.close() or {}
 	}
-	policy := sidecar_branch_policy_info(handler.root_dir, repo.repo.default_branch, payload.repo_name,
-		exchange.session.request.branch_name)
+	policy := if handler.authorized_identity != none {
+		SidecarBranchPolicyInfo{ allow_push: true }
+	} else {
+		sidecar_branch_policy_info(handler.root_dir, repo.repo.default_branch, payload.repo_name,
+			exchange.session.request.branch_name)
+	}
 	if !policy.allow_push {
 		handler.audit(identity, 'sync_apply', payload.repo_name, exchange.session.request.branch_name,
 			false, 'push to branch disabled by policy')
@@ -2275,7 +2313,7 @@ fn (handler PollyLinkSidecarHandler) serve_apply(req http.Request) http.Response
 		return json_error(.bad_request, err.msg())
 	}
 	handler.audit(identity, 'sync_apply', payload.repo_name, branch.name, true, 'commit=${branch.commit_cid}')
-	return json_ok(json.encode(branch_to_dto(branch)))
+	return json_ok(json2.encode(branch_to_dto(branch)))
 }
 
 fn (handler PollyLinkSidecarHandler) serve_list_repos(req http.Request) http.Response {
@@ -2290,7 +2328,7 @@ fn (handler PollyLinkSidecarHandler) serve_list_repos(req http.Request) http.Res
 		return json_error(.too_many_requests, err.msg())
 	}
 	handler.audit(identity, 'list_repos', '.', '', true, 'repos=${repos.len}')
-	return json_ok(json.encode(SidecarRepoListDto{
+	return json_ok(json2.encode(SidecarRepoListDto{
 		repos: repos
 	}))
 }
@@ -2323,7 +2361,7 @@ fn (handler PollyLinkSidecarHandler) serve_repo_summaries(req http.Request) http
 		infos = infos[..limit].clone()
 	}
 	handler.audit(identity, 'repo_summaries', '.', '', true, 'repos=${infos.len}')
-	return json_ok(json.encode(SidecarRepoSummaryListDto{
+	return json_ok(json2.encode(SidecarRepoSummaryListDto{
 		repos: infos
 	}))
 }
@@ -2350,7 +2388,7 @@ fn (handler PollyLinkSidecarHandler) serve_repo_info(req http.Request) http.Resp
 	}
 	info := sidecar_repository_info(handler.root_dir, mut repo, repo_name)
 	handler.audit(identity, 'repo_info', repo_name, '', true, info.default_sync_policy)
-	return json_ok(json.encode(SidecarRepoInfoQueryDto{
+	return json_ok(json2.encode(SidecarRepoInfoQueryDto{
 		repo: info
 	}))
 }
@@ -2406,7 +2444,7 @@ fn (handler PollyLinkSidecarHandler) serve_governance_status(req http.Request) h
 		}
 	}
 	handler.audit(identity, 'governance_status', '.', '', true, 'repos=${repo_count}')
-	return json_ok(json.encode(SidecarGovernanceStatusDto{
+	return json_ok(json2.encode(SidecarGovernanceStatusDto{
 		auth_enabled:        governance.tokens.len > 0
 		token_count:         governance.tokens.len
 		repo_count:          repo_count
@@ -2444,7 +2482,7 @@ fn (handler PollyLinkSidecarHandler) serve_list_branches(req http.Request) http.
 		branches << branch_to_dto(repo.branch(name) or { continue })
 	}
 	handler.audit(identity, 'list_branches', repo_name, '', true, 'branches=${branches.len}')
-	return json_ok(json.encode(SidecarBranchListDto{
+	return json_ok(json2.encode(SidecarBranchListDto{
 		branches: branches
 	}))
 }
@@ -2479,7 +2517,7 @@ fn (handler PollyLinkSidecarHandler) serve_branch_status(req http.Request) http.
 		return json_error(.bad_request, err.msg())
 	}
 	handler.audit(identity, 'branch_status', repo_name, branch_name, true, status.merge_relation)
-	return json_ok(json.encode(status))
+	return json_ok(json2.encode(status))
 }
 
 fn (handler PollyLinkSidecarHandler) serve_branch_statuses(req http.Request) http.Response {
@@ -2500,7 +2538,7 @@ fn (handler PollyLinkSidecarHandler) serve_branch_statuses(req http.Request) htt
 		return json_error(.internal_server_error, err.msg())
 	}
 	handler.audit(identity, 'branch_statuses', repo_name, '', true, 'branches=${rows.len}')
-	return json_ok(json.encode(SidecarBranchStatusListDto{
+	return json_ok(json2.encode(SidecarBranchStatusListDto{
 		branches: rows
 	}))
 }
@@ -2539,7 +2577,7 @@ fn (handler PollyLinkSidecarHandler) serve_projector_value(req http.Request) htt
 		return json_error(.bad_request, err.msg())
 	}
 	handler.audit(identity, 'projector_value', repo_name, branch_name, true, projector_name)
-	return json_ok(json.encode(SidecarProjectorValueDto{
+	return json_ok(json2.encode(SidecarProjectorValueDto{
 		name:                         value.projection.name
 		branch_name:                  value.branch_name
 		value:                        value.value
@@ -2608,7 +2646,7 @@ fn (handler PollyLinkSidecarHandler) serve_markdown_metric(req http.Request) htt
 		return json_error(.bad_request, err.msg())
 	}
 	handler.audit(identity, 'markdown_metric', repo_name, branch_name, true, '${table_name}.${column_name}:${selector}')
-	return json_ok(json.encode(SidecarMarkdownMetricDto{
+	return json_ok(json2.encode(SidecarMarkdownMetricDto{
 		branch_name: branch_name
 		table_name:  table_name
 		column_name: column_name
@@ -2662,6 +2700,14 @@ fn (handler PollyLinkSidecarHandler) serve_table_spec(req http.Request) http.Res
 			nullable:    column.nullable
 			aggregate:   sidecar_column_aggregate_name(column.aggregate)
 			enum_values: column.enum_values.clone()
+			integer_bits: column.integer_bits
+			character_width: column.character_width
+			fixed_characters: column.fixed_characters
+			sql_temporal_kind: if column.sql_temporal_kind == .none { '' } else { column.sql_temporal_kind.str() }
+			sql_temporal_precision: column.sql_temporal_precision
+			sql_fixed_kind: if column.sql_fixed_kind == .none { '' } else { column.sql_fixed_kind.str() }
+			sql_fixed_precision: column.sql_fixed_precision
+			sql_fixed_scale: column.sql_fixed_scale
 		}
 	}
 	mut indexes := []SidecarIndexDefDto{cap: spec.indexes.len}
@@ -2680,7 +2726,7 @@ fn (handler PollyLinkSidecarHandler) serve_table_spec(req http.Request) http.Res
 		}
 	}
 	handler.audit(identity, 'table_spec', repo_name, branch_name, true, table_name)
-	return json_ok(json.encode(SidecarTableSpecDto{
+	return json_ok(json2.encode(SidecarTableSpecDto{
 		branch_name: branch_name
 		table_name:  spec.table.name
 		primary_key: spec.table.primary_key.clone()
@@ -2818,7 +2864,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_schema(req http.Request) http.R
 		}
 	}
 	handler.audit(identity, 'query_schema', repo_name, branch_name, true, table_name)
-	return json_ok(json.encode(SidecarQuerySchemaDto{
+	return json_ok(json2.encode(SidecarQuerySchemaDto{
 		branch_name:                 branch_name
 		table_name:                  schema.table_name
 		primary_key:                 schema.primary_key.clone()
@@ -2838,7 +2884,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_plan_preview(req http.Request) 
 		handler.audit_auth_failure('query_plan_preview', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarQueryRowsPostRequestDto, req.data) or {
+	payload := json2.decode[SidecarQueryRowsPostRequestDto](req.data) or {
 		handler.audit(identity, 'query_plan_preview', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2915,7 +2961,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_plan_preview(req http.Request) 
 	}
 	handler.audit(identity, 'query_plan_preview', payload.repo_name, payload.branch_name,
 		true, '${payload.table_name}:${preview.plan.strategy}')
-	return json_ok(json.encode(SidecarQueryPlanPreviewDto{
+	return json_ok(json2.encode(SidecarQueryPlanPreviewDto{
 		branch_name:                 payload.branch_name
 		table_name:                  payload.table_name
 		filters:                     payload.filters.clone()
@@ -2942,7 +2988,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_fts_preview(req http.Request) h
 		handler.audit_auth_failure('query_fts_preview', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarFtsQueryRequestDto, req.data) or {
+	payload := json2.decode[SidecarFtsQueryRequestDto](req.data) or {
 		handler.audit(identity, 'query_fts_preview', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -2998,7 +3044,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_fts_preview(req http.Request) h
 	}
 	handler.audit(identity, 'query_fts_preview', payload.repo_name, payload.branch_name,
 		true, '${payload.table_name}:${preview.plan.strategy}')
-	return json_ok(json.encode(SidecarFtsQueryPreviewDto{
+	return json_ok(json2.encode(SidecarFtsQueryPreviewDto{
 		branch_name: payload.branch_name
 		table_name:  payload.table_name
 		column_name: payload.column_name
@@ -3024,7 +3070,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_fts(req http.Request) http.Resp
 		handler.audit_auth_failure('query_fts', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarFtsQueryRequestDto, req.data) or {
+	payload := json2.decode[SidecarFtsQueryRequestDto](req.data) or {
 		handler.audit(identity, 'query_fts', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -3080,7 +3126,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_fts(req http.Request) http.Resp
 	}
 	handler.audit(identity, 'query_fts', payload.repo_name, payload.branch_name, true,
 		'${payload.table_name}:${result.plan.strategy}')
-	return json_ok(json.encode(SidecarFtsQueryResultDto{
+	return json_ok(json2.encode(SidecarFtsQueryResultDto{
 		branch_name:    payload.branch_name
 		table_name:     payload.table_name
 		column_name:    payload.column_name
@@ -3099,7 +3145,7 @@ fn (handler PollyLinkSidecarHandler) serve_general_query_fts_preview(req http.Re
 		handler.audit_auth_failure('general_query_fts_preview', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarGeneralFtsQueryRequestDto, req.data) or {
+	payload := json2.decode[SidecarGeneralFtsQueryRequestDto](req.data) or {
 		handler.audit(identity, 'general_query_fts_preview', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -3147,7 +3193,7 @@ fn (handler PollyLinkSidecarHandler) serve_general_query_fts_preview(req http.Re
 	}
 	handler.audit(identity, 'general_query_fts_preview', payload.repo_name, payload.branch_name,
 		true, '${payload.table_name}:${plan.strategy}')
-	return json_ok(json.encode(SidecarGeneralFtsQueryPreviewDto{
+	return json_ok(json2.encode(SidecarGeneralFtsQueryPreviewDto{
 		branch_name: payload.branch_name
 		table_name:  payload.table_name
 		index_name:  payload.index_name
@@ -3162,7 +3208,7 @@ fn (handler PollyLinkSidecarHandler) serve_general_query_fts(req http.Request) h
 		handler.audit_auth_failure('general_query_fts', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarGeneralFtsQueryRequestDto, req.data) or {
+	payload := json2.decode[SidecarGeneralFtsQueryRequestDto](req.data) or {
 		handler.audit(identity, 'general_query_fts', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -3211,7 +3257,7 @@ fn (handler PollyLinkSidecarHandler) serve_general_query_fts(req http.Request) h
 	}
 	handler.audit(identity, 'general_query_fts', payload.repo_name, payload.branch_name,
 		true, '${payload.table_name}:${result.plan.strategy}')
-	return json_ok(json.encode(SidecarGeneralFtsQueryResultDto{
+	return json_ok(json2.encode(SidecarGeneralFtsQueryResultDto{
 		branch_name:    payload.branch_name
 		table_name:     payload.table_name
 		index_name:     payload.index_name
@@ -3279,7 +3325,7 @@ fn (handler PollyLinkSidecarHandler) serve_markdown_query(req http.Request) http
 			return json_error(.bad_request, err.msg())
 		}
 		handler.audit(identity, 'markdown_query', repo_name, branch_name, true, '${table_name}.${column_name}:${selector}')
-		return json_ok(json.encode(SidecarMarkdownQueryDto{
+		return json_ok(json2.encode(SidecarMarkdownQueryDto{
 			branch_name:         branch_name
 			table_name:          table_name
 			column_name:         column_name
@@ -3338,7 +3384,7 @@ fn (handler PollyLinkSidecarHandler) serve_markdown_query(req http.Request) http
 		dto_rows << sidecar_typed_row_dto(row)
 	}
 	handler.audit(identity, 'markdown_query', repo_name, branch_name, true, '${table_name}.${index_name}:${rows.len}')
-	return json_ok(json.encode(SidecarMarkdownQueryDto{
+	return json_ok(json2.encode(SidecarMarkdownQueryDto{
 		branch_name:         branch_name
 		table_name:          table_name
 		index_name:          index_name
@@ -3434,7 +3480,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_rows(req http.Request) http.Res
 		select_columns, start_primary_key, start_index_value_raw, continuation_token,
 		page)
 	handler.audit(identity, 'query_rows', repo_name, branch_name, true, '${table_name}.${column_name}:${page.rows.len}')
-	return json_ok(json.encode(dto))
+	return json_ok(json2.encode(dto))
 }
 
 // Historical POST query endpoint. The path name is retained for compatibility,
@@ -3444,7 +3490,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_rows_post(req http.Request) htt
 		handler.audit_auth_failure('query_rows', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarQueryRowsPostRequestDto, req.data) or {
+	payload := json2.decode[SidecarQueryRowsPostRequestDto](req.data) or {
 		handler.audit(identity, 'query_rows', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -3577,7 +3623,7 @@ fn (handler PollyLinkSidecarHandler) serve_query_rows_post(req http.Request) htt
 		payload.continuation_token, page)
 	handler.audit(identity, 'query_rows', payload.repo_name, payload.branch_name, true,
 		'${payload.table_name}:${page.rows.len}')
-	return json_ok(json.encode(dto))
+	return json_ok(json2.encode(dto))
 }
 
 // Builds the legacy `/v1/query-rows` envelope from the canonical page result.
@@ -3710,7 +3756,7 @@ fn (handler PollyLinkSidecarHandler) serve_index_lookup(req http.Request) http.R
 		dto_rows << sidecar_typed_row_dto(row)
 	}
 	handler.audit(identity, 'index_lookup', repo_name, branch_name, true, '${table_name}.${index_name}:${rows.len}')
-	return json_ok(json.encode(SidecarIndexLookupDto{
+	return json_ok(json2.encode(SidecarIndexLookupDto{
 		branch_name:         branch_name
 		table_name:          table_name
 		index_name:          index_name
@@ -3799,7 +3845,7 @@ fn (handler PollyLinkSidecarHandler) serve_index_lookup_prefix(req http.Request)
 		dto_rows << sidecar_typed_row_dto(row)
 	}
 	handler.audit(identity, 'index_lookup_prefix', repo_name, branch_name, true, '${table_name}.${index_name}:${rows.len}')
-	return json_ok(json.encode(SidecarIndexLookupDto{
+	return json_ok(json2.encode(SidecarIndexLookupDto{
 		branch_name:         branch_name
 		table_name:          table_name
 		index_name:          index_name
@@ -3815,7 +3861,7 @@ fn (handler PollyLinkSidecarHandler) serve_open_repo(req http.Request) http.Resp
 		handler.audit_auth_failure('open_repo', '', '', err.msg())
 		return json_error(.unauthorized, err.msg())
 	}
-	payload := json.decode(SidecarRepoOpenRequestDto, req.data) or {
+	payload := json2.decode[SidecarRepoOpenRequestDto](req.data) or {
 		handler.audit(identity, 'open_repo', '', '', false, err.msg())
 		return json_error(.bad_request, err.msg())
 	}
@@ -3846,7 +3892,7 @@ fn (handler PollyLinkSidecarHandler) serve_open_repo(req http.Request) http.Resp
 	}
 	info := sidecar_repository_info(handler.root_dir, mut repo, payload.repo_name)
 	handler.audit(identity, 'open_repo', payload.repo_name, '', true, info.default_branch)
-	return json_ok(json.encode(info))
+	return json_ok(json2.encode(info))
 }
 
 fn (handler PollyLinkSidecarHandler) serve_branch_activity(req http.Request) http.Response {
@@ -3882,7 +3928,7 @@ fn (handler PollyLinkSidecarHandler) serve_branch_activity(req http.Request) htt
 		return json_error(.internal_server_error, err.msg())
 	}
 	handler.audit(identity, 'branch_activity', repo_name, branch_name, true, '')
-	return json_ok(json.encode(SidecarBranchActivityDto{
+	return json_ok(json2.encode(SidecarBranchActivityDto{
 		branch:       branch_to_dto(branch)
 		root_cid:     commit.root_cid
 		parent_count: commit.parent_cids.len
@@ -3927,7 +3973,7 @@ fn (handler PollyLinkSidecarHandler) serve_branch_log(req http.Request) http.Res
 		rows << commit_to_dto(commit)
 	}
 	handler.audit(identity, 'branch_log', repo_name, branch_name, true, 'commits=${rows.len}')
-	return json_ok(json.encode(SidecarBranchLogDto{
+	return json_ok(json2.encode(SidecarBranchLogDto{
 		commits: rows
 	}))
 }
@@ -3963,7 +4009,7 @@ fn (handler PollyLinkSidecarHandler) serve_repo_activity(req http.Request) http.
 		entries = entries[..limit].clone()
 	}
 	handler.audit(identity, 'repo_activity', repo_name, '', true, 'entries=${entries.len}')
-	return json_ok(json.encode(SidecarRepoActivityDto{
+	return json_ok(json2.encode(SidecarRepoActivityDto{
 		entries: entries
 	}))
 }
@@ -3995,7 +4041,7 @@ fn (handler PollyLinkSidecarHandler) serve_global_activity(req http.Request) htt
 		}
 	}
 	handler.audit(identity, 'global_activity', '.', '', true, 'entries=${entries.len}')
-	return json_ok(json.encode(SidecarGlobalActivityDto{
+	return json_ok(json2.encode(SidecarGlobalActivityDto{
 		entries: entries
 	}))
 }
@@ -4103,25 +4149,25 @@ fn (handler PollyLinkSidecarHandler) handle(req http.Request) http.Response {
 	return json_error(.not_found, 'unknown route: ${path}')
 }
 
+// handle_authorized_repository_http serves requests checked by the daemon's Meta-backed PollyHub gateway.
+pub fn handle_authorized_repository_http(root_dir string, default_branch string, name string, user string, modes map[string]pollyhub.WriteMode, req http.Request, sidecar bool) http.Response {
+	handler := PollyLinkSidecarHandler{
+		root_dir: root_dir
+		default_branch: default_branch
+		authorized_identity: pollyhub.RequestIdentity{ actor: user, auth_enabled: true, global_admin: true }
+		managed_branch_modes: modes
+	}
+	if sidecar {
+		return handler.handle(req)
+	}
+	return handler.github_repository(req, name)
+}
+
 pub fn handle_pollylink_sidecar_request(root_dir string, default_branch string, req http.Request) http.Response {
 	return PollyLinkSidecarHandler{
 		root_dir:       root_dir
 		default_branch: default_branch
 	}.handle(req)
-}
-
-fn start_pollylink_sidecar(root_dir string, default_branch string, addr string) !&http.Server {
-	mut server := &http.Server{
-		addr:                 addr
-		handler:              PollyLinkSidecarHandler{
-			root_dir:       root_dir
-			default_branch: default_branch
-		}
-		show_startup_message: false
-	}
-	spawn server.listen_and_serve()
-	server.wait_till_running()!
-	return server
 }
 
 struct PollyLinkClient {
@@ -4226,13 +4272,13 @@ fn (client PollyLinkClient) get(path string) !http.Response {
 }
 
 fn (client PollyLinkClient) offer(branch_name string, target_branch string, prediction_depth int) !PollyLinkOfferEnvelope {
-	response := client.post_json('/v1/sync/offer', json.encode(SyncOfferRequestDto{
+	response := client.post_json('/v1/sync/offer', json2.encode(SyncOfferRequestDto{
 		repo_name:        client.repo_name
 		branch_name:      branch_name
 		target_branch:    target_branch
 		prediction_depth: prediction_depth
 	}))!
-	payload := json.decode(SyncOfferEnvelopeDto, response.body)!
+	payload := json2.decode[SyncOfferEnvelopeDto](response.body)!
 	return PollyLinkOfferEnvelope{
 		offer:    sync_offer_from_dto(payload.offer)
 		manifest: sync_manifest_from_dto(payload.manifest)
@@ -4240,51 +4286,51 @@ fn (client PollyLinkClient) offer(branch_name string, target_branch string, pred
 }
 
 fn (client PollyLinkClient) negotiate_missing(offer SyncOffer, manifest SyncManifest, use_manifest bool) !SyncMissingSet {
-	response := client.post_json('/v1/sync/missing', json.encode(SyncNegotiateRequestDto{
+	response := client.post_json('/v1/sync/missing', json2.encode(SyncNegotiateRequestDto{
 		repo_name:    client.repo_name
 		offer:        sync_offer_to_dto(offer)
 		manifest:     sync_manifest_to_dto(manifest)
 		use_manifest: use_manifest
 	}))!
-	payload := json.decode(SyncMissingSetDto, response.body)!
+	payload := json2.decode[SyncMissingSetDto](response.body)!
 	return sync_missing_set_from_dto(payload)
 }
 
 fn (client PollyLinkClient) fetch_exchange(offer SyncOffer, missing SyncMissingSet) !SyncExchange {
-	response := client.post_json('/v1/sync/exchange', json.encode(SyncExchangeRequestDto{
+	response := client.post_json('/v1/sync/exchange', json2.encode(SyncExchangeRequestDto{
 		repo_name: client.repo_name
 		offer:     sync_offer_to_dto(offer)
 		missing:   sync_missing_set_to_dto(missing)
 	}))!
-	payload := json.decode(SyncExchangeDto, response.body)!
+	payload := json2.decode[SyncExchangeDto](response.body)!
 	return sync_exchange_from_dto(payload)
 }
 
 fn (client PollyLinkClient) fetch_full_exchange(offer SyncOffer) !SyncExchange {
-	response := client.post_json('/v1/sync/exchange-full', json.encode(SyncFullExchangeRequestDto{
+	response := client.post_json('/v1/sync/exchange-full', json2.encode(SyncFullExchangeRequestDto{
 		repo_name: client.repo_name
 		offer:     sync_offer_to_dto(offer)
 	}))!
-	payload := json.decode(SyncExchangeDto, response.body)!
+	payload := json2.decode[SyncExchangeDto](response.body)!
 	return sync_exchange_from_dto(payload)
 }
 
 fn (client PollyLinkClient) apply_exchange(exchange SyncExchange) !Branch {
-	response := client.post_json('/v1/sync/apply', json.encode(SyncApplyRequestDto{
+	response := client.post_json('/v1/sync/apply', json2.encode(SyncApplyRequestDto{
 		repo_name: client.repo_name
 		exchange:  sync_exchange_to_dto(exchange)
 	}))!
-	payload := json.decode(BranchDto, response.body)!
+	payload := json2.decode[BranchDto](response.body)!
 	return branch_from_dto(payload)
 }
 
 fn (client PollyLinkClient) try_apply_exchange(exchange SyncExchange) !ApplyExchangeResult {
-	response := client.post_json_raw('/v1/sync/apply', json.encode(SyncApplyRequestDto{
+	response := client.post_json_raw('/v1/sync/apply', json2.encode(SyncApplyRequestDto{
 		repo_name: client.repo_name
 		exchange:  sync_exchange_to_dto(exchange)
 	}))!
 	if response.status_code >= 400 {
-		payload := json.decode(ErrorDto, response.body) or {
+		payload := json2.decode[ErrorDto](response.body) or {
 			return ApplyExchangeResult{
 				ok:        false
 				error_msg: response.body
@@ -4295,7 +4341,7 @@ fn (client PollyLinkClient) try_apply_exchange(exchange SyncExchange) !ApplyExch
 			error_msg: payload.error
 		}
 	}
-	payload := json.decode(BranchDto, response.body)!
+	payload := json2.decode[BranchDto](response.body)!
 	return ApplyExchangeResult{
 		ok:     true
 		branch: branch_from_dto(payload)
@@ -4304,14 +4350,14 @@ fn (client PollyLinkClient) try_apply_exchange(exchange SyncExchange) !ApplyExch
 
 fn (client PollyLinkClient) list_repositories() ![]string {
 	response := client.get('/v1/repos')!
-	payload := json.decode(SidecarRepoListDto, response.body)!
+	payload := json2.decode[SidecarRepoListDto](response.body)!
 	return payload.repos
 }
 
 fn (client PollyLinkClient) list_repository_summaries(limit int) ![]SidecarRepositoryInfo {
 	path := '/v1/repos/summaries?limit=${limit}'
 	response := client.get(path)!
-	payload := json.decode(SidecarRepoSummaryListDto, response.body)!
+	payload := json2.decode[SidecarRepoSummaryListDto](response.body)!
 	mut infos := []SidecarRepositoryInfo{cap: payload.repos.len}
 	for dto in payload.repos {
 		infos << SidecarRepositoryInfo{
@@ -4339,7 +4385,7 @@ fn (client PollyLinkClient) repository_info() !SidecarRepositoryInfo {
 		'/v1/repo-info?repo=${client.repo_name}'
 	}
 	response := client.get(path)!
-	payload := json.decode(SidecarRepoInfoQueryDto, response.body)!
+	payload := json2.decode[SidecarRepoInfoQueryDto](response.body)!
 	dto := payload.repo
 	return SidecarRepositoryInfo{
 		repo_name:             dto.repo_name
@@ -4359,7 +4405,7 @@ fn (client PollyLinkClient) repository_info() !SidecarRepositoryInfo {
 
 fn (client PollyLinkClient) governance_status() !SidecarGovernanceStatus {
 	response := client.get('/v1/governance-status')!
-	dto := json.decode(SidecarGovernanceStatusDto, response.body)!
+	dto := json2.decode[SidecarGovernanceStatusDto](response.body)!
 	mut recent_categories := []SidecarGovernanceCategory{cap: dto.recent_categories.len}
 	for row in dto.recent_categories {
 		recent_categories << SidecarGovernanceCategory{
@@ -4404,7 +4450,7 @@ fn (client PollyLinkClient) list_branches() ![]Branch {
 		'/v1/branches?repo=${client.repo_name}'
 	}
 	response := client.get(path)!
-	payload := json.decode(SidecarBranchListDto, response.body)!
+	payload := json2.decode[SidecarBranchListDto](response.body)!
 	mut branches := []Branch{cap: payload.branches.len}
 	for branch in payload.branches {
 		branches << branch_from_dto(branch)
@@ -4419,7 +4465,7 @@ fn (client PollyLinkClient) branch_status(branch_name string) !SidecarBranchStat
 		'/v1/branch-status?repo=${client.repo_name}&branch=${branch_name}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarBranchStatusDto, response.body)!
+	dto := json2.decode[SidecarBranchStatusDto](response.body)!
 	return SidecarBranchStatus{
 		branch:                                branch_from_dto(dto.branch)
 		root_cid:                              dto.root_cid
@@ -4447,7 +4493,7 @@ fn (client PollyLinkClient) branch_statuses() ![]SidecarBranchStatus {
 		'/v1/branch-statuses?repo=${client.repo_name}'
 	}
 	response := client.get(path)!
-	payload := json.decode(SidecarBranchStatusListDto, response.body)!
+	payload := json2.decode[SidecarBranchStatusListDto](response.body)!
 	mut rows := []SidecarBranchStatus{cap: payload.branches.len}
 	for dto in payload.branches {
 		rows << SidecarBranchStatus{
@@ -4479,7 +4525,7 @@ fn (client PollyLinkClient) projector_value(branch_name string, projector_name s
 		'/v1/projector-value?repo=${client.repo_name}&branch=${branch_name}&name=${projector_name}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarProjectorValueDto, response.body)!
+	dto := json2.decode[SidecarProjectorValueDto](response.body)!
 	return SidecarProjectorValue{
 		name:                         dto.name
 		branch_name:                  dto.branch_name
@@ -4509,7 +4555,7 @@ fn (client PollyLinkClient) table_spec(branch_name string, table_name string) !S
 		'/v1/table-spec?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarTableSpecDto, response.body)!
+	dto := json2.decode[SidecarTableSpecDto](response.body)!
 	mut columns := []SidecarColumnDef{cap: dto.columns.len}
 	for column in dto.columns {
 		columns << SidecarColumnDef{
@@ -4518,6 +4564,14 @@ fn (client PollyLinkClient) table_spec(branch_name string, table_name string) !S
 			nullable:    column.nullable
 			aggregate:   column.aggregate
 			enum_values: column.enum_values.clone()
+			integer_bits: column.integer_bits
+			character_width: column.character_width
+			fixed_characters: column.fixed_characters
+			sql_temporal_kind: column.sql_temporal_kind
+			sql_temporal_precision: column.sql_temporal_precision
+			sql_fixed_kind: column.sql_fixed_kind
+			sql_fixed_precision: column.sql_fixed_precision
+			sql_fixed_scale: column.sql_fixed_scale
 		}
 	}
 	mut indexes := []SidecarIndexDef{cap: dto.indexes.len}
@@ -4552,7 +4606,7 @@ fn (client PollyLinkClient) query_schema(branch_name string, table_name string) 
 		'/v1/query-schema?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarQuerySchemaDto, response.body)!
+	dto := json2.decode[SidecarQuerySchemaDto](response.body)!
 	mut columns := []SidecarQuerySchemaColumn{cap: dto.columns.len}
 	for column in dto.columns {
 		mut planner_hints := []SidecarQueryPlannerHint{cap: column.planner_hints.len}
@@ -4700,7 +4754,7 @@ fn (client PollyLinkClient) query_schema(branch_name string, table_name string) 
 }
 
 fn (client PollyLinkClient) query_fts_preview(query SidecarFtsQueryRequest) !SidecarFtsQueryPreview {
-	response := client.post_json('/v1/query-fts-preview', json.encode(SidecarFtsQueryRequestDto{
+	response := client.post_json('/v1/query-fts-preview', json2.encode(SidecarFtsQueryRequestDto{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -4711,7 +4765,7 @@ fn (client PollyLinkClient) query_fts_preview(query SidecarFtsQueryRequest) !Sid
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
 	}))!
-	dto := json.decode(SidecarFtsQueryPreviewDto, response.body)!
+	dto := json2.decode[SidecarFtsQueryPreviewDto](response.body)!
 	return SidecarFtsQueryPreview{
 		branch_name: dto.branch_name
 		table_name:  dto.table_name
@@ -4735,7 +4789,7 @@ fn (client PollyLinkClient) query_fts_preview(query SidecarFtsQueryRequest) !Sid
 }
 
 fn (client PollyLinkClient) query_fts(query SidecarFtsQueryRequest) !SidecarFtsQueryResult {
-	response := client.post_json('/v1/query-fts', json.encode(SidecarFtsQueryRequestDto{
+	response := client.post_json('/v1/query-fts', json2.encode(SidecarFtsQueryRequestDto{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -4746,7 +4800,7 @@ fn (client PollyLinkClient) query_fts(query SidecarFtsQueryRequest) !SidecarFtsQ
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
 	}))!
-	dto := json.decode(SidecarFtsQueryResultDto, response.body)!
+	dto := json2.decode[SidecarFtsQueryResultDto](response.body)!
 	mut rows := []SidecarTypedRow{cap: dto.rows.len}
 	for row in dto.rows {
 		rows << sidecar_typed_row(row)
@@ -4784,7 +4838,7 @@ fn (client PollyLinkClient) query_fts(query SidecarFtsQueryRequest) !SidecarFtsQ
 }
 
 fn (client PollyLinkClient) general_query_fts_preview(query SidecarGeneralFtsQueryRequest) !SidecarGeneralFtsQueryPreview {
-	response := client.post_json('/v1/general-query-fts-preview', json.encode(SidecarGeneralFtsQueryRequestDto{
+	response := client.post_json('/v1/general-query-fts-preview', json2.encode(SidecarGeneralFtsQueryRequestDto{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -4794,7 +4848,7 @@ fn (client PollyLinkClient) general_query_fts_preview(query SidecarGeneralFtsQue
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
 	}))!
-	dto := json.decode(SidecarGeneralFtsQueryPreviewDto, response.body)!
+	dto := json2.decode[SidecarGeneralFtsQueryPreviewDto](response.body)!
 	return SidecarGeneralFtsQueryPreview{
 		branch_name: dto.branch_name
 		table_name:  dto.table_name
@@ -4814,7 +4868,7 @@ fn (client PollyLinkClient) general_query_fts_preview(query SidecarGeneralFtsQue
 }
 
 fn (client PollyLinkClient) general_query_fts(query SidecarGeneralFtsQueryRequest) !SidecarGeneralFtsQueryResult {
-	response := client.post_json('/v1/general-query-fts', json.encode(SidecarGeneralFtsQueryRequestDto{
+	response := client.post_json('/v1/general-query-fts', json2.encode(SidecarGeneralFtsQueryRequestDto{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -4824,7 +4878,7 @@ fn (client PollyLinkClient) general_query_fts(query SidecarGeneralFtsQueryReques
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
 	}))!
-	dto := json.decode(SidecarGeneralFtsQueryResultDto, response.body)!
+	dto := json2.decode[SidecarGeneralFtsQueryResultDto](response.body)!
 	mut rows := []SidecarTypedRow{cap: dto.rows.len}
 	for row in dto.rows {
 		rows << sidecar_typed_row(row)
@@ -5112,7 +5166,7 @@ fn (client PollyLinkClient) query_plan_preview(query SidecarQueryRowsPostRequest
 			second_value: filter.second_value
 		}
 	}
-	response := client.post_json('/v1/query-plan-preview', json.encode(SidecarQueryRowsPostRequestDto{
+	response := client.post_json('/v1/query-plan-preview', json2.encode(SidecarQueryRowsPostRequestDto{
 		repo_name:          client.repo_name
 		branch_name:        query.branch_name
 		table_name:         query.table_name
@@ -5124,7 +5178,7 @@ fn (client PollyLinkClient) query_plan_preview(query SidecarQueryRowsPostRequest
 		continuation_token: ''
 		limit:              query.limit
 	}))!
-	dto := json.decode(SidecarQueryPlanPreviewDto, response.body)!
+	dto := json2.decode[SidecarQueryPlanPreviewDto](response.body)!
 	mut filter_models := []SidecarQueryFilter{cap: dto.filters.len}
 	for filter in dto.filters {
 		filter_models << SidecarQueryFilter{
@@ -5183,7 +5237,7 @@ fn (client PollyLinkClient) markdown_metric(branch_name string, table_name strin
 		'/v1/markdown-metric?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}&column=${column_name}&selector=${selector}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarMarkdownMetricDto, response.body)!
+	dto := json2.decode[SidecarMarkdownMetricDto](response.body)!
 	return SidecarMarkdownMetric{
 		branch_name: dto.branch_name
 		table_name:  dto.table_name
@@ -5200,7 +5254,7 @@ fn (client PollyLinkClient) index_lookup(branch_name string, table_name string, 
 		'/v1/index-lookup?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}&index=${index_name}&value=${value}&limit=${limit}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarIndexLookupDto, response.body)!
+	dto := json2.decode[SidecarIndexLookupDto](response.body)!
 	mut rows := []SidecarTypedRow{cap: dto.rows.len}
 	for row in dto.rows {
 		rows << SidecarTypedRow{
@@ -5231,7 +5285,7 @@ fn (client PollyLinkClient) index_lookup_prefix(branch_name string, table_name s
 		'/v1/index-lookup-prefix?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}&index=${index_name}&value=${value}&limit=${limit}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarIndexLookupDto, response.body)!
+	dto := json2.decode[SidecarIndexLookupDto](response.body)!
 	mut rows := []SidecarTypedRow{cap: dto.rows.len}
 	for row in dto.rows {
 		rows << SidecarTypedRow{
@@ -5277,7 +5331,7 @@ fn (client PollyLinkClient) markdown_query(query SidecarMarkdownQueryRequest) !S
 		path += '&limit=${query.limit}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarMarkdownQueryDto, response.body)!
+	dto := json2.decode[SidecarMarkdownQueryDto](response.body)!
 	mut rows := []SidecarTypedRow{cap: dto.rows.len}
 	for row in dto.rows {
 		rows << SidecarTypedRow{
@@ -5452,7 +5506,7 @@ fn (client PollyLinkClient) query_page(query SidecarQueryRowsRequest) !SidecarQu
 		path += '&limit=${query.limit}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarQueryRowsDto, response.body)!
+	dto := json2.decode[SidecarQueryRowsDto](response.body)!
 	return sidecar_query_page_from_dto(dto)
 }
 
@@ -5474,7 +5528,7 @@ fn (client PollyLinkClient) query_page_post(query SidecarQueryRowsPostRequest) !
 			second_value: filter.second_value
 		}
 	}
-	response := client.post_json('/v1/query-rows', json.encode(SidecarQueryRowsPostRequestDto{
+	response := client.post_json('/v1/query-rows', json2.encode(SidecarQueryRowsPostRequestDto{
 		repo_name:          client.repo_name
 		branch_name:        query.branch_name
 		table_name:         query.table_name
@@ -5486,7 +5540,7 @@ fn (client PollyLinkClient) query_page_post(query SidecarQueryRowsPostRequest) !
 		continuation_token: query.continuation_token
 		limit:              query.limit
 	}))!
-	dto := json.decode(SidecarQueryRowsDto, response.body)!
+	dto := json2.decode[SidecarQueryRowsDto](response.body)!
 	return sidecar_query_page_from_dto(dto)
 }
 
@@ -5501,11 +5555,11 @@ fn (rows SidecarQueryRows) page() SidecarQueryPage {
 }
 
 fn (client PollyLinkClient) open_repository(default_branch string) !SidecarRepositoryInfo {
-	response := client.post_json('/v1/repos/open', json.encode(SidecarRepoOpenRequestDto{
+	response := client.post_json('/v1/repos/open', json2.encode(SidecarRepoOpenRequestDto{
 		repo_name:      client.repo_name
 		default_branch: default_branch
 	}))!
-	dto := json.decode(SidecarRepositoryInfoDto, response.body)!
+	dto := json2.decode[SidecarRepositoryInfoDto](response.body)!
 	return SidecarRepositoryInfo{
 		repo_name:             dto.repo_name
 		default_branch:        dto.default_branch
@@ -5529,7 +5583,7 @@ fn (client PollyLinkClient) branch_activity(branch_name string) !SidecarBranchAc
 		'/v1/branch-activity?repo=${client.repo_name}&branch=${branch_name}'
 	}
 	response := client.get(path)!
-	dto := json.decode(SidecarBranchActivityDto, response.body)!
+	dto := json2.decode[SidecarBranchActivityDto](response.body)!
 	return SidecarBranchActivity{
 		branch:       branch_from_dto(dto.branch)
 		root_cid:     dto.root_cid
@@ -5547,7 +5601,7 @@ fn (client PollyLinkClient) branch_log(branch_name string, limit int) ![]Sidecar
 		'/v1/branch-log?repo=${client.repo_name}&branch=${branch_name}&limit=${limit}'
 	}
 	response := client.get(path)!
-	payload := json.decode(SidecarBranchLogDto, response.body)!
+	payload := json2.decode[SidecarBranchLogDto](response.body)!
 	mut commits := []SidecarBranchLogEntry{cap: payload.commits.len}
 	for commit in payload.commits {
 		commits << SidecarBranchLogEntry{
@@ -5569,7 +5623,7 @@ fn (client PollyLinkClient) repo_activity(limit int) ![]SidecarRepoActivityEntry
 		'/v1/repo-activity?repo=${client.repo_name}&limit=${limit}'
 	}
 	response := client.get(path)!
-	payload := json.decode(SidecarRepoActivityDto, response.body)!
+	payload := json2.decode[SidecarRepoActivityDto](response.body)!
 	mut entries := []SidecarRepoActivityEntry{cap: payload.entries.len}
 	for entry in payload.entries {
 		entries << SidecarRepoActivityEntry{
@@ -5587,7 +5641,7 @@ fn (client PollyLinkClient) repo_activity(limit int) ![]SidecarRepoActivityEntry
 
 fn (client PollyLinkClient) global_activity(limit int) ![]SidecarRepoActivityEntry {
 	response := client.get('/v1/global-activity?limit=${limit}')!
-	payload := json.decode(SidecarGlobalActivityDto, response.body)!
+	payload := json2.decode[SidecarGlobalActivityDto](response.body)!
 	mut entries := []SidecarRepoActivityEntry{cap: payload.entries.len}
 	for entry in payload.entries {
 		entries << SidecarRepoActivityEntry{

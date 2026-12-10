@@ -113,3 +113,82 @@ memory_capabilities:
 	assert spec.indexes[0].is_embedding()
 	assert spec.indexes[0].embedding_scope == memory.MarkdownEmbeddingScope.path.str()
 }
+
+fn test_yaml_ddl_preserves_declared_column_widths() ! {
+	file := parse_yaml_ddl_text('
+schema_version: 1
+tables:
+  - name: typed_values
+    primary_key: [id]
+    columns:
+      - name: id
+        type: i64
+        integer_bits: 16
+      - name: tag
+        type: string
+        character_width: 2
+        fixed_characters: true
+')!
+	spec := file.table_spec('typed_values')!
+	assert spec.table.column('id')!.integer_bits == 16
+	tag := spec.table.column('tag')!
+	assert tag.character_width == 2
+	assert tag.fixed_characters
+}
+
+fn test_yaml_ddl_builds_sql_timestamp_precision_and_rejects_bad_native_values() ! {
+	ddl := '
+schema_version: 1
+tables:
+  - name: events
+    primary_key: [id]
+    columns:
+      - name: id
+        type: i64
+      - name: observed_at
+        type: string
+        sql_temporal_kind: timestamp_with_time_zone
+        sql_temporal_precision: 3
+'
+	file := parse_yaml_ddl_text(ddl)!
+	spec := file.table_spec('events')!
+	column := spec.table.column('observed_at')!
+	assert column.sql_temporal_kind == .timestamp_with_time_zone
+	assert column.sql_temporal_precision == 3
+	TypedValueEncoder.validate(column, '2024-02-29 00:01:02.003-00:30')!
+	for invalid in ['2024-02-30 00:01:02.003-00:30', '2024-02-29 00:01:02.03-00:30',
+		'2024-02-29 00:01:02.003-00:60', '2024-02-29 00:01:02.003'] {
+		mut rejected := false
+		TypedValueEncoder.validate(column, invalid) or { rejected = true }
+		assert rejected
+	}
+}
+
+fn test_yaml_ddl_builds_sql_fixed_point_precision_and_scale() ! {
+	ddl := '
+schema_version: 1
+tables:
+  - name: ledger
+    primary_key: [id]
+    columns:
+      - name: id
+        type: i64
+      - name: amount
+        type: string
+        sql_fixed_kind: decimal
+        sql_fixed_precision: 28
+        sql_fixed_scale: 8
+'
+	file := parse_yaml_ddl_text(ddl)!
+	spec := file.table_spec('ledger')!
+	column := spec.table.column('amount')!
+	assert column.sql_fixed_kind == .decimal
+	assert column.sql_fixed_precision == 28
+	assert column.sql_fixed_scale == 8
+	TypedValueEncoder.validate(column, '-12345678901234567890.12345678')!
+	for invalid in ['-0.00000000', '1.123456789', '100000000000000000000.00000000', ''] {
+		mut rejected := false
+		TypedValueEncoder.validate(column, invalid) or { rejected = true }
+		assert rejected
+	}
+}

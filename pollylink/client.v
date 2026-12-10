@@ -1,7 +1,7 @@
 module pollylink
 
 import encoding.base64
-import json
+import json2
 import net.http
 import pollyhub
 import storage
@@ -215,6 +215,9 @@ pub:
 	nullable    bool
 	aggregate   string
 	enum_values []string
+	integer_bits u8
+	character_width int
+	fixed_characters bool
 }
 
 pub struct IndexDef {
@@ -650,30 +653,6 @@ pub:
 	rows           []TypedRow
 }
 
-pub struct SidecarHandler {
-pub:
-	root_dir       string
-	default_branch string
-}
-
-pub fn (handler SidecarHandler) handle(req http.Request) http.Response {
-	return handle_sidecar_request(handler.root_dir, handler.default_branch, req)
-}
-
-pub fn start_sidecar(root_dir string, default_branch string, addr string) !&http.Server {
-	mut server := &http.Server{
-		addr: addr
-		handler: SidecarHandler{
-			root_dir:       root_dir
-			default_branch: default_branch
-		}
-		show_startup_message: false
-	}
-	spawn server.listen_and_serve()
-	server.wait_till_running()!
-	return server
-}
-
 struct RepoListResponse {
 	repos []string
 }
@@ -851,6 +830,10 @@ pub fn open_local_repo(root_dir string, default_branch string) !LocalRepo {
 
 pub fn (mut repo LocalRepo) close() ! {
 	repo.repo.close()!
+}
+
+pub fn (mut repo LocalRepo) close_without_checkpoint() {
+	repo.repo.close_without_checkpoint()
 }
 
 fn audit_entry_from_pollyhub(entry pollyhub.AuditEntry) AuditEntry {
@@ -1099,17 +1082,20 @@ fn (client Client) post_json_raw(path string, body string) !http.Response {
 
 pub fn (client Client) list_repositories() ![]string {
 	response := client.get('/v1/repos')!
-	return json.decode(RepoListResponse, response.body)!.repos
+	return json2.decode[RepoListResponse](response.body)!.repos
 }
 
 fn (client Client) offer_sync(branch_name string, target_branch string, prediction_depth int) !SyncOfferEnvelope {
-	response := client.post_json('/v1/sync/offer', json.encode(SyncOfferRequestBody{
+	response := client.post_json('/v1/sync/offer', json2.encode(SyncOfferRequestBody{
 		repo_name:        client.repo_name
 		branch_name:      branch_name
 		target_branch:    target_branch
 		prediction_depth: prediction_depth
-	}))!
-	payload := json.decode(SyncOfferEnvelopeDto, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	payload := json2.decode[SyncOfferEnvelopeDto](response.body)!
 	return SyncOfferEnvelope{
 		offer:    sync_offer_from_dto(payload.offer)
 		manifest: sync_manifest_from_dto(payload.manifest)
@@ -1117,50 +1103,65 @@ fn (client Client) offer_sync(branch_name string, target_branch string, predicti
 }
 
 fn (client Client) negotiate_missing_sync(offer storage.SyncOffer, manifest storage.SyncManifest, use_manifest bool) !storage.SyncMissingSet {
-	response := client.post_json('/v1/sync/missing', json.encode(SyncNegotiateRequestBody{
+	response := client.post_json('/v1/sync/missing', json2.encode(SyncNegotiateRequestBody{
 		repo_name:    client.repo_name
 		offer:        sync_offer_to_dto(offer)
 		manifest:     sync_manifest_to_dto(manifest)
 		use_manifest: use_manifest
-	}))!
-	payload := json.decode(SyncMissingSetDto, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	payload := json2.decode[SyncMissingSetDto](response.body)!
 	return sync_missing_set_from_dto(payload)
 }
 
 fn (client Client) fetch_exchange_sync(offer storage.SyncOffer, missing storage.SyncMissingSet) !storage.SyncExchange {
-	response := client.post_json('/v1/sync/exchange', json.encode(SyncExchangeRequestBody{
+	response := client.post_json('/v1/sync/exchange', json2.encode(SyncExchangeRequestBody{
 		repo_name: client.repo_name
 		offer:     sync_offer_to_dto(offer)
 		missing:   sync_missing_set_to_dto(missing)
-	}))!
-	payload := json.decode(SyncExchangeDto, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	payload := json2.decode[SyncExchangeDto](response.body)!
 	return sync_exchange_from_dto(payload)
 }
 
 fn (client Client) fetch_full_exchange_sync(offer storage.SyncOffer) !storage.SyncExchange {
-	response := client.post_json('/v1/sync/exchange-full', json.encode(SyncFullExchangeRequestBody{
+	response := client.post_json('/v1/sync/exchange-full', json2.encode(SyncFullExchangeRequestBody{
 		repo_name: client.repo_name
 		offer:     sync_offer_to_dto(offer)
-	}))!
-	payload := json.decode(SyncExchangeDto, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	payload := json2.decode[SyncExchangeDto](response.body)!
 	return sync_exchange_from_dto(payload)
 }
 
 fn (client Client) apply_exchange_sync(exchange storage.SyncExchange) !Branch {
-	response := client.post_json('/v1/sync/apply', json.encode(SyncApplyRequestBody{
+	response := client.post_json('/v1/sync/apply', json2.encode(SyncApplyRequestBody{
 		repo_name: client.repo_name
 		exchange:  sync_exchange_to_dto(exchange)
-	}))!
-	return json.decode(Branch, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[Branch](response.body)!
 }
 
 fn (client Client) try_apply_exchange_sync(exchange storage.SyncExchange) !ApplyExchangeResult {
-	response := client.post_json_raw('/v1/sync/apply', json.encode(SyncApplyRequestBody{
+	response := client.post_json_raw('/v1/sync/apply', json2.encode(SyncApplyRequestBody{
 		repo_name: client.repo_name
 		exchange:  sync_exchange_to_dto(exchange)
-	}))!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
 	if response.status_code >= 400 {
-		payload := json.decode(SyncErrorDto, response.body) or {
+		payload := json2.decode[SyncErrorDto](response.body) or {
 			return ApplyExchangeResult{
 				error_msg: response.body
 			}
@@ -1171,13 +1172,13 @@ fn (client Client) try_apply_exchange_sync(exchange storage.SyncExchange) !Apply
 	}
 	return ApplyExchangeResult{
 		ok:     true
-		branch: json.decode(Branch, response.body)!
+		branch: json2.decode[Branch](response.body)!
 	}
 }
 
 pub fn (client Client) list_repository_summaries(limit int) ![]RepositoryInfo {
 	response := client.get('/v1/repos/summaries?limit=${limit}')!
-	return json.decode(RepoSummaryListResponse, response.body)!.repos
+	return json2.decode[RepoSummaryListResponse](response.body)!.repos
 }
 
 pub fn (client Client) repository_info() !RepositoryInfo {
@@ -1187,12 +1188,12 @@ pub fn (client Client) repository_info() !RepositoryInfo {
 		'/v1/repo-info?repo=${client.repo_name}'
 	}
 	response := client.get(path)!
-	return json.decode(RepoInfoQueryResponse, response.body)!.repo
+	return json2.decode[RepoInfoQueryResponse](response.body)!.repo
 }
 
 pub fn (client Client) governance_status() !GovernanceStatus {
 	response := client.get('/v1/governance-status')!
-	return json.decode(GovernanceStatus, response.body)!
+	return json2.decode[GovernanceStatus](response.body)!
 }
 
 pub fn init_governance(root_dir string, actor string, token string) ! {
@@ -1237,7 +1238,7 @@ pub fn (client Client) list_branches() ![]Branch {
 		'/v1/branches?repo=${client.repo_name}'
 	}
 	response := client.get(path)!
-	return json.decode(BranchListResponse, response.body)!.branches
+	return json2.decode[BranchListResponse](response.body)!.branches
 }
 
 pub fn (client Client) branch_status(branch_name string) !BranchStatus {
@@ -1247,7 +1248,7 @@ pub fn (client Client) branch_status(branch_name string) !BranchStatus {
 		'/v1/branch-status?repo=${client.repo_name}&branch=${branch_name}'
 	}
 	response := client.get(path)!
-	return json.decode(BranchStatus, response.body)!
+	return json2.decode[BranchStatus](response.body)!
 }
 
 pub fn (client Client) branch_statuses() ![]BranchStatus {
@@ -1257,15 +1258,18 @@ pub fn (client Client) branch_statuses() ![]BranchStatus {
 		'/v1/branch-statuses?repo=${client.repo_name}'
 	}
 	response := client.get(path)!
-	return json.decode(BranchStatusListResponse, response.body)!.branches
+	return json2.decode[BranchStatusListResponse](response.body)!.branches
 }
 
 pub fn (client Client) open_repository(default_branch string) !RepositoryInfo {
-	response := client.post_json('/v1/repos/open', json.encode(OpenRepoRequestBody{
+	response := client.post_json('/v1/repos/open', json2.encode(OpenRepoRequestBody{
 		repo_name:      client.repo_name
 		default_branch: default_branch
-	}))!
-	return json.decode(RepositoryInfo, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[RepositoryInfo](response.body)!
 }
 
 pub fn (client Client) repo_activity(limit int) ![]RepoActivityEntry {
@@ -1275,12 +1279,12 @@ pub fn (client Client) repo_activity(limit int) ![]RepoActivityEntry {
 		'/v1/repo-activity?repo=${client.repo_name}&limit=${limit}'
 	}
 	response := client.get(path)!
-	return json.decode(RepoActivityResponse, response.body)!.entries
+	return json2.decode[RepoActivityResponse](response.body)!.entries
 }
 
 pub fn (client Client) global_activity(limit int) ![]RepoActivityEntry {
 	response := client.get('/v1/global-activity?limit=${limit}')!
-	return json.decode(RepoActivityResponse, response.body)!.entries
+	return json2.decode[RepoActivityResponse](response.body)!.entries
 }
 
 pub fn (client Client) branch_activity(branch_name string) !BranchActivity {
@@ -1290,7 +1294,7 @@ pub fn (client Client) branch_activity(branch_name string) !BranchActivity {
 		'/v1/branch-activity?repo=${client.repo_name}&branch=${branch_name}'
 	}
 	response := client.get(path)!
-	return json.decode(BranchActivity, response.body)!
+	return json2.decode[BranchActivity](response.body)!
 }
 
 pub fn (client Client) branch_log(branch_name string, limit int) ![]BranchLogEntry {
@@ -1300,7 +1304,7 @@ pub fn (client Client) branch_log(branch_name string, limit int) ![]BranchLogEnt
 		'/v1/branch-log?repo=${client.repo_name}&branch=${branch_name}&limit=${limit}'
 	}
 	response := client.get(path)!
-	return json.decode(BranchLogResponse, response.body)!.commits
+	return json2.decode[BranchLogResponse](response.body)!.commits
 }
 
 pub fn (client Client) projector_value(branch_name string, projector_name string) !ProjectorValue {
@@ -1310,7 +1314,7 @@ pub fn (client Client) projector_value(branch_name string, projector_name string
 		'/v1/projector-value?repo=${client.repo_name}&branch=${branch_name}&name=${projector_name}'
 	}
 	response := client.get(path)!
-	return json.decode(ProjectorValue, response.body)!
+	return json2.decode[ProjectorValue](response.body)!
 }
 
 pub fn (client Client) markdown_metric(branch_name string, table_name string, column_name string, selector string) !MarkdownMetric {
@@ -1320,7 +1324,7 @@ pub fn (client Client) markdown_metric(branch_name string, table_name string, co
 		'/v1/markdown-metric?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}&column=${column_name}&selector=${selector}'
 	}
 	response := client.get(path)!
-	return json.decode(MarkdownMetric, response.body)!
+	return json2.decode[MarkdownMetric](response.body)!
 }
 
 pub fn (client Client) table_spec(branch_name string, table_name string) !TableSpec {
@@ -1330,7 +1334,7 @@ pub fn (client Client) table_spec(branch_name string, table_name string) !TableS
 		'/v1/table-spec?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}'
 	}
 	response := client.get(path)!
-	return json.decode(TableSpec, response.body)!
+	return json2.decode[TableSpec](response.body)!
 }
 
 pub fn (client Client) query_schema(branch_name string, table_name string) !QuerySchema {
@@ -1340,11 +1344,11 @@ pub fn (client Client) query_schema(branch_name string, table_name string) !Quer
 		'/v1/query-schema?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}'
 	}
 	response := client.get(path)!
-	return json.decode(QuerySchema, response.body)!
+	return json2.decode[QuerySchema](response.body)!
 }
 
 pub fn (client Client) query_plan_preview(query QueryRowsPostRequest) !QueryPlanPreview {
-	response := client.post_json('/v1/query-plan-preview', json.encode(QueryRowsPostRequestBody{
+	response := client.post_json('/v1/query-plan-preview', json2.encode(QueryRowsPostRequestBody{
 		repo_name:          client.repo_name
 		branch_name:        query.branch_name
 		table_name:         query.table_name
@@ -1355,8 +1359,11 @@ pub fn (client Client) query_plan_preview(query QueryRowsPostRequest) !QueryPlan
 		start_index_value:  query.start_index_value
 		continuation_token: query.continuation_token
 		limit:              query.limit
-	}))!
-	return json.decode(QueryPlanPreview, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[QueryPlanPreview](response.body)!
 }
 
 pub fn (client Client) index_lookup(branch_name string, table_name string, index_name string, value string, limit int) !IndexLookup {
@@ -1366,7 +1373,7 @@ pub fn (client Client) index_lookup(branch_name string, table_name string, index
 		'/v1/index-lookup?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}&index=${index_name}&value=${value}&limit=${limit}'
 	}
 	response := client.get(path)!
-	return json.decode(IndexLookup, response.body)!
+	return json2.decode[IndexLookup](response.body)!
 }
 
 pub fn (client Client) index_lookup_prefix(branch_name string, table_name string, index_name string, value string, limit int) !IndexLookup {
@@ -1376,7 +1383,7 @@ pub fn (client Client) index_lookup_prefix(branch_name string, table_name string
 		'/v1/index-lookup-prefix?repo=${client.repo_name}&branch=${branch_name}&table=${table_name}&index=${index_name}&value=${value}&limit=${limit}'
 	}
 	response := client.get(path)!
-	return json.decode(IndexLookup, response.body)!
+	return json2.decode[IndexLookup](response.body)!
 }
 
 pub fn (client Client) markdown_query(query MarkdownQueryRequest) !MarkdownQuery {
@@ -1401,7 +1408,7 @@ pub fn (client Client) markdown_query(query MarkdownQueryRequest) !MarkdownQuery
 		path += '&limit=${query.limit}'
 	}
 	response := client.get(path)!
-	return json.decode(MarkdownQuery, response.body)!
+	return json2.decode[MarkdownQuery](response.body)!
 }
 
 pub fn (client Client) query_rows(query QueryRowsRequest) !QueryRows {
@@ -1437,7 +1444,7 @@ pub fn (client Client) query_page(query QueryRowsRequest) !QueryPage {
 		path += '&limit=${query.limit}'
 	}
 	response := client.get(path)!
-	return json.decode(QueryPage, response.body)!
+	return json2.decode[QueryPage](response.body)!
 }
 
 pub fn (client Client) query_rows_post(query QueryRowsPostRequest) !QueryRows {
@@ -1445,7 +1452,7 @@ pub fn (client Client) query_rows_post(query QueryRowsPostRequest) !QueryRows {
 }
 
 pub fn (client Client) query_page_post(query QueryRowsPostRequest) !QueryPage {
-	response := client.post_json('/v1/query-rows', json.encode(QueryRowsPostRequestBody{
+	response := client.post_json('/v1/query-rows', json2.encode(QueryRowsPostRequestBody{
 		repo_name:          client.repo_name
 		branch_name:        query.branch_name
 		table_name:         query.table_name
@@ -1456,12 +1463,15 @@ pub fn (client Client) query_page_post(query QueryRowsPostRequest) !QueryPage {
 		start_index_value:  query.start_index_value
 		continuation_token: query.continuation_token
 		limit:              query.limit
-	}))!
-	return json.decode(QueryPage, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[QueryPage](response.body)!
 }
 
 pub fn (client Client) query_fts_preview(query FtsQueryRequest) !FtsQueryPreview {
-	response := client.post_json('/v1/query-fts-preview', json.encode(FtsQueryRequestBody{
+	response := client.post_json('/v1/query-fts-preview', json2.encode(FtsQueryRequestBody{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -1471,12 +1481,15 @@ pub fn (client Client) query_fts_preview(query FtsQueryRequest) !FtsQueryPreview
 		terms:          query.terms.clone()
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
-	}))!
-	return json.decode(FtsQueryPreview, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[FtsQueryPreview](response.body)!
 }
 
 pub fn (client Client) query_fts(query FtsQueryRequest) !FtsQueryResult {
-	response := client.post_json('/v1/query-fts', json.encode(FtsQueryRequestBody{
+	response := client.post_json('/v1/query-fts', json2.encode(FtsQueryRequestBody{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -1486,12 +1499,15 @@ pub fn (client Client) query_fts(query FtsQueryRequest) !FtsQueryResult {
 		terms:          query.terms.clone()
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
-	}))!
-	return json.decode(FtsQueryResult, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[FtsQueryResult](response.body)!
 }
 
 pub fn (client Client) general_query_fts_preview(query GeneralFtsQueryRequest) !GeneralFtsQueryPreview {
-	response := client.post_json('/v1/general-query-fts-preview', json.encode(GeneralFtsQueryRequestBody{
+	response := client.post_json('/v1/general-query-fts-preview', json2.encode(GeneralFtsQueryRequestBody{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -1500,12 +1516,15 @@ pub fn (client Client) general_query_fts_preview(query GeneralFtsQueryRequest) !
 		terms:          query.terms.clone()
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
-	}))!
-	return json.decode(GeneralFtsQueryPreview, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[GeneralFtsQueryPreview](response.body)!
 }
 
 pub fn (client Client) general_query_fts(query GeneralFtsQueryRequest) !GeneralFtsQueryResult {
-	response := client.post_json('/v1/general-query-fts', json.encode(GeneralFtsQueryRequestBody{
+	response := client.post_json('/v1/general-query-fts', json2.encode(GeneralFtsQueryRequestBody{
 		repo_name:      client.repo_name
 		branch_name:    query.branch_name
 		table_name:     query.table_name
@@ -1514,8 +1533,11 @@ pub fn (client Client) general_query_fts(query GeneralFtsQueryRequest) !GeneralF
 		terms:          query.terms.clone()
 		select_columns: query.select_columns.clone()
 		limit:          query.limit
-	}))!
-	return json.decode(GeneralFtsQueryResult, response.body)!
+	},
+		escape_unicode: true
+		time_as_unix:   true
+	))!
+	return json2.decode[GeneralFtsQueryResult](response.body)!
 }
 
 fn fetch_remote_branch_into_repo(mut repo LocalRepo, client Client, branch_name string) !storage.SyncOffer {
@@ -1585,4 +1607,36 @@ pub fn pull_branch_from_sidecar(mut target_repo LocalRepo, target_branch string,
 		packet_count: exchange.packets.len
 		packet_bytes: sync_packet_bytes_storage(exchange.packets)
 	}
+}
+
+// push_branch_fast_forward publishes the local commit graph using the peer's current head as the lease.
+pub fn push_branch_fast_forward(mut local LocalRepo, source string, client Client, target string) ! {
+	mut expected := ''
+	for branch in client.list_branches()! {
+		if branch.name == target {
+			expected = branch.commit_cid
+			break
+		}
+	}
+	offer := storage.offer_fast_forward_sync(mut local.repo, source, target, expected)!
+	exchange := storage.full_sync_exchange_for_offer(mut local.repo, offer)!
+	result := client.try_apply_exchange_sync(exchange)!
+	if !result.ok {
+		if is_branch_head_changed_error(result.error_msg) {
+			return error_with_code('remote branch changed during synchronization', 40001)
+		}
+		return error(result.error_msg)
+	}
+}
+
+// pull_branch_fast_forward uses the local branch head as the lease.
+pub fn pull_branch_fast_forward(mut local LocalRepo, target string, client Client, source string) ! {
+	expected := if local.repo.has_branch(target) {
+		local.repo.branch(target)!.commit_cid
+	} else {
+		''
+	}
+	envelope := client.offer_sync(source, source, 0)!
+	exchange := client.fetch_full_exchange_sync(envelope.offer)!
+	storage.accept_fast_forward_sync(mut local.repo, target, expected, exchange)!
 }

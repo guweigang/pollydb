@@ -200,6 +200,7 @@ fn markdown_embedding_block_kind(block vmarkdown.BlockNode) string {
 		vmarkdown.MetaNode { 'meta' }
 		vmarkdown.BlockquoteNode { 'blockquote' }
 		vmarkdown.ListNode { 'list' }
+		else { '' }
 	}
 }
 
@@ -232,6 +233,7 @@ fn markdown_block_text(node vmarkdown.BlockNode) string {
 			}
 			texts.join(' ').trim_space()
 		}
+		else { '' }
 	}
 }
 
@@ -266,6 +268,7 @@ fn markdown_inline_text(nodes []vmarkdown.InlineNode) string {
 			vmarkdown.StrongNode { parts << markdown_inline_text(node.children) }
 			vmarkdown.LinkNode { parts << markdown_inline_text(node.text) }
 			vmarkdown.ImageNode { parts << markdown_inline_text(node.alt) }
+			else {}
 		}
 	}
 	return parts.join(' ').trim_space()

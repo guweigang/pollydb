@@ -64,13 +64,35 @@ pub fn PersistentEngine.open_profiled(root_dir string, default_branch string) !P
 }
 
 pub fn PersistentEngine.open_with_provider_profiled(provider LocalDatabaseBackendProvider) !PersistentEngineOpenResult {
+	mut guard := acquire_repository_io(provider.root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	return open_persistent_engine_locked(provider)
+}
+
+fn open_persistent_engine_locked(provider LocalDatabaseBackendProvider) !PersistentEngineOpenResult {
+	return open_persistent_engine_locked_with_journal(provider, false)
+}
+
+fn open_persistent_engine_locked_with_journal(provider LocalDatabaseBackendProvider, keep_journal bool) !PersistentEngineOpenResult {
 	mut total_sw := time.new_stopwatch()
-	repository_result := PersistentRepository.open_default_profiled(provider.root_dir,
-		provider.default_branch())!
+	repository_result := if keep_journal {
+		open_repository_with_journal_locked(provider.root_dir, provider.default_branch())!
+	} else {
+		open_default_repository_profiled_locked(provider.root_dir, provider.default_branch())!
+	}
+	mut repository := repository_result.repository
+	if keep_journal {
+		// A replay can leave the on-disk indexes stale. The journal overlay only
+		// touches pending maps, so these snapshots can serve subsequent opens.
+		repository.node_store.chunks.refresh_index_snapshot() or {}
+		repository.commit_store.chunks.refresh_index_snapshot() or {}
+	}
 	return PersistentEngineOpenResult{
 		engine:  PersistentEngine{
 			root_dir:   provider.root_dir
-			repository: repository_result.repository
+			repository: repository
 		}
 		timings: PersistentEngineOpenTimings{
 			repository: repository_result.timings
@@ -198,8 +220,17 @@ pub fn (mut engine PersistentEngine) merge_branch_into(ours_branch string, their
 	result := engine.repository.repo.merge_branches(ours_branch, theirs_branch, cfg, mut
 		engine.repository.node_store, mut engine.repository.commit_store)!
 	resolution := result.resolve_conflicts(resolutions, cfg)!
-	update := engine.commit_to_branch(ours_branch, resolution.tree, meta)!
-	return update
+	ours_parent_cids := engine.repository.repo.parent_cids_for_branch(ours_branch)
+	theirs_parent_cids := engine.repository.repo.parent_cids_for_branch(theirs_branch)
+	merge_parent_cids := merge_commit_parent_cids(ours_parent_cids, theirs_parent_cids)
+	snapshot := Snapshot.new_with_virtual_roots(resolution.tree, merge_parent_cids, meta, [])
+	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
+		engine.repository.commit_store)!
+	branch := engine.advance_branch_head_with_backend(ours_branch, snapshot.commit.cid)!
+	return BranchUpdate{
+		branch:   branch
+		snapshot: snapshot
+	}
 }
 
 pub fn (mut engine PersistentEngine) commit_to_branch(branch_name string, tree Tree, meta CommitMeta) !BranchUpdate {
@@ -207,6 +238,10 @@ pub fn (mut engine PersistentEngine) commit_to_branch(branch_name string, tree T
 }
 
 pub fn (mut engine PersistentEngine) commit_to_branch_with_virtual_roots_profiled(branch_name string, tree Tree, meta CommitMeta, virtual_roots []VirtualRootRef) !BranchTypedTransactionResult {
+	return engine.commit_profiled_with_catalog(branch_name, tree, meta, virtual_roots, none)
+}
+
+fn (mut engine PersistentEngine) commit_profiled_with_catalog(branch_name string, tree Tree, meta CommitMeta, virtual_roots []VirtualRootRef, catalog ?CatalogPublication) !BranchTypedTransactionResult {
 	parent_cids := engine.repository.repo.parent_cids_for_branch(branch_name)
 	snapshot := Snapshot.new_with_virtual_roots(tree, parent_cids, meta, virtual_roots)
 	mut sw := time.new_stopwatch()
@@ -214,7 +249,7 @@ pub fn (mut engine PersistentEngine) commit_to_branch_with_virtual_roots_profile
 		engine.repository.commit_store)!
 	snapshot_persist_us := sw.elapsed().microseconds()
 	sw.restart()
-	branch := engine.advance_branch_head_with_backend(branch_name, snapshot.commit.cid)!
+	branch := engine.publish_branch_with_catalog(branch_name, snapshot.commit.cid, catalog)!
 	branch_head_us := sw.elapsed().microseconds()
 	return BranchTypedTransactionResult{
 		update:             BranchUpdate{
@@ -231,13 +266,16 @@ pub fn (mut engine PersistentEngine) commit_to_branch_with_virtual_roots_profile
 }
 
 fn (mut engine PersistentEngine) advance_branch_head_with_backend(branch_name string, new_commit_cid string) !Branch {
+	return engine.publish_branch_with_catalog(branch_name, new_commit_cid, none)
+}
+
+fn (mut engine PersistentEngine) publish_branch_with_catalog(branch_name string, new_commit_cid string, catalog ?CatalogPublication) !Branch {
 	old_commit_cid := if engine.repository.repo.has_branch(branch_name) {
 		(engine.repository.repo.branch(branch_name)!).commit_cid
 	} else {
 		''
 	}
-	return engine.repository.compare_and_swap_branch_head(branch_name, old_commit_cid,
-		new_commit_cid)
+	return engine.repository.publish_branch_head(branch_name, old_commit_cid, new_commit_cid, catalog)
 }
 
 pub fn (mut engine PersistentEngine) commit_to_branch_with_virtual_roots(branch_name string, tree Tree, meta CommitMeta, virtual_roots []VirtualRootRef) !BranchUpdate {
@@ -377,16 +415,33 @@ pub fn (mut engine PersistentEngine) apply_typed_write_set_to_branch_buffered_wi
 	}
 }
 
+fn (engine PersistentEngine) validate_working_set_base(branch_name string, base_cid string) ! {
+	head := engine.repository.repo.branch(branch_name)!
+	if head.commit_cid != base_cid {
+		return error_with_code('40001: PollyDB branch advanced during the transaction', 40001)
+	}
+}
+
 pub fn (mut engine PersistentEngine) commit_typed_working_set(mut set TypedWorkingSet, meta CommitMeta) !BranchTypedWorkingSetResult {
 	return engine.commit_typed_working_set_with_virtual_roots(mut set, meta, [])
 }
 
 pub fn (mut engine PersistentEngine) commit_typed_split_working_set(mut set TypedSplitWorkingSet, meta CommitMeta, cfg ChunkConfig) !BranchTypedWorkingSetResult {
-	return engine.repository.repo.commit_typed_split_working_set(mut set, meta, cfg, mut
-		engine.repository.node_store, mut engine.repository.commit_store)
+	engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
+	mut staged := set
+	mut draft := Repository{
+		default_branch: engine.repository.repo.default_branch
+		branches: engine.repository.repo.branches.clone()
+	}
+	result := draft.commit_typed_split_working_set(mut staged, meta, cfg, mut
+		engine.repository.node_store, mut engine.repository.commit_store)!
+	engine.advance_branch_head_with_backend(set.branch_name, result.update.branch.commit_cid)!
+	set = staged
+	return result
 }
 
 pub fn (mut engine PersistentEngine) commit_typed_working_set_with_virtual_roots(mut set TypedWorkingSet, meta CommitMeta, virtual_roots []VirtualRootRef) !BranchTypedWorkingSetResult {
+	engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
 	snapshot := Snapshot.new_with_virtual_roots(set.transaction().current_tree(),
 		engine.repository.repo.parent_cids_for_branch(set.branch_name), meta, virtual_roots)
 	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
@@ -411,6 +466,7 @@ pub fn (mut engine PersistentEngine) commit_typed_working_set_buffered(mut set T
 }
 
 pub fn (mut engine PersistentEngine) commit_typed_working_set_buffered_with_virtual_roots(mut set TypedWorkingSet, meta CommitMeta, virtual_roots []VirtualRootRef) !BranchTypedWorkingSetResult {
+	engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
 	diff := set.staged_diff()
 	tx := set.transaction()
 	snapshot := Snapshot.new_with_virtual_roots(tx.current_tree(),

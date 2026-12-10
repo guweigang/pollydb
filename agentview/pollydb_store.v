@@ -3,7 +3,7 @@ module agentview
 import crypto.sha256
 import encoding.base64
 import math
-import json
+import json2
 import memory
 import os
 import query as queryapi
@@ -540,7 +540,10 @@ fn episode_row(episode Episode) storage.TypedRowData {
 	set_optional_string(mut row, 'cwd', episode.cwd)
 	set_optional_string(mut row, 'repo', episode.repo)
 	row.set('confidence', i64(episode.confidence))
-	row.set('source_refs_json', json.encode(episode.source_refs))
+	row.set('source_refs_json', json2.encode(episode.source_refs,
+		escape_unicode: true
+		time_as_unix:   true
+	))
 	row.set('derived_from_root_hash', episode.derived_from_root_hash)
 	row.set('created_at', episode.created_at)
 	row.set('updated_at', episode.updated_at)
@@ -557,7 +560,10 @@ fn episode_report_row(report EpisodeReport) storage.TypedRowData {
 	row.set('commands_json', report.commands_json)
 	row.set('files_json', report.files_json)
 	row.set('open_questions_json', report.open_questions_json)
-	row.set('source_refs_json', json.encode(report.source_refs))
+	row.set('source_refs_json', json2.encode(report.source_refs,
+		escape_unicode: true
+		time_as_unix:   true
+	))
 	row.set('derived_from_root_hash', report.derived_from_root_hash)
 	row.set('created_at', report.created_at)
 	return row
@@ -573,7 +579,10 @@ fn episode_reasoning_node_row(node EpisodeReasoningNode) storage.TypedRowData {
 	row.set('start_seq', i64(node.start_seq))
 	row.set('end_seq', i64(node.end_seq))
 	row.set('confidence', i64(node.confidence))
-	row.set('source_refs_json', json.encode(node.source_refs))
+	row.set('source_refs_json', json2.encode(node.source_refs,
+		escape_unicode: true
+		time_as_unix:   true
+	))
 	row.set('derived_from_root_hash', node.derived_from_root_hash)
 	row.set('created_at', node.created_at)
 	return row
@@ -587,7 +596,10 @@ fn episode_reasoning_link_row(link EpisodeReasoningLink) storage.TypedRowData {
 	row.set('to_node_id', link.to_node_id)
 	row.set('kind', link.kind)
 	row.set('confidence', i64(link.confidence))
-	row.set('evidence_refs_json', json.encode(link.evidence_refs))
+	row.set('evidence_refs_json', json2.encode(link.evidence_refs,
+		escape_unicode: true
+		time_as_unix:   true
+	))
 	row.set('derived_from_root_hash', link.derived_from_root_hash)
 	row.set('created_at', link.created_at)
 	return row
@@ -1543,10 +1555,13 @@ fn (store PollyDbStore) distill_recent_memory_with_mode(mut embedding_engine mem
 					chain_row.set('to_primary_key_b64',
 						base64.encode(batched.reflection_id.bytes()))
 					chain_row.set('to_column_name', storage.NullValue{})
-					chain_row.set('metadata_json', json.encode(memory.MemoryLinkMetadataDto{
+					chain_row.set('metadata_json', json2.encode(memory.MemoryLinkMetadataDto{
 						kind: 'memory_chain'
 						text: 'temporal successor link in scene'
-					}))
+					},
+						escape_unicode: true
+						time_as_unix:   true
+					))
 					chain_row.set('derived_from_root_hash', batched.derived_hash)
 					chain_row.set('created_at', batched.created_at)
 					batch_writes.put('memory_links', chain_id.bytes(), chain_row)
@@ -1663,7 +1678,10 @@ fn flush_batch_commit(mut db storage.PersistentDatabase, mut writes storage.Type
 					}
 					scene_row.set('time_start', scene.time_start)
 					scene_row.set('time_end', scene.time_end)
-					scene_row.set('atomic_memory_ids', json.encode(ids))
+					scene_row.set('atomic_memory_ids', json2.encode(ids,
+						escape_unicode: true
+						time_as_unix:   true
+					))
 					if scene.metadata_json.len > 0 {
 						scene_row.set('metadata_json', scene.metadata_json)
 					} else {
@@ -1691,7 +1709,10 @@ fn flush_batch_commit(mut db storage.PersistentDatabase, mut writes storage.Type
 				scene_row.set('workflow', storage.NullValue{})
 				scene_row.set('time_start', now)
 				scene_row.set('time_end', now)
-				scene_row.set('atomic_memory_ids', json.encode(card_ids))
+				scene_row.set('atomic_memory_ids', json2.encode(card_ids,
+					escape_unicode: true
+					time_as_unix:   true
+				))
 				scene_row.set('metadata_json', storage.NullValue{})
 				scene_row.set('created_at', now)
 				scene_row.set('updated_at', now)
@@ -1766,10 +1787,13 @@ fn (store PollyDbStore) save_distilled_reflection(job memory.ReflectionJob, inpu
 							to_table_name:          'memory_reflections'
 							to_primary_key:         reflection.reflection_id.bytes()
 							to_column_name:         'summary_md'
-							metadata_json:          json.encode(memory.MemoryLinkMetadataDto{
+							metadata_json:          json2.encode(memory.MemoryLinkMetadataDto{
 								kind: 'memory_chain'
 								text: 'temporal successor link in scene: ' + block.scene_id
-							})
+							},
+								escape_unicode: true
+								time_as_unix:   true
+							)
 							derived_from_root_hash: reflection.derived_from_root_hash
 							created_at:             storage.current_datetime_string()
 						}

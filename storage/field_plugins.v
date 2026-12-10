@@ -247,6 +247,12 @@ pub fn expand_field_selector_index_values(root_dir string, column ColumnDef, sto
 		index.json_field_type)
 }
 
+// Extract values using the same selectors as native Markdown indexes.
+pub fn markdown_selector_values(source string, selector string, value_type ColumnType) ![]ColumnValue {
+	document := vmarkdown.parse(source)!
+	return markdown_index_values(selector, document, value_type)
+}
+
 fn (strategy MarkdownFieldIndexStrategy) plugin_name() string {
 	return 'markdown'
 }
@@ -272,8 +278,7 @@ fn (strategy MarkdownFieldIndexStrategy) expand_index_values(root_dir string, co
 				return []ColumnValue{}
 			}
 			source := load_markdown_source(root_dir, stored.doc_root_id)!
-			doc := vmarkdown.parse(source)!
-			return markdown_index_values(selector, doc, value_type)
+			return markdown_selector_values(source, selector, value_type)
 		}
 		else {
 			return error('markdown field index strategy requires MarkdownRef payload: ${column.name}')

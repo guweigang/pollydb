@@ -15,21 +15,21 @@ struct C.usearch_init_options_t {
 	metric_kind      int
 	metric           voidptr
 	quantization     int
-	dimensions       usize
-	connectivity     usize
-	expansion_add    usize
-	expansion_search usize
+	dimensions       uint
+	connectivity     uint
+	expansion_add    uint
+	expansion_search uint
 	multi            bool
 }
 
 fn C.usearch_init(options &C.usearch_init_options_t, err &&char) voidptr
 fn C.usearch_free(index voidptr, err &&char)
-fn C.usearch_reserve(index voidptr, capacity usize, err &&char)
+fn C.usearch_reserve(index voidptr, capacity uint, err &&char)
 fn C.usearch_contains(index voidptr, key u64, err &&char) bool
-fn C.usearch_remove(index voidptr, key u64, err &&char) usize
+fn C.usearch_remove(index voidptr, key u64, err &&char) uint
 fn C.usearch_add(index voidptr, key u64, vector voidptr, vector_kind int, err &&char)
-fn C.usearch_search(index voidptr, query_vector voidptr, query_kind int, count usize, keys &u64, distances &f32, err &&char) usize
-fn C.usearch_size(index voidptr, err &&char) usize
+fn C.usearch_search(index voidptr, query_vector voidptr, query_kind int, count uint, keys &u64, distances &f32, err &&char) uint
+fn C.usearch_size(index voidptr, err &&char) uint
 fn C.usearch_save(index voidptr, path &char, err &&char)
 fn C.usearch_load(index voidptr, path &char, err &&char)
 
@@ -78,10 +78,10 @@ pub fn (mut backend USearchVectorBackend) ready() ! {
 		metric_kind:      usearch_metric_cos_k
 		metric:           unsafe { nil }
 		quantization:     usearch_scalar_f32_k
-		dimensions:       usize(backend.config.dimensions)
-		connectivity:     usize(backend.config.connectivity)
-		expansion_add:    usize(backend.config.expansion_add)
-		expansion_search: usize(backend.config.expansion_search)
+		dimensions:       uint(backend.config.dimensions)
+		connectivity:     uint(backend.config.connectivity)
+		expansion_add:    uint(backend.config.expansion_add)
+		expansion_search: uint(backend.config.expansion_search)
 		multi:            false
 	}
 	mut err := &char(unsafe { nil })
@@ -93,7 +93,7 @@ pub fn (mut backend USearchVectorBackend) ready() ! {
 		return error('USearch failed to initialize index')
 	}
 	if backend.config.capacity > 0 {
-		C.usearch_reserve(backend.index, usize(backend.config.capacity), &err)
+		C.usearch_reserve(backend.index, uint(backend.config.capacity), &err)
 		if err != unsafe { nil } {
 			return error(usearch_error_message(err))
 		}
@@ -144,7 +144,7 @@ pub fn (mut backend USearchVectorBackend) query(vector []f32, query VectorIndexQ
 	mut keys := []u64{len: search_count}
 	mut distances := []f32{len: search_count}
 	found := C.usearch_search(backend.index, unsafe { vector.data }, usearch_scalar_f32_k,
-		usize(search_count), unsafe { &keys[0] }, unsafe { &distances[0] }, &err)
+		uint(search_count), unsafe { &keys[0] }, unsafe { &distances[0] }, &err)
 	if err != unsafe { nil } {
 		return error(usearch_error_message(err))
 	}

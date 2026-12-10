@@ -13,8 +13,8 @@ $if windows {
 
 #include <xxhash.h>
 
-fn C.XXH3_64bits(data voidptr, len usize) u64
-fn C.XXH3_64bits_withSeed(data voidptr, len usize, seed u64) u64
+fn C.XXH3_64bits(data voidptr, len uint) u64
+fn C.XXH3_64bits_withSeed(data voidptr, len uint, seed u64) u64
 
 const xxh3_secondary_seed = u64(0x9e3779b97f4a7c15)
 
@@ -23,8 +23,8 @@ fn xxh3_sum128_ptr(data &u8, len int) []u8 {
 	if len > 0 {
 		data_ptr = data
 	}
-	high := C.XXH3_64bits(data_ptr, usize(len))
-	low := C.XXH3_64bits_withSeed(data_ptr, usize(len), xxh3_secondary_seed)
+	high := C.XXH3_64bits(data_ptr, uint(len))
+	low := C.XXH3_64bits_withSeed(data_ptr, uint(len), xxh3_secondary_seed)
 	mut out := []u8{len: 16}
 	xxh3_write_u64_be(mut out, 0, high)
 	xxh3_write_u64_be(mut out, 8, low)

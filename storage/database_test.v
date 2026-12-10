@@ -3192,8 +3192,12 @@ fn test_persistent_database_merge_auto_resolves_markdown_reorder_plus_edit() {
 	merged_markdown := db.load_markdown(merged_ref) or { panic(err) }
 	assert merged_markdown.contains('Beta paragraph.')
 	assert merged_markdown.contains('Alpha paragraph updated on feature.')
-	beta_idx := merged_markdown.index('Beta paragraph.') or { panic(err) }
-	alpha_idx := merged_markdown.index('Alpha paragraph updated on feature.') or { panic(err) }
+	beta_idx := merged_markdown.index('Beta paragraph.') or {
+		panic('missing merged Markdown text: Beta paragraph.')
+	}
+	alpha_idx := merged_markdown.index('Alpha paragraph updated on feature.') or {
+		panic('missing merged Markdown text: Alpha paragraph updated on feature.')
+	}
 	assert beta_idx < alpha_idx
 }
 
@@ -3258,8 +3262,12 @@ fn test_persistent_database_merge_auto_resolves_markdown_list_reorder_plus_edit(
 	merged_markdown := db.load_markdown(merged_ref) or { panic(err) }
 	assert merged_markdown.contains('- beta')
 	assert merged_markdown.contains('- alpha updated on feature')
-	beta_idx := merged_markdown.index('- beta') or { panic(err) }
-	alpha_idx := merged_markdown.index('- alpha updated on feature') or { panic(err) }
+	beta_idx := merged_markdown.index('- beta') or {
+		panic('missing merged Markdown text: - beta')
+	}
+	alpha_idx := merged_markdown.index('- alpha updated on feature') or {
+		panic('missing merged Markdown text: - alpha updated on feature')
+	}
 	assert beta_idx < alpha_idx
 }
 
@@ -3446,9 +3454,15 @@ fn test_persistent_database_merge_auto_resolves_markdown_repeated_blocks_by_head
 		panic(err)
 	}
 	merged_markdown := db.load_markdown(merged_ref) or { panic(err) }
-	b_idx := merged_markdown.index('# B') or { panic(err) }
-	updated_idx := merged_markdown.index('Repeat updated under B.') or { panic(err) }
-	a_idx := merged_markdown.index('# A') or { panic(err) }
+	b_idx := merged_markdown.index('# B') or {
+		panic('missing merged Markdown text: # B')
+	}
+	updated_idx := merged_markdown.index('Repeat updated under B.') or {
+		panic('missing merged Markdown text: Repeat updated under B.')
+	}
+	a_idx := merged_markdown.index('# A') or {
+		panic('missing merged Markdown text: # A')
+	}
 	assert b_idx < updated_idx
 	assert updated_idx < a_idx
 }
@@ -8261,4 +8275,44 @@ fn test_refresh_aggregate_projections_limited_prefers_lower_cost_at_same_priorit
 	}
 	assert (reopened.projector_spec('sum(items.meta.amount).fast') or { panic(err) }).cost_hint == .low
 	assert (reopened.projector_spec('sum(items.meta.amount).slow') or { panic(err) }).cost_hint == .high
+}
+
+fn test_staged_table_commit_checks_the_durable_catalog_revision() ! {
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-staged-table-catalog-${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut stale := PersistentDatabase.init(dir, 'main')!
+	defer {
+		stale.close_without_checkpoint()
+	}
+	old_head := stale.branch('main')!.commit_cid
+	base := stale.open_session('main')!
+	mut tx := base.begin_working_set(mut stale)!
+	tx.stage_table(database_users_spec()!)!
+	mut staged := TypedRowData.new()
+	staged.set('id', 'u1')
+	staged.set('name', 'pending')
+	staged.set('email', 'pending@example.com')
+	tx.put_row('users', 'u1'.bytes(), staged, ChunkConfig.default())!
+
+	mut other := PersistentDatabase.open(dir, 'main')!
+	native_table := TableDef.new('native', [ColumnDef.new('id', .i64_, false)!], ['id'])!
+	other.register_table(TypedTableSpec.new(native_table, [])!)!
+	other.close_without_checkpoint()
+
+	mut rejected := false
+	tx.commit(mut stale, CommitMeta{message: 'stale DDL'}) or { rejected = err.code() == 40001 }
+	assert rejected
+	mut native_rejected := false
+	stale.register_table(database_users_spec()!) or { native_rejected = err.code() == 40001 }
+	assert native_rejected
+	assert stale.table_names().len == 0
+
+	mut current := PersistentDatabase.open(dir, 'main')!
+	defer {
+		current.close() or {}
+	}
+	assert current.table_names() == ['native']
+	assert current.branch('main')!.commit_cid == old_head
 }

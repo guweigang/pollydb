@@ -17,7 +17,7 @@ fn storage_file_write(mut file os.File, data []u8) !int {
 		for cursor < data.len {
 			remaining := data.len - cursor
 			chunk_size := if remaining > 0x7fffffff { u32(0x7fffffff) } else { u32(remaining) }
-			start := unsafe { voidptr(usize(data.data) + usize(cursor)) }
+			start := unsafe { voidptr(uint(data.data) + uint(cursor)) }
 			mut last_error := u32(0)
 			written := C.pollytree_write_fd_at_end(file.fd, start, chunk_size, &last_error)
 			if written < 0 {

@@ -1,0 +1,61 @@
+// result.v contains the implementation of results which is a set of rows that
+// can be iterated from a query.
+
+module vsql
+
+import time
+
+// A Result contains zero or more rows returned from a query.
+//
+// See next() for an example on iterating rows in a Result.
+pub struct Result {
+	// rows is not public because in the future this may end up being a cursor.
+	// You should use V iteration to read the rows.
+	rows []Row
+pub:
+	// The columns provided for each row (even if there are zero rows.)
+	columns     []Column
+	command_tag string
+	// The time it took to parse/compile the query before running it.
+	elapsed_parse time.Duration
+	// The time is took to execute the query.
+	elapsed_exec time.Duration
+mut:
+	idx int
+}
+
+pub fn new_result(columns Columns, rows []Row, elapsed_parse time.Duration, elapsed_exec time.Duration) Result {
+	return Result{
+		columns:       columns
+		rows:          rows
+		elapsed_parse: elapsed_parse
+		elapsed_exec:  elapsed_exec
+	}
+}
+
+fn new_result_msg(msg string, elapsed_parse time.Duration, elapsed_exec time.Duration) Result {
+	result := new_result([
+		Column{Identifier{ sub_entity_name: 'msg' }, new_type('VARCHAR', msg.len, 0), false},
+	], [
+		Row{
+			data: {
+				'msg': new_varchar_value(msg)
+			}
+		},
+	], elapsed_parse, elapsed_exec)
+	return Result{ ...result, command_tag: msg }
+}
+
+// next provides the iteration for V, use it like:
+//
+//   for row in result { }
+pub fn (mut r Result) next() ?Row {
+	if r.idx >= r.rows.len {
+		return none
+	}
+	defer {
+		r.idx++
+	}
+
+	return r.rows[r.idx]
+}

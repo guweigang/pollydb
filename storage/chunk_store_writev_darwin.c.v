@@ -6,7 +6,7 @@ module storage
 struct C.iovec {
 mut:
 	iov_base voidptr
-	iov_len  usize
+	iov_len  uint
 }
 
 fn C.writev(fd int, iov &C.iovec, iovcnt int) int
@@ -43,15 +43,15 @@ fn (mut store ChunkStore) put_chunk_cids_writev(data []u8, chunk_cids []ChunkCid
 				chunk_store_fill_header(mut headers[idx], chunk_cid.cid.len, chunk_cid.chunk.length)
 				iovecs << C.iovec{
 					iov_base: &u8(&headers[idx][0])
-					iov_len: usize(8)
+					iov_len: uint(8)
 				}
 				iovecs << C.iovec{
 					iov_base: chunk_cid.cid.data
-					iov_len: usize(chunk_cid.cid.len)
+					iov_len: uint(chunk_cid.cid.len)
 				}
 				iovecs << C.iovec{
 					iov_base: base + chunk_cid.chunk.start
-					iov_len: usize(chunk_cid.chunk.length)
+					iov_len: uint(chunk_cid.chunk.length)
 				}
 				entry := ChunkStoreEntry{
 					offset: offset

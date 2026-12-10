@@ -2,6 +2,7 @@ module storage
 
 import os
 import hash.crc32
+import sync
 import time
 
 pub struct ChunkStoreEntry {
@@ -32,6 +33,7 @@ pub:
 	path string
 mut:
 	file         os.File
+	published_read_lock ?&sync.Mutex
 	index        map[u64][]ChunkStoreIndexEntry
 	write_offset u64
 	maintain_index bool
@@ -460,6 +462,9 @@ pub fn (mut store ChunkStore) get(cid []u8) ![]u8 {
 		return error('chunk store index disabled')
 	}
 	entry := store.index_get(cid) or {
+		if store.published_read_lock != none {
+			return error('chunk not found: ${cid.hex()}')
+		}
 		store.rebuild_index_from_file()!
 		store.index_get(cid) or {
 			return error('chunk not found: ${cid.hex()}')
@@ -469,7 +474,15 @@ pub fn (mut store ChunkStore) get(cid []u8) ![]u8 {
 		store.file.flush()
 	}
 	mut record := []u8{len: 8 + cid.len + entry.length}
-	_ = store.file.read_bytes_into(entry.offset, mut record)!
+	if file_mutex := store.published_read_lock {
+		mut read_lock := file_mutex
+		// os.File.read_bytes_into seeks on the FILE stream before reading.
+		read_lock.@lock()
+		defer { read_lock.unlock() }
+		_ = store.file.read_bytes_into(entry.offset, mut record)!
+	} else {
+		_ = store.file.read_bytes_into(entry.offset, mut record)!
+	}
 	cid_len := int(chunk_store_read_u32_le(record[..4]))
 	data_len := int(chunk_store_read_u32_le(record[4..8]))
 	if cid_len != cid.len || data_len != entry.length {

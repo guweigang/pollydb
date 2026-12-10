@@ -114,9 +114,12 @@ pub:
 }
 
 pub fn (mut backend LocalRepositoryMetaBackend) load_repository() !Repository {
-	mut repo := Repository.open(backend.path)!
-	replay_branch_head_journal(repository_root_dir_from_metadata_path(backend.path), mut repo)!
-	return repo
+	root_dir := repository_root_dir_from_metadata_path(backend.path)
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	return load_repository_heads(backend.path, '')
 }
 
 pub fn (mut backend LocalRepositoryMetaBackend) save_repository(repo Repository) ! {
@@ -130,37 +133,37 @@ pub:
 }
 
 pub fn (backend LocalBranchHeadBackend) get_branch_head(branch string) !string {
-	mut repo := Repository.open(backend.path)!
-	replay_branch_head_journal(repository_root_dir_from_metadata_path(backend.path), mut repo)!
+	root_dir := repository_root_dir_from_metadata_path(backend.path)
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	repo := load_repository_heads(backend.path, '')!
 	return repo.branch(branch)!.commit_cid
 }
 
 pub fn (backend LocalBranchHeadBackend) list_branch_heads() []string {
-	mut repo := Repository.open(backend.path) or { return []string{} }
-	replay_branch_head_journal(repository_root_dir_from_metadata_path(backend.path), mut repo) or {
-		return []string{}
+	root_dir := repository_root_dir_from_metadata_path(backend.path)
+	mut guard := acquire_repository_io(root_dir) or { return []string{} }
+	defer {
+		release_repository_io(mut guard)
 	}
+	repo := load_repository_heads(backend.path, '') or { return []string{} }
 	return repo.branch_names_committed()
 }
 
 pub fn (mut backend LocalBranchHeadBackend) compare_and_swap_branch_head(branch string, old_commit_cid string, new_commit_cid string) !bool {
-	mut repo := Repository.open(backend.path)!
-	replay_branch_head_journal(repository_root_dir_from_metadata_path(backend.path), mut repo)!
-	current := repo.branch(branch) or {
-		if old_commit_cid.len > 0 {
-			return false
-		}
-		repo.branches[branch] = new_commit_cid
-		write_branch_head_journal(repository_root_dir_from_metadata_path(backend.path), branch,
-			old_commit_cid, new_commit_cid)!
-		return true
+	root_dir := repository_root_dir_from_metadata_path(backend.path)
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
 	}
-	if current.commit_cid != old_commit_cid {
+	repo := load_repository_heads(backend.path, '')!
+	current := repo.branches[branch] or { '' }
+	if current != old_commit_cid {
 		return false
 	}
-	repo.branches[branch] = new_commit_cid
-	write_branch_head_journal(repository_root_dir_from_metadata_path(backend.path), branch,
-		old_commit_cid, new_commit_cid)!
+	write_checkpoint_journal_with_branch(root_dir, [], [], branch, old_commit_cid, new_commit_cid)!
 	return true
 }
 
@@ -170,13 +173,24 @@ pub:
 }
 
 pub fn (mut backend LocalCatalogBackend) load_catalog() !(map[string]TypedTableSpec, map[string]AggregateProjectionDef, map[string]MemoryCapabilityDef) {
+	mut guard := acquire_repository_io(backend.root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	replay_checkpoint_journal(backend.root_dir)!
 	return load_database_catalog(backend.root_dir)
 }
 
 pub fn (mut backend LocalCatalogBackend) save_catalog(catalog map[string]TypedTableSpec, projectors map[string]AggregateProjectionDef, memory_capabilities map[string]MemoryCapabilityDef) ! {
+	mut guard := acquire_repository_io(backend.root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
+	replay_checkpoint_journal(backend.root_dir)!
 	catalog_path := database_catalog_path(backend.root_dir)
 	os.mkdir_all(os.dir(catalog_path))!
-	atomic_write_bytes(catalog_path, catalog_data(catalog, projectors, memory_capabilities))!
+	_, _, _, metadata := catalog_from_data(read_catalog_snapshot(backend.root_dir)!)!
+	atomic_write_bytes(catalog_path, catalog_data(catalog, projectors, memory_capabilities, metadata))!
 }
 
 pub struct LocalBackendPaths {
@@ -210,7 +224,10 @@ mut:
 }
 
 pub fn open_local_database_backends(root_dir string, default_branch string) !LocalDatabaseBackends {
-	os.mkdir_all(repository_layout_dir(root_dir))!
+	mut guard := acquire_repository_io(root_dir)!
+	defer {
+		release_repository_io(mut guard)
+	}
 	replay_checkpoint_journal(root_dir)!
 	paths := local_backend_paths(root_dir)
 	if !os.exists(paths.repository_meta) {
