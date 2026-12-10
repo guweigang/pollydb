@@ -20,6 +20,8 @@ pub:
 	root string
 mut:
 	owns_daemon bool
+	security_cache ?&SecurityCache
+	audit_worker ?AuditWorker
 }
 
 pub struct Database {
@@ -59,7 +61,7 @@ pub fn open_default() !Registry {
 	} else {
 		override
 	}
-	return Registry{ root: os.real_path(os.abs_path(root)) }
+	return Registry{ root: os.real_path(os.abs_path(root)), security_cache: &SecurityCache{} }
 }
 
 pub fn (registry Registry) is_system_database(location string) bool {
@@ -92,9 +94,9 @@ fn release(mut guard filelock.FileLock) {
 }
 
 fn (registry Registry) open_store() !storage.PersistentDatabase {
-	status := storage.PersistentDatabase.inspect(registry.root, registry_branch)!
-	mut db := if status.repository_exists || status.catalog_exists {
-		storage.open_database(registry.root, registry_branch)!
+	paths := storage.local_backend_paths(registry.root)
+	mut db := if os.exists(paths.repository_meta) || os.exists(paths.catalog_meta) {
+		storage.PersistentDatabase.open_with_journal(registry.root, registry_branch)!
 	} else {
 		storage.PersistentDatabase.init(registry.root, registry_branch)!
 	}
@@ -103,6 +105,12 @@ fn (registry Registry) open_store() !storage.PersistentDatabase {
 		return err
 	}
 	return db
+}
+
+fn read_session(mut db storage.PersistentDatabase) !storage.DatabaseSession {
+	head := db.branch(registry_branch)!
+	// Scan individual table ranges without materializing unrelated Meta tables.
+	return db.begin_session(storage.SessionOptions.for_commit(registry_branch, head.commit_cid))
 }
 
 fn meta_table(name string, key string, strings []string, numbers []string) !storage.TypedTableSpec {
@@ -433,10 +441,14 @@ pub fn (registry Registry) databases() ![]Database {
 }
 
 fn read_registry_databases(mut db storage.PersistentDatabase) ![]Database {
-	if db.branch(registry_branch)!.commit_cid == '' {
+	session := read_session(mut db)!
+	return read_database_rows(session, mut db)
+}
+
+fn read_database_rows(session storage.DatabaseSession, mut db storage.PersistentDatabase) ![]Database {
+	if session.commit_cid == '' {
 		return []
 	}
-	session := db.open_session(registry_branch)!
 	rows := session.scan_table(mut db, database_table, 0)!
 	mut names := map[string]string{}
 	for item in session.scan_table(mut db, names_table, 0)! {

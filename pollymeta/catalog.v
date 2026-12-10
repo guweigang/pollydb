@@ -1,5 +1,6 @@
 module pollymeta
 
+import pollyhub
 import storage
 
 pub struct CatalogRole {
@@ -22,68 +23,71 @@ pub:
 
 // catalog_roles reports password availability without exposing verifiers.
 pub fn (registry Registry) catalog_roles() ![]CatalogRole {
-	mut guard := registry.acquire()!
-	defer { release(mut guard) }
-	mut db := registry.open_store()!
-	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
-	mut has_password := map[string]bool{}
-	for row in session.scan_table(mut db, passwords_table, 0)! {
-		has_password[row.data.get('user_id')! as string] = true
-	}
-	mut roles := []CatalogRole{}
-	for row in session.scan_table(mut db, users_table, 0)! {
-		user := decode_user(row.data, map[string]string{})!
-		roles << CatalogRole{
-			oid:           user.pg_oid
-			name:          user.name
-			can_login:     user.login && has_password[user.id]
-			login_enabled: user.login
-			sysadmin:      user.sysadmin
-		}
-	}
+	mut roles := registry.security_snapshot()!.roles.values()
 	roles.sort(a.name < b.name)
 	return roles
 }
 
-// catalog_databases supplies the internal maintenance row as well as registered databases.
+pub fn (registry Registry) catalog_role_name(oid i64) !(string, bool) {
+	snapshot := registry.security_snapshot()!
+	role := snapshot.roles[oid] or { return '', false }
+	return role.name, true
+}
+
+// catalog_databases supplies the system row and all registered databases for
+// deployments that already restrict the catalog to the connected mount.
 pub fn (registry Registry) catalog_databases() ![]CatalogDatabase {
-	mut guard := registry.acquire()!
-	defer { release(mut guard) }
-	mut db := registry.open_store()!
-	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
-	mut role_oids := map[string]i64{}
-	mut role_names := map[string]string{}
-	for row in session.scan_table(mut db, users_table, 0)! {
-		id := row.data.get('user_id')! as string
-		role_oids[id] = row.data.get('pg_oid')! as i64
-		role_names[id] = row.data.get('user_name')! as string
+	return registry.catalog_databases_for(none)
+}
+
+// Both visibility and the directory fields come from the same Meta commit.
+// Connection names still reflect the local stores that are currently present.
+pub fn (registry Registry) catalog_databases_for(actor ?pollyhub.User) ![]CatalogDatabase {
+	snapshot := registry.security_snapshot()!
+	mut current := ?pollyhub.User(none)
+	if identity := actor {
+		user := snapshot.state.active_user(identity.name)!
+		if user.id != identity.id {
+			return error('invalid session identity')
+		}
+		current = user
 	}
-	// PG only needs the names of explicit grantees. Keep the ACL projection
-	// in the same Meta snapshot as the database and owner records.
+	entries := registry.with_connection_names(snapshot.databases[1..].map(it.registered))!
+	mut rows := [snapshot.databases[0]]
+	for i, entry in entries {
+		if user := current {
+			snapshot.state.authorize(user, entry.id, .reader) or { continue }
+		}
+		rows << CatalogDatabase{
+			...snapshot.databases[i + 1]
+			name: entry.connection_name
+			registered: entry
+		}
+	}
+	return rows
+}
+
+fn read_catalog_databases(session storage.DatabaseSession, mut db storage.PersistentDatabase, state pollyhub.SecurityState, users map[string]CatalogRole) ![]CatalogDatabase {
 	mut connect_roles := map[string][]string{}
-	for row in session.scan_table(mut db, memberships_table, 0)! {
-		database_id := row.data.get('database_id')! as string
-		user_id := row.data.get('user_id')! as string
-		connect_roles[database_id] << role_names[user_id]
+	for _, membership in state.memberships {
+		user := users[membership.user_id] or { return error('database grantee is absent from Meta') }
+		connect_roles[membership.database_id] << user.name
 	}
 	for _, mut names in connect_roles {
 		names.sort()
 	}
-	entries := registry.with_connection_names(read_registry_databases(mut db)!)!
 	maintenance := session.get_row(mut db, database_table, system_database_id.bytes())!
 	system := database_from_row(maintenance.data)!
-	mut result := [catalog_database(system, maintenance_database, role_oids, connect_roles[system.id])!]
-	for entry in entries {
-		result << catalog_database(entry, entry.connection_name, role_oids, connect_roles[entry.id])!
+	mut rows := [catalog_database(system, maintenance_database, users, connect_roles[system.id])!]
+	for entry in read_database_rows(session, mut db)! {
+		rows << catalog_database(entry, entry.connection_name, users, connect_roles[entry.id])!
 	}
-	return result
+	return rows
 }
 
-fn catalog_database(entry Database, name string, role_oids map[string]i64, connect_roles []string) !CatalogDatabase {
-	owner_oid := role_oids[entry.owner_user_id] or { return error('database owner is absent from Meta') }
-	return CatalogDatabase{ oid: entry.pg_oid, name: name, owner_oid: owner_oid, registered: entry, connect_roles: connect_roles }
+fn catalog_database(entry Database, name string, users map[string]CatalogRole, connect_roles []string) !CatalogDatabase {
+	owner := users[entry.owner_user_id] or { return error('database owner is absent from Meta') }
+	return CatalogDatabase{ oid: entry.pg_oid, name: name, owner_oid: owner.oid, registered: entry, connect_roles: connect_roles }
 }
 
 pub struct DumpDatabaseRole {
@@ -106,7 +110,7 @@ pub fn (registry Registry) dump_database_settings(database_id string, actor_id s
 	defer { release(mut guard) }
 	mut db := registry.open_store()!
 	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
+	session := read_session(mut db)!
 	state := read_security_state(session, mut db)!
 	actor := state.active_user(actor_name)!
 	if actor.id != actor_id || !actor.sysadmin {
@@ -138,7 +142,7 @@ pub fn (registry Registry) restore_database_owner(database_id string, owner stri
 	defer { release(mut guard) }
 	mut db := registry.open_store()!
 	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
+	session := read_session(mut db)!
 	state := read_security_state(session, mut db)!
 	actor := state.active_user(actor_name)!
 	if actor.id != actor_id || !actor.sysadmin {

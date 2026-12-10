@@ -4,11 +4,79 @@ import encoding.hex
 import os
 import os.filelock
 import pollyhub
-import rand
 import storage
+import sync
 import time
 
 pub type SecurityUpdate = fn (mut pollyhub.SecurityState) !
+
+// Readers retain immutable snapshots while the cache moves to a newer head.
+struct SecuritySnapshot {
+	head string
+	state pollyhub.SecurityState
+	roles map[i64]CatalogRole
+	databases []CatalogDatabase
+}
+
+@[heap]
+struct SecurityCache {
+	mutex &sync.Mutex = sync.new_mutex()
+mut:
+	snapshot SecuritySnapshot
+	audit_snapshot ?SecuritySnapshot
+}
+
+fn (cache &SecurityCache) get() (SecuritySnapshot, bool) {
+	mut mutex := cache.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	if snapshot := cache.audit_snapshot {
+		return snapshot, true
+	}
+	return cache.snapshot, false
+}
+
+fn (mut cache SecurityCache) store(snapshot SecuritySnapshot) {
+	mut mutex := cache.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	cache.snapshot = snapshot
+}
+
+fn (mut cache SecurityCache) advance_audit(base string, head string) {
+	mut mutex := cache.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	if cache.snapshot.head != '' && cache.snapshot.head == base {
+		cache.snapshot = SecuritySnapshot{ ...cache.snapshot, head: head }
+	}
+}
+
+fn (mut cache SecurityCache) pin_audit_snapshot(head string) {
+	mut mutex := cache.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	if head != '' && cache.snapshot.head == head {
+		cache.audit_snapshot = cache.snapshot
+	}
+}
+
+fn (mut cache SecurityCache) unpin_audit_snapshot() {
+	mut mutex := cache.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	cache.audit_snapshot = none
+}
+
+fn copy_security_state(state pollyhub.SecurityState) pollyhub.SecurityState {
+	return pollyhub.SecurityState{
+		users: state.users.clone()
+		memberships: state.memberships.clone()
+		tokens: state.tokens.clone()
+		policies: state.policies.clone()
+		migrations: state.migrations.clone()
+	}
+}
 
 // lock_security_setup serializes bootstrap with the lifetime of a trusted fixture.
 pub fn (registry Registry) lock_security_setup() !filelock.FileLock {
@@ -24,13 +92,26 @@ pub fn (registry Registry) lock_security_setup() !filelock.FileLock {
 }
 
 fn read_security_state(session storage.DatabaseSession, mut db storage.PersistentDatabase) !pollyhub.SecurityState {
+	state, _ := read_security_and_roles(session, mut db)!
+	return state
+}
+
+fn read_security_and_roles(session storage.DatabaseSession, mut db storage.PersistentDatabase) !(pollyhub.SecurityState, map[string]CatalogRole) {
 	mut passwords := map[string]string{}
 	for row in session.scan_table(mut db, passwords_table, 0)! {
 		passwords[row.data.get('user_id')! as string] = row.data.get('scram_verifier')! as string
 	}
 	mut state := pollyhub.SecurityState{}
+	mut roles := map[string]CatalogRole{}
 	for row in session.scan_table(mut db, users_table, 0)! {
 		user := decode_user(row.data, passwords)!
+		roles[user.id] = CatalogRole{
+			oid: user.pg_oid
+			name: user.name
+			can_login: user.login && user.id in passwords
+			login_enabled: user.login
+			sysadmin: user.sysadmin
+		}
 		if user.id != system_user_id {
 			state.users[user.name] = user
 		}
@@ -71,7 +152,7 @@ fn read_security_state(session storage.DatabaseSession, mut db storage.Persisten
 	for row in session.scan_table(mut db, migrations_table, 0)! {
 		state.migrations[row.data.get('database_id')! as string] = true
 	}
-	return state
+	return state, roles
 }
 
 fn decode_user(row storage.TypedRowData, verifiers map[string]string) !pollyhub.User {
@@ -87,12 +168,56 @@ fn decode_user(row storage.TypedRowData, verifiers map[string]string) !pollyhub.
 }
 
 pub fn (registry Registry) read_security() !pollyhub.SecurityState {
+	return copy_security_state(registry.security_snapshot()!.state)
+}
+
+fn (registry Registry) security_snapshot() !SecuritySnapshot {
+	paths := storage.local_backend_paths(registry.root)
+	if os.exists(paths.repository_meta) && os.exists(paths.catalog_meta) {
+		if cache := registry.security_cache {
+			snapshot, pinned := cache.get()
+			if pinned {
+				return snapshot
+			}
+			if snapshot.head != '' {
+				repository := storage.Repository.open_published(paths.repository_meta)!
+				if repository.branch(registry_branch)!.commit_cid == snapshot.head {
+					return snapshot
+				}
+			}
+		}
+		mut db := storage.PersistentDatabase.open_published(registry.root, registry_branch)!
+		defer { db.close_without_checkpoint() }
+		if db.has_table(database_table) && db.table_spec(database_table)!.table.has_column('pg_oid') {
+			return registry.read_security_snapshot(mut db)
+		}
+	}
+	// Initialization and legacy migration are writers. Normal authorization
+	// reads only published data and never takes the Meta registry write lock.
 	mut guard := registry.acquire()!
 	defer { release(mut guard) }
 	mut db := registry.open_store()!
 	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
-	return read_security_state(session, mut db)
+	return registry.read_security_snapshot(mut db)
+}
+
+fn (registry Registry) read_security_snapshot(mut db storage.PersistentDatabase) !SecuritySnapshot {
+	session := read_session(mut db)!
+	state, users := read_security_and_roles(session, mut db)!
+	mut roles := map[i64]CatalogRole{}
+	for _, role in users {
+		roles[role.oid] = role
+	}
+	snapshot := SecuritySnapshot{
+		head: session.commit_cid
+		state: state
+		roles: roles
+		databases: read_catalog_databases(session, mut db, state, users)!
+	}
+	if mut cache := registry.security_cache {
+		cache.store(snapshot)
+	}
+	return snapshot
 }
 
 fn user_row(user pollyhub.User) storage.TypedRowData {
@@ -180,7 +305,7 @@ pub fn (registry Registry) update_security(update SecurityUpdate) ! {
 	defer { release(mut guard) }
 	mut db := registry.open_store()!
 	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
+	session := read_session(mut db)!
 	mut state := read_security_state(session, mut db)!
 	mut imported_at := map[string]string{}
 	for row in session.scan_table(mut db, migrations_table, 0)! {
@@ -254,31 +379,60 @@ fn audit_row(id string, event pollyhub.SecurityAudit, user_id string, database_i
 	return row
 }
 
-pub fn (registry Registry) audit_security(event pollyhub.SecurityAudit) ! {
-	mut guard := registry.acquire()!
-	defer { release(mut guard) }
-	mut db := registry.open_store()!
-	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
-	mut user_id := ''
-	for user in session.scan_table(mut db, users_table, 0)! {
-		if (user.data.get('user_name')! as string) == event.user {
-			user_id = user.data.get('user_id')! as string
-			break
+fn (registry Registry) commit_audit_locked(entries []QueuedAudit) ! {
+	// The registry's writer lock excludes permission changes while the audit
+	// publishes. A matching, already-published snapshot remains authoritative.
+	if mut cache := registry.security_cache {
+		path := storage.local_backend_paths(registry.root).repository_meta
+		if repository := storage.Repository.open_published(path) {
+			if head := repository.branch(registry_branch) {
+				cache.pin_audit_snapshot(head.commit_cid)
+			}
 		}
 	}
-	id := rand.uuid_v4()
+	defer {
+		if mut cache := registry.security_cache {
+			cache.unpin_audit_snapshot()
+		}
+	}
+	mut db := registry.open_store()!
+	defer { db.close_without_checkpoint() }
+	session := read_session(mut db)!
+	mut user_ids := map[string]string{}
+	for user in session.scan_table(mut db, users_table, 0)! {
+		user_ids[user.data.get('user_name')! as string] = user.data.get('user_id')! as string
+	}
 	mut writes := storage.TypedWriteSet.new()
-	writes.put(audit_table, id.bytes(), audit_row(id, event, user_id, event.database_id))
-	apply(mut db, writes, 'record PollyHub audit event')!
+	for entry in entries {
+		// A crash after committing Meta can leave an already applied event in the spool.
+		_ := session.get_row(mut db, audit_table, entry.id.bytes()) or {
+			if !err.msg().starts_with('key not found: ') {
+				return err
+			}
+			event := entry.event
+			writes.put(audit_table, entry.id.bytes(), audit_row(entry.id, event, user_ids[event.user], event.database_id))
+			continue
+		}
+	}
+	if writes.len() == 0 {
+		return
+	}
+	base := db.branch(registry_branch)!
+	write_session := db.open_session(registry_branch)!
+	result := write_session.apply_write_set(mut db, writes, storage.ChunkConfig.default().with_write_diff(false),
+		meta_commit('record PollyHub audit events'))!
+	if mut cache := registry.security_cache {
+		cache.advance_audit(base.commit_cid, result.update.branch.commit_cid)
+	}
 }
 
 pub fn (registry Registry) security_audit(database_id string, limit int) ![]pollyhub.SecurityAudit {
 	mut guard := registry.acquire()!
 	defer { release(mut guard) }
+	registry.flush_audit_locked()!
 	mut db := registry.open_store()!
 	defer { db.close_without_checkpoint() }
-	session := db.open_session(registry_branch)!
+	session := read_session(mut db)!
 	mut events := []pollyhub.SecurityAudit{}
 	for row in session.scan_table(mut db, audit_table, 0)! {
 		data := row.data

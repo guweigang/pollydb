@@ -111,6 +111,29 @@ fn test_legacy_meta_preserves_ids_and_enforces_relational_constraints() ! {
 	assert rejected
 	assert registry.read_security()!.memberships == state.memberships
 	assert registry.read_security()!.users['existing'].pg_oid == first_dynamic_oid
+
+	mut daemon := Registry{ root: root }
+	mut lease := daemon.lock_daemon()!
+	defer { daemon.unlock_daemon(mut lease) }
+	mut returned := daemon.read_security()!
+	returned.users.delete('existing')
+	assert 'existing' in daemon.read_security()!.users
+	registry.update_security(fn (mut next pollyhub.SecurityState) ! {
+		user := next.users['existing']
+		next.users['existing'] = pollyhub.User{ ...user, verifier: 'updated-verifier' }
+	})!
+	assert daemon.read_security()!.users['existing'].verifier == 'updated-verifier'
+
+	new_audit := pollyhub.SecurityAudit{ ...event, timestamp: 789, operation: 'read' }
+	daemon.audit_security(new_audit)!
+	assert daemon.read_security()!.users['existing'].verifier == 'updated-verifier'
+	registry.audit_security(pollyhub.SecurityAudit{ ...new_audit, database_id: 'missing-database-id' }) or {
+		assert err.code() == vsql.sqlstate_to_int('23503'), err.msg()
+		assert registry.security_audit(database_id, 10)! == [new_audit, event]
+		assert registry.security_audit('missing-database-id', 10)!.len == 0
+		return
+	}
+	assert false, 'audit insert accepted a nonexistent database'
 }
 
 fn put_legacy_meta_row(mut writes storage.TypedWriteSet, table string, id string, payload string) {

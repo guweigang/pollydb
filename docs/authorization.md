@@ -39,6 +39,13 @@ list their own memberships and token metadata. The token value is returned once.
 manage memberships of existing users in that database and read its audit log.
 The final system administrator must remain able to log in.
 
+The daemon appends authorization audit events to a local durable queue before
+returning a successful response. A worker batches those events into Meta and
+replays pending events by ID at startup. Audit queries and instance backups
+include events accepted before their snapshot. Keep the `.audit-spool`
+directory with the running instance's Meta directory so the daemon can
+recover pending events after a restart.
+
 | Operation | READER | WRITER | ADMIN | SYSADMIN |
 | --- | --- | --- | --- | --- |
 | Connect, query data and history, preview merges | Yes | Yes | Yes | Yes |

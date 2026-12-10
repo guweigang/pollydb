@@ -33,6 +33,7 @@ pub fn (mut registry Registry) lock_daemon() !filelock.FileLock {
 		return error('another pollyd is using this Meta registry')
 	}
 	registry.owns_daemon = true
+	registry.security_cache = &SecurityCache{}
 	return guard
 }
 
@@ -40,6 +41,7 @@ pub fn (mut registry Registry) lock_daemon() !filelock.FileLock {
 pub fn (mut registry Registry) unlock_daemon(mut guard filelock.FileLock) {
 	guard.release()
 	registry.owns_daemon = false
+	registry.security_cache = none
 }
 
 fn (registry Registry) daemon_is_running() bool {

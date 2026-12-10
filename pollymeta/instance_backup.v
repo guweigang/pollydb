@@ -9,6 +9,7 @@ pub type BackupCapture = fn ([]Database) !
 pub fn (registry Registry) with_backup_registry(capture BackupCapture) ! {
 	mut guard := registry.acquire()!
 	defer { release(mut guard) }
+	registry.flush_audit_locked()!
 	mut db := registry.open_store()!
 	entries := read_registry_databases(mut db) or {
 		db.close_without_checkpoint()
