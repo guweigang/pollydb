@@ -4,6 +4,7 @@ import json2
 import net
 import strconv
 import sync
+import core
 import vsql
 
 $if windows {
@@ -21,7 +22,11 @@ $if windows {
 type PgwireEmit = fn (voidptr, voidptr, u64)
 type PgwireDispatch = fn (voidptr, voidptr, u64, voidptr, PgwireEmit)
 
-fn C.polly_pgwire_serve(int, voidptr, PgwireDispatch, bool) int
+fn C.polly_pgwire_workers_create() voidptr
+fn C.polly_pgwire_worker(voidptr, voidptr, PgwireDispatch)
+fn C.polly_pgwire_workers_stop(voidptr)
+fn C.polly_pgwire_workers_free(voidptr)
+fn C.polly_pgwire_serve(int, voidptr, bool) int
 fn C.polly_pgwire_password_verifier(voidptr, u64, voidptr, PgwireEmit) int
 
 fn copy_verifier(output voidptr, bytes voidptr, size u64) {
@@ -66,6 +71,7 @@ struct PgwireField {
 }
 
 struct PgwireReply {
+	results []PgwireReply
 	sqlstate       string
 	message        string
 	statement      int
@@ -96,7 +102,9 @@ struct PgwireSession {
 	database string
 	user string
 	handle   PgDatabaseSession
+	catalog_identity PgObjectCatalogIdentity
 mut:
+	catalog_batches       core.FifoCache[PgCatalogBatch] = core.FifoCache[PgCatalogBatch]{ capacity: 32 }
 	statements            map[int]PgwirePrepared
 	next_statement        int
 	implicit_transaction  bool
@@ -108,7 +116,6 @@ mut:
 	load_table vsql.Identifier
 	snapshot_importable bool
 	snapshot_token string
-	exported_snapshot ?vsql.PgReadSnapshot
 }
 
 @[heap]
@@ -118,37 +125,87 @@ struct PgwireServer {
 	verifier      ?PgPasswordVerifier
 	audit_failure ?PgAuthenticationFailure
 	request_gate  ?&sync.RwMutex
+	mutex &sync.Mutex = sync.new_mutex()
 mut:
 	sessions map[i64]&PgwireSession
+	snapshots map[string]PgwireExportedSnapshot
 }
 
 fn serve_pgwire(mut listener net.TcpListener, open_session PgDatabaseSessionFactory, verbose bool, request_gate ?&sync.RwMutex) ! {
 	mut state := &PgwireServer{ open_session: open_session, request_gate: request_gate }
-	if C.polly_pgwire_serve(listener.sock.handle, state, pgwire_dispatch, verbose) != 0 {
-		return error('pgwire listener failed')
-	}
+	run_pgwire_workers(listener.sock.handle, mut state, verbose)!
 }
 
 fn serve_pgwire_authenticated(mut listener net.TcpListener, open_session PgAuthenticatedSessionFactory, verifier PgPasswordVerifier, audit_failure PgAuthenticationFailure, request_gate ?&sync.RwMutex) ! {
 	mut state := &PgwireServer{ request_gate: request_gate, authenticated: open_session, verifier: verifier, audit_failure: audit_failure }
-	if C.polly_pgwire_serve(listener.sock.handle, state, pgwire_dispatch, false) != 0 {
+	run_pgwire_workers(listener.sock.handle, mut state, false)!
+}
+
+fn run_pgwire_workers(listener int, mut state PgwireServer, verbose bool) ! {
+	pool := C.polly_pgwire_workers_create()
+	mut workers := []thread{cap: 8}
+	for _ in 0 .. 8 {
+		workers << spawn run_pgwire_worker(pool, state)
+	}
+	result := C.polly_pgwire_serve(listener, pool, verbose)
+	C.polly_pgwire_workers_stop(pool)
+	for worker in workers {
+		worker.wait()
+	}
+	C.polly_pgwire_workers_free(pool)
+	for _, mut session in state.sessions {
+		mut connection := session.handle.connection
+		session.abort_copy(mut connection)
+		connection.close()
+	}
+	if result != 0 {
 		return error('pgwire listener failed')
 	}
+}
+
+fn run_pgwire_worker(pool voidptr, state &PgwireServer) {
+	C.polly_pgwire_worker(pool, state, pgwire_dispatch)
+}
+
+fn (mut server PgwireServer) add_session(id i64, session &PgwireSession) {
+	mut mutex := server.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	server.sessions[id] = session
+}
+
+fn (server &PgwireServer) get_session(id i64) ?&PgwireSession {
+	mut mutex := server.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	return server.sessions[id] or { none }
+}
+
+fn (mut server PgwireServer) remove_session(id i64) {
+	mut mutex := server.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	server.sessions.delete(id)
 }
 
 fn pgwire_dispatch(context voidptr, bytes voidptr, size u64, output voidptr, emit PgwireEmit) {
 	mut state := unsafe { &PgwireServer(context) }
 	reply := state.gated_dispatch(unsafe { (&u8(bytes)).vbytes(int(size)).bytestr() }) or {
-		code := err.code()
-		state_code := if code >= vsql.sqlstate_to_int('01000') && code <= vsql.sqlstate_to_int('ZZZZZ') {
-			vsql.sqlstate_from_int(code)
-		} else {
-			'XX000'
-		}
-		PgwireReply{ sqlstate: state_code, message: err.msg() }
+		pgwire_error_reply(err)
 	}
 	encoded := json2.encode(reply)
 	emit(output, encoded.str, u64(encoded.len))
+}
+
+fn pgwire_error_reply(err IError) PgwireReply {
+	code := err.code()
+	state_code := if code >= vsql.sqlstate_to_int('01000') && code <= vsql.sqlstate_to_int('ZZZZZ') {
+		vsql.sqlstate_from_int(code)
+	} else {
+		'XX000'
+	}
+	// ErrorResponse fields are NUL-terminated on the PostgreSQL wire.
+	return PgwireReply{ sqlstate: state_code, message: err.msg().replace('\x00', '') }
 }
 
 fn (mut server PgwireServer) gated_dispatch(message string) !PgwireReply {
@@ -183,23 +240,29 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			factory(request.database)!
 		}
 		mut db := handle.connection
-		configure_pg_database(mut db, request.database, handle) or {
+		identity := configure_pg_database(mut db, request.database, handle) or {
 			db.close()
 			return err
 		}
-		server.sessions[request.session] = &PgwireSession{ database: request.database, user: request.user, handle: handle }
+		server.add_session(request.session, &PgwireSession{ database: request.database, user: request.user, handle: handle, catalog_identity: identity })
 		return PgwireReply{}
 	}
-	mut session := server.sessions[request.session] or {
+	mut session := server.get_session(request.session) or {
 		if request.operation in ['close', 'forget', 'abort'] {
 			return PgwireReply{}
 		}
 		return pg_error('08003', 'SQL session is closed')
 	}
 	mut db := session.handle.connection
+	defer {
+		if session.snapshot_token != '' && db.pg_transaction_status() != `T` {
+			server.clear_snapshot(mut session)
+		}
+	}
 	match request.operation {
 		'close' {
-			server.sessions.delete(request.session)
+			server.clear_snapshot(mut session)
+			server.remove_session(request.session)
 			session.abort_copy(mut db)
 			writes := db.committed_write_count()
 			db.close()
@@ -211,7 +274,7 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			session.statements.delete(request.statement)
 		}
 		'abort' {
-			session.clear_snapshot()
+			server.clear_snapshot(mut session)
 			session.load_phase = .inactive
 			session.abort_copy(mut db)
 			db.abort_pg_transaction()
@@ -233,6 +296,10 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			return session.copy_next()
 		}
 		'query' {
+			batch := pg_catalog_batch(mut db, session.database, request.sql, session.catalog_identity, mut session.catalog_batches)!
+			if batch.results.len > 0 {
+				return batch
+			}
 			sql_body := pg_dump_sql_body(request.sql)
 			if sql_body.trim(';').trim_space() == '' {
 				return PgwireReply{}
@@ -242,7 +309,7 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			session.load_phase = .inactive
 			if status == `I` {
 				db.pg_set_read_only(false)
-				session.clear_snapshot()
+				server.clear_snapshot(mut session)
 			}
 			if status != `E` {
 				normalized := sql_body.fields().join(' ').trim_right(';').trim_space()
@@ -251,16 +318,19 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 					if status != `T` || !session.snapshot_importable {
 						return pg_error('25001', 'SET TRANSACTION must be called before any query')
 					}
-					db.pg_set_read_only(true)
+					db.pg_set_shared_snapshot_mode()
 					return PgwireReply{ tag: 'SET' }
 				}
 				if lower.starts_with(pg_snapshot_import_prefix) {
 					return server.import_snapshot(mut session, mut db, normalized)
 				}
 				if lower in ['select pg_catalog.pg_export_snapshot()', 'select pg_export_snapshot()'] {
-					return session.export_snapshot(mut db)
+					return server.export_snapshot(mut session, mut db)
 				}
 				session.snapshot_importable = false
+				if probe := pg_startup_statement(sql_body) {
+					return pg_startup_reply(mut db, session.database, probe)
+				}
 				dump_reply := session.dump_query(mut db, sql_body, normalized, lower)!
 				if dump_reply.fields.len > 0 || dump_reply.tag != '' {
 					return dump_reply
@@ -284,7 +354,7 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 				session.load_phase = .begun
 				session.snapshot_importable = true
 			} else if command in [.commit, .rollback] {
-				session.clear_snapshot()
+				server.clear_snapshot(mut session)
 			} else if previous_load == .begun {
 				if table := query.pg_truncate_table() {
 					session.load_phase = .truncated
@@ -313,7 +383,7 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			}
 			reply := session.execute(mut db, mut prepared.query, vsql.pg_parameters(values), true)!
 			if db.pg_transaction_status() == `I` {
-				session.clear_snapshot()
+				server.clear_snapshot(mut session)
 			}
 			return reply
 		}
@@ -333,7 +403,7 @@ fn (mut session PgwireSession) execute(mut db vsql.Connection, mut query vsql.Pr
 		.begin {
 			if status == `T` {
 				session.implicit_transaction = false
-				return PgwireReply{ tag: 'START TRANSACTION' }
+				return PgwireReply{ tag: query.pg_begin_tag() }
 			}
 		}
 		.commit, .rollback {
@@ -368,13 +438,20 @@ fn (mut session PgwireSession) sync(mut db vsql.Connection) !PgwireReply {
 		session.implicit_transaction = false
 		status := db.pg_transaction_status()
 		if status != `I` {
-			db.query(if status == `E` { 'ROLLBACK' } else { 'COMMIT' }) or {
+			pgwire_finish_implicit_transaction(mut db, status) or {
 				db.query('ROLLBACK')!
 				return err
 			}
 		}
 	}
 	return PgwireReply{ transaction: db.pg_transaction_status().ascii_str() }
+}
+
+fn pgwire_finish_implicit_transaction(mut db vsql.Connection, status u8) ! {
+	if status == `T` && db.pg_finish_unchanged_implicit_transaction()! {
+		return
+	}
+	db.query(if status == `E` { 'ROLLBACK' } else { 'COMMIT' })!
 }
 
 fn (mut session PgwireSession) prepare(mut db vsql.Connection, request PgwireRequest) !PgwireReply {
@@ -475,11 +552,7 @@ fn pgwire_fields(columns []vsql.Column) []PgwireField {
 		} else {
 			-1
 		}
-		label := if typ.pg_catalog_label {
-			column.name.sub_entity_name.to_lower()
-		} else {
-			column.name.sub_entity_name
-		}
+		label := vsql.pg_identifier_label(column.name.sub_entity_name)
 		fields << PgwireField{ name: label, oid: oid, size: size, modifier: modifier }
 	}
 	return fields
@@ -487,6 +560,11 @@ fn pgwire_fields(columns []vsql.Column) []PgwireField {
 
 fn pgwire_result(mut result vsql.Result, prepared ?vsql.PreparedStmt) !PgwireReply {
 	if result.command_tag != '' {
+		if stmt := prepared {
+			if stmt.pg_transaction_command() == .begin {
+				return PgwireReply{ tag: stmt.pg_begin_tag() }
+			}
+		}
 		return PgwireReply{ tag: pg_normalize_command_tag(result.command_tag) }
 	}
 	mut rows := [][]PgwireCell{}
@@ -547,6 +625,9 @@ fn pg_normalize_command_tag(tag string) string {
 	parts := tag.split(' ')
 	if parts.len == 2 && parts[0] == 'INSERT' {
 		return 'INSERT 0 ${parts[1]}'
+	}
+	if parts.len == 3 && parts[0] in ['CREATE', 'ALTER', 'DROP'] && parts[2] in ['0', '1'] {
+		return '${parts[0]} ${parts[1]}'
 	}
 	return tag
 }

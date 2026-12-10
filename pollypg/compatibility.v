@@ -4,18 +4,20 @@ module pollypg
 
 import vsql
 
+// Keep the SQL version number consistent with pgwire startup parameters.
+const pg_server_version_num = '160006'
+
 fn register_pg_functions(mut db vsql.Connection) ! {
 	db.register_function('version() varchar', pg_version)!
 	db.register_function('current_setting(varchar) varchar', pg_current_setting)!
 }
 
 fn pg_version(a []vsql.Value) !vsql.Value {
-	// TODO(elliotchance): Is it worth returning a better value here?
-	return vsql.new_varchar_value('PostgreSQL 9.3.10 on x86_64-unknown-linux-gnu, compiled by gcc (Ubuntu 4.8.2-19ubuntu1) 4.8.2, 64-bit')
+	return vsql.new_varchar_value('PollyDB (PostgreSQL 16.6 wire compatibility)')
 }
 
 fn pg_current_setting(a []vsql.Value) !vsql.Value {
-	return vsql.new_varchar_value('90310')
+	return vsql.new_varchar_value(pg_server_version_num)
 }
 
 fn register_pg_database_identity(mut db vsql.Connection, database string, configured_names []string, list_names ?PgDatabaseNames) ! {

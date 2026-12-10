@@ -297,6 +297,7 @@ jobs:
         run: |
           sudo apt-get install --yes postgresql libpq-dev
           python3 scripts/pgwire_compare.py
+          python3 scripts/pgsql_subset.py --check
           python3 scripts/pgwire_auth.py
           python3 scripts/pgwire_meta.py
           python3 scripts/psql_describe.py

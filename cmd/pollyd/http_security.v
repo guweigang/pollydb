@@ -87,7 +87,7 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	state := registry.read_security() or { return hub_http_response(.service_unavailable, 'authorization unavailable') }
 	authorization := req.header.get(.authorization) or { '' }
 	user := state.authenticate_token(pollyhub.extract_bearer_token(authorization)) or {
-		audit_hub(registry, '', database.id, '', 'authenticate', 'http', false)
+		audit_hub(registry, '', database.id, '', 'authenticate', 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.unauthorized, 'invalid bearer token')
 	}
 	body := if req.method != .get {
@@ -96,15 +96,15 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 		HubHttpBody{}
 	}
 	check := http_repository_access(routed, parts, sidecar, body) or {
-		audit_hub(registry, user.name, database.id, '', 'invalid_request', 'http', false)
+		audit_hub(registry, user.name, database.id, '', 'invalid_request', 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.forbidden, err.msg())
 	}
 	state.authorize(user, database.id, check.role) or {
-		audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', false)
+		audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.forbidden, err.msg())
 	}
 	state.authorize_head(database.id, check.branch, check.head) or {
-		audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', false)
+		audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.forbidden, err.msg())
 	}
 	default_branch := detect_default_branch(database.location)
@@ -113,7 +113,7 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	} else {
 		storage.handle_authorized_repository_http(database.location, default_branch, name, user.name, state.branch_modes(database.id), routed, sidecar)
 	}
-	audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', response.status_code < 400)
+	audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', response.status_code < 400) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 	return response
 }
 

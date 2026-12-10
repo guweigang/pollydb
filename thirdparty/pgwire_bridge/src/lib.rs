@@ -43,11 +43,9 @@ use tokio::sync::Mutex;
 type Emit = extern "C" fn(*mut c_void, *const u8, u64);
 type Dispatch = extern "C" fn(*mut c_void, *const u8, u64, *mut c_void, Emit);
 
-#[derive(Clone, Copy)]
-struct Bridge {
-    context: usize,
-    dispatch: Dispatch,
-}
+mod worker;
+use tokio::sync::{mpsc, oneshot};
+use worker::{Work, Workers};
 
 #[derive(Default, Serialize)]
 struct Request<'a> {
@@ -87,6 +85,7 @@ struct Field {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Reply {
+    results: Vec<Reply>,
     sqlstate: String,
     message: String,
     statement: i32,
@@ -120,23 +119,40 @@ extern "C" fn receive(output: *mut c_void, bytes: *const u8, len: u64) {
 #[derive(Clone)]
 struct Session {
     id: i64,
-    bridge: Bridge,
+    worker: mpsc::Sender<Work>,
+    pending: Arc<std::sync::Mutex<Vec<Request<'static>>>>,
     exchange: Arc<Mutex<Option<password::Exchange>>>,
     copy_input: Arc<Mutex<Option<copy::CopyInput>>>,
 }
 
 impl Session {
-    fn request(&self, mut request: Request<'_>) -> PgWireResult<Reply> {
+    // pgwire's synchronous callbacks defer actions until before the next
+    // request, including Sync or connection close.
+    fn defer(&self, request: Request<'static>) {
+        self.pending.lock().unwrap().push(request);
+    }
+
+    async fn request(&self, mut request: Request<'_>) -> PgWireResult<Reply> {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let mut before = Vec::with_capacity(pending.len());
+        for mut command in pending {
+            command.session = self.id;
+            before.push(serde_json::to_vec(&command).map_err(api_error)?);
+        }
         request.session = self.id;
         let input = serde_json::to_vec(&request).map_err(api_error)?;
-        let mut reply = Vec::<u8>::new();
-        (self.bridge.dispatch)(
-            self.bridge.context as *mut c_void,
-            input.as_ptr(),
-            input.len() as u64,
-            (&mut reply as *mut Vec<u8>).cast(),
-            receive,
-        );
+        let (reply, result) = oneshot::channel();
+        self.worker
+            .send(Work {
+                before,
+                request: input,
+                reply,
+            })
+            .await
+            .map_err(|_| error("FATAL", "08006", "PollyDB SQL workers stopped"))?;
+        let reply = result
+            .await
+            .map_err(|_| error("FATAL", "08006", "PollyDB SQL worker did not respond"))?;
         let reply: Reply = serde_json::from_slice(&reply).map_err(|err| {
             error(
                 "ERROR",
@@ -165,7 +181,7 @@ struct Prepared {
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        let _ = self.session.request(Request {
+        self.session.defer(Request {
             operation: "forget",
             statement: self.id,
             ..Default::default()
@@ -229,7 +245,8 @@ impl StartupHandler for Session {
                     .request(Request {
                         operation: "auth_mode",
                         ..Default::default()
-                    })?
+                    })
+                    .await?
                     .tag
                     == "trust"
                 {
@@ -238,7 +255,8 @@ impl StartupHandler for Session {
                         user,
                         database,
                         ..Default::default()
-                    })?;
+                    })
+                    .await?;
                     return NoopHandler.on_startup(client, message).await;
                 }
                 protocol_negotiation(client, startup).await?;
@@ -262,11 +280,13 @@ impl StartupHandler for Session {
                     let final_message = message.into_sasl_response()?;
                     let result = active.finish(&final_message.data);
                     if result.is_err() {
-                        let _ = self.request(Request {
-                            operation: "auth_failure",
-                            user: &user,
-                            ..Default::default()
-                        });
+                        let _ = self
+                            .request(Request {
+                                operation: "auth_failure",
+                                user: &user,
+                                ..Default::default()
+                            })
+                            .await;
                     }
                     let proof = result?;
                     self.request(Request {
@@ -274,7 +294,8 @@ impl StartupHandler for Session {
                         database: &database,
                         user: &user,
                         ..Default::default()
-                    })?;
+                    })
+                    .await?;
                     client
                         .send(PgWireBackendMessage::Authentication(
                             Authentication::SASLFinal(proof.into()),
@@ -292,7 +313,8 @@ impl StartupHandler for Session {
                             operation: "auth_verifier",
                             user: &user,
                             ..Default::default()
-                        })?
+                        })
+                        .await?
                         .verifier;
                     let (challenge, state) = password::Exchange::start(
                         first.data.as_deref().unwrap_or_default(),
@@ -319,7 +341,7 @@ impl ErrorHandler for Session {
         if let Ok(mut copy) = self.copy_input.try_lock() {
             *copy = None;
         }
-        let _ = self.request(Request {
+        self.defer(Request {
             operation: "abort",
             ..Default::default()
         });
@@ -363,15 +385,17 @@ impl QueryParser for Session {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        let reply = self.request(Request {
-            operation: "prepare",
-            sql,
-            parameter_oids: types
-                .iter()
-                .map(|ty| ty.as_ref().map_or(0, Type::oid))
-                .collect(),
-            ..Default::default()
-        })?;
+        let reply = self
+            .request(Request {
+                operation: "prepare",
+                sql,
+                parameter_oids: types
+                    .iter()
+                    .map(|ty| ty.as_ref().map_or(0, Type::oid))
+                    .collect(),
+                ..Default::default()
+            })
+            .await?;
         let parameters = reply
             .parameter_oids
             .into_iter()
@@ -480,7 +504,7 @@ fn response(reply: Reply, format: &Format) -> PgWireResult<Response> {
     if reply.fields.is_empty() {
         return Ok(match reply.tag.as_str() {
             "" => Response::EmptyQuery,
-            "START TRANSACTION" => Response::TransactionStart(Tag::new("BEGIN")),
+            "BEGIN" | "START TRANSACTION" => Response::TransactionStart(Tag::new(&reply.tag)),
             "ROLLBACK TO" => Response::Execution(Tag::new("ROLLBACK")),
             "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(&reply.tag)),
             _ => Response::Execution(Tag::new(&reply.tag)),
@@ -539,11 +563,30 @@ impl SimpleQueryHandler for Session {
         {
             return Ok(vec![Response::EmptyQuery]);
         }
-        let reply = self.request(Request {
-            operation: "query",
-            sql: query,
-            ..Default::default()
-        })?;
+        let reply = self
+            .request(Request {
+                operation: "query",
+                sql: query,
+                ..Default::default()
+            })
+            .await?;
+        if !reply.results.is_empty() {
+            return reply
+                .results
+                .into_iter()
+                .map(|result| {
+                    if result.sqlstate.is_empty() {
+                        response(result, &Format::UnifiedText)
+                    } else {
+                        Ok(Response::Error(Box::new(ErrorInfo::new(
+                            "ERROR".into(),
+                            result.sqlstate,
+                            result.message,
+                        ))))
+                    }
+                })
+                .collect();
+        }
         if !reply.copy_mode.is_empty() {
             return Ok(vec![self.copy_response(reply).await?]);
         }
@@ -584,10 +627,13 @@ impl ExtendedQueryHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let status = match self.request(Request {
-            operation: "sync",
-            ..Default::default()
-        }) {
+        let status = match self
+            .request(Request {
+                operation: "sync",
+                ..Default::default()
+            })
+            .await
+        {
             Ok(reply) => match reply.transaction.as_str() {
                 "T" => TransactionStatus::Transaction,
                 "E" => TransactionStatus::Error,
@@ -633,12 +679,14 @@ impl ExtendedQueryHandler for Session {
             .enumerate()
             .map(|(i, ty)| decode_parameter(portal, i, ty))
             .collect::<PgWireResult<_>>()?;
-        let reply = self.request(Request {
-            operation: "execute",
-            statement: prepared.id,
-            values,
-            ..Default::default()
-        })?;
+        let reply = self
+            .request(Request {
+                operation: "execute",
+                statement: prepared.id,
+                values,
+                ..Default::default()
+            })
+            .await?;
         response(reply, &portal.result_column_format)
     }
 }
@@ -658,9 +706,8 @@ fn duplicate_listener(handle: i32) -> io::Result<std::net::TcpListener> {
         .map(std::net::TcpListener::from)
 }
 
-fn serve(fd: i32, bridge: Bridge, verbose: bool) -> io::Result<()> {
-    // V owns the original listener. The current-thread runtime also keeps all
-    // calls into the V SQL engine on the thread that entered the bridge.
+fn serve(fd: i32, worker: mpsc::Sender<Work>, verbose: bool) -> io::Result<()> {
+    // The runtime serves sockets while V-owned workers execute SQL.
     let listener = duplicate_listener(fd)?;
     listener.set_nonblocking(true)?;
     tokio::runtime::Builder::new_current_thread()
@@ -674,7 +721,8 @@ fn serve(fd: i32, bridge: Bridge, verbose: bool) -> io::Result<()> {
                 id += 1;
                 let session = Arc::new(Session {
                     id,
-                    bridge,
+                    worker: worker.clone(),
+                    pending: Arc::new(std::sync::Mutex::new(Vec::new())),
                     exchange: Arc::new(Mutex::new(None)),
                     copy_input: Arc::new(Mutex::new(None)),
                 });
@@ -690,32 +738,23 @@ fn serve(fd: i32, bridge: Bridge, verbose: bool) -> io::Result<()> {
                             eprintln!("pgwire: {err}");
                         }
                     }
-                    let _ = session.request(Request {
-                        operation: "close",
-                        ..Default::default()
-                    });
+                    let _ = session
+                        .request(Request {
+                            operation: "close",
+                            ..Default::default()
+                        })
+                        .await;
                 });
             }
         })
 }
 
 /// # Safety
-/// The listener and callback context must stay valid until this call returns.
+/// The listener and worker pool must remain live until serving stops.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn polly_pgwire_serve(
-    fd: i32,
-    context: *mut c_void,
-    dispatch: Dispatch,
-    verbose: bool,
-) -> i32 {
-    match serve(
-        fd,
-        Bridge {
-            context: context as usize,
-            dispatch,
-        },
-        verbose,
-    ) {
+pub unsafe extern "C" fn polly_pgwire_serve(fd: i32, pool: *const Workers, verbose: bool) -> i32 {
+    let worker = unsafe { &*pool }.sender();
+    match serve(fd, worker, verbose) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("pgwire: {err}");

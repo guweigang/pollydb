@@ -27,6 +27,11 @@ ROLE_FIELDS = (
     ("rolconfig", 1009), ("oid", 26),
 )
 PASSWORDS = {"root": "bootstrap-meta-test-password", "alice": "alice-meta-test-password"}
+MANAGEMENT_VIEWS = {
+    f"polly_meta_{name}".encode()
+    for name in ("databases", "database_names", "database_heads", "database_changes", "roles",
+                 "memberships", "branch_policies", "tokens", "audit")
+}
 
 
 @contextmanager
@@ -95,6 +100,67 @@ def check_catalog(admin, expected_owner):
     assert len({row[-1] for row in roles.values()}) == len(roles)
     assert len({row[0] for row in databases.values()}) == len(databases)
 
+    assert management_views(admin) == MANAGEMENT_VIEWS
+    assert admin.sql(
+        "SELECT d.engine FROM public.polly_meta_databases d JOIN public.polly_meta_database_names n "
+        "ON n.id = d.id WHERE n.name = 'carried'"
+    ) == [(b"pollytree",)]
+    assert admin.sql(
+        "SELECT role FROM public.polly_meta_memberships m JOIN public.polly_meta_roles r "
+        "ON r.user_id = m.user_id WHERE r.user_name = 'alice'"
+    ) == [(b"writer",)]
+    for relation in MANAGEMENT_VIEWS:
+        fields, _ = admin.sql_fields(f"SELECT * FROM public.{relation.decode()} LIMIT 1")
+        assert not {b"location", b"scram_verifier", b"token_digest"}.intersection(fields)
+    check_error(admin, "SELECT * FROM public.polly_meta_source_databases", b"42P01")
+    assert admin.sql("SELECT proname FROM pg_catalog.pg_proc WHERE proname = 'markdown_selector'") == [
+        (b"markdown_selector",)
+    ]
+    assert admin.sql("SELECT typname FROM pg_catalog.pg_type WHERE oid = 23") == [(b"int4",)]
+    probe = """SELECT p.oid::text AS identity, p.proname AS name, n.nspname AS schema,
+        '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')' AS arguments,
+        pg_catalog.pg_get_function_result(p.oid) AS result, l.lanname AS language
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE n.nspname = 'public'
+        AND p.prokind IN ('f', 'p') ORDER BY p.proname, arguments"""
+    fields, routines = admin.sql_fields(probe)
+    assert b"result" in fields and b"language" in fields
+    assert (b"markdown_selector", b"public") in {(row[1], row[2]) for row in routines}
+    with admin.result(admin.pq.exec, ("SET LOCAL search_path = pg_catalog, pg_temp; " + probe).encode()) as result:
+        assert admin.rows(result) == routines
+        assert tuple(admin.pq.ftype(result, i) for i in range(10)) == (
+            25, 19, 19, 25, 25, 19, 18, 25, 25, 19,
+        )
+    for name, returns in (("markdown_selector", "character varying"), ("markdown_metric", "bigint")):
+        routine, = [row for row in routines if row[1] == name.encode()]
+        oid = int(routine[0])
+        signature = "character varying, character varying"
+        definition = (
+            "-- Native PollyDB function. No SQL source is available.\n"
+            f"-- public.{name}({signature})\n-- Returns {returns}."
+        ).encode()
+        detail = f"SELECT pg_catalog.pg_get_functiondef({oid}::pg_catalog.oid) AS definition"
+        with admin.result(admin.pq.exec, detail.encode()) as result:
+            assert admin.pq.ftype(result, 0) == 25
+            assert admin.rows(result) == [(definition,)]
+        assert admin.sql(
+            "SELECT pg_catalog.pg_get_functiondef(p.oid) FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            f"WHERE n.nspname = 'public' AND p.proname = '{name}' AND "
+            f"'(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')' = '({signature})'"
+        ) == [(definition,)]
+    assert admin.sql("SELECT pg_catalog.pg_get_functiondef(0::pg_catalog.oid)") == [(None,)]
+    for table in ("pg_trigger", "pg_extension"):
+        assert admin.sql(f"SELECT * FROM pg_catalog.{table}") == []
+    for ddl in (
+        "CREATE PROCEDURE test_proc() LANGUAGE SQL AS 'SELECT 1'",
+        "CREATE OR REPLACE FUNCTION test_func() RETURNS INTEGER LANGUAGE SQL AS 'SELECT 1'",
+        "CREATE TRIGGER test_trigger BEFORE INSERT ON test FOR EACH ROW EXECUTE FUNCTION test_func()",
+        "CREATE TYPE test_type AS ENUM ('first')",
+        "CREATE EXTENSION test_ext",
+    ):
+        check_error(admin, ddl, b"0A000")
+
     assert admin.sql(
         "SELECT d.datname, r.rolname FROM pg_catalog.pg_database d "
         "JOIN pg_catalog.pg_roles r ON d.datdba = r.oid WHERE d.datname = 'carried'"
@@ -143,6 +209,10 @@ def seed(pq, pg, process):
 
 
 def check_permissions(pq, pg, http, process, token):
+    with connect(pq, pg, process, user="alice") as alice:
+        assert management_views(alice) == set()
+        check_error(alice, "SELECT * FROM public.polly_meta_databases", b"42501")
+        check_error(alice, "SELECT * FROM public.polly_meta_audit", b"42501")
     with connect(pq, pg, process, user="alice", database="carried") as alice:
         assert alice.sql("SELECT id FROM preserved") == [(b"7",)]
         assert alice.sql("SELECT datname FROM pg_database ORDER BY datname") == [(b"carried",), (b"postgres",)]
@@ -153,6 +223,7 @@ def check_permissions(pq, pg, http, process, token):
         for relation in ("polly_database_source", "polly_role_source"):
             check_error(alice, f"SELECT * FROM pg_catalog.{relation}", b"42P01")
         check_error(alice, "INSERT INTO preserved VALUES (8)", b"42501")
+        check_error(alice, "SELECT * FROM public.polly_meta_databases", b"42P01")
     path = f"http://127.0.0.1:{http}/repos/pollytree/carried"
     with urlopen(Request(path, headers={"Authorization": "Bearer " + token.decode()}), timeout=5) as reply:
         assert reply.status == 200
@@ -164,9 +235,52 @@ def check_permissions(pq, pg, http, process, token):
         assert error.code in (403, 404)
 
 
+def management_views(client):
+    return {row[0] for row in client.sql(
+        "SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'v' AND relname ~ '^polly_meta_'"
+    )}
+
+def check_temp_namespace(client):
+    probe = (
+        "SELECT pg_catalog.pg_my_temp_schema(), "
+        "pg_catalog.pg_is_other_temp_schema(11::pg_catalog.oid), "
+        "pg_catalog.pg_is_other_temp_schema(NULL::pg_catalog.oid)"
+    )
+    with client.result(client.pq.exec, probe.encode()) as result:
+        assert tuple(client.pq.ftype(result, i) for i in range(3)) == (26, 16, 16)
+        assert client.rows(result) == [(b"0", b"f", None)]
+    assert client.sql(
+        "SELECT c.relname FROM pg_catalog.pg_class c "
+        "WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()"
+    ) == []
+
+def check_live_revocation(pq, pg, process):
+    with connect(pq, pg, process) as admin, connect(
+        pq, pg, process, user="alice", database="carried"
+    ) as reader, connect(pq, pg, process, user="alice") as directory:
+        query = "SELECT id FROM preserved"
+        batch = "SET LOCAL search_path = pg_catalog, pg_temp; SELECT id FROM public.preserved"
+        catalog = "SELECT datname, datacl FROM pg_catalog.pg_database ORDER BY datname"
+        assert reader.sql(query) == [(b"7",)]
+        assert reader.sql(batch) == [(b"7",)]
+        assert reader.sql(batch) == [(b"7",)]
+        before = directory.sql(catalog)
+        assert [name for name, _ in before] == [b"carried", b"postgres"]
+        assert b"alice=c/" in before[0][1]
+        admin.sql("REVOKE WRITER ON DATABASE carried FROM alice")
+        check_error(reader, query, b"42501")
+        check_error(reader, batch, b"42501")
+        assert directory.sql(catalog) == before[1:]
+        assert b"alice=c/" not in dict(admin.sql(catalog))[b"carried"]
+        admin.sql("GRANT WRITER ON DATABASE carried TO alice")
+        assert directory.sql(catalog) == before
+        assert reader.sql(query) == [(b"7",)]
+        assert reader.sql(batch) == [(b"7",)]
+
+
 def check_psql(psql, pg):
     for user in ("root", "alice"):
-        for command in (r"\l", r"\du"):
+        for command in (r"\l", r"\du", r"\df", r"\dfp", r"\dx", r"\dv public.polly_meta_*"):
             args = [psql, "-XAtw", "-v", "ON_ERROR_STOP=1",
                     "-d", f"host=127.0.0.1 port={pg} user={user} dbname=postgres sslmode=disable",
                     "-c", command]
@@ -178,9 +292,16 @@ def check_psql(psql, pg):
                 assert {"postgres", "carried"} <= entries, (user, result.stdout)
                 assert ("hidden" in entries) == (user == "root"), (user, result.stdout)
                 assert "UTF8" in result.stdout and "alice=c/" in result.stdout, result.stdout
-            else:
+            elif command == r"\du":
                 assert {"root", "alice", "polly.system"} <= entries, (user, result.stdout)
                 assert "pg_hidden" not in entries, (user, result.stdout)
+            elif command == r"\df":
+                assert "public|markdown_selector|" in result.stdout, result.stdout
+            elif command == r"\dv public.polly_meta_*":
+                views = {line.split("|")[1].encode() for line in result.stdout.splitlines()}
+                assert views == (MANAGEMENT_VIEWS if user == "root" else set()), (user, views)
+            else:
+                assert not result.stdout.strip(), (user, command, result.stdout)
 
 
 def main():
@@ -217,13 +338,25 @@ def main():
             token = seed(pq, pg, process)
         with daemon(binary, work, env, "catalog.log") as (pg, http, process):
             check_permissions(pq, pg, http, process, token)
+            check_live_revocation(pq, pg, process)
             check_psql(psql, pg)
-            with connect(pq, pg, process) as admin:
+            with connect(pq, pg, process) as admin, connect(pq, pg, process, user="alice") as reader:
+                check_temp_namespace(admin)
+                check_temp_namespace(reader)
+                assert reader.sql(
+                    "SELECT pg_catalog.pg_get_userbyid(10::pg_catalog.oid), "
+                    "pg_catalog.pg_get_userbyid(4294967295::pg_catalog.oid), "
+                    "pg_catalog.pg_get_userbyid(NULL::pg_catalog.oid)"
+                ) == [(b"polly.system", b"unknown (OID=4294967295)", None)]
                 assert admin.sql("SELECT user_name, role FROM POLLY_GRANTS('carried')") == [(b"alice", b"writer")]
                 admin.sql("CREATE DATABASE new_database ENGINE file")
+                next_oid = int(admin.sql("SELECT MAX(oid) FROM pg_roles")[0][0]) + 1
+                lookup = f"SELECT pg_catalog.pg_get_userbyid({next_oid}::pg_catalog.oid)"
+                assert reader.sql(lookup) == [(f"unknown (OID={next_oid})".encode(),)]
                 admin.prepare(b"new_disabled", "CREATE USER disabled_user WITH PASSWORD $1")
                 admin.execute(b"new_disabled", ((PASSWORDS["alice"].encode(), 0),))
                 admin.sql("ALTER USER disabled_user NOLOGIN")
+                assert reader.sql(lookup) == [(b"disabled_user",)]
                 baseline = check_catalog(admin, expected_owner)
                 assert baseline[0][b"new_database"][2] == baseline[1][b"root"][-1]
                 assert baseline[1][b"disabled_user"][5] == b"f"

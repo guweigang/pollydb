@@ -51,10 +51,12 @@ impl Session {
             )));
         }
         let rows = stream::try_unfold((self.clone(), types), |(session, types)| async move {
-            let mut reply = session.request(Request {
-                operation: "copy_next",
-                ..Default::default()
-            })?;
+            let mut reply = session
+                .request(Request {
+                    operation: "copy_next",
+                    ..Default::default()
+                })
+                .await?;
             Ok(reply.rows.pop().map(|cells| {
                 let data = encode_row(cells, &types);
                 (CopyData::new(data), (session, types))
@@ -65,7 +67,7 @@ impl Session {
 }
 
 impl CopyInput {
-    fn accept(&mut self, session: &Session, bytes: &[u8]) -> PgWireResult<()> {
+    async fn accept(&mut self, session: &Session, bytes: &[u8]) -> PgWireResult<()> {
         for &byte in bytes {
             if self.ended {
                 break;
@@ -74,7 +76,7 @@ impl CopyInput {
                 continue;
             }
             if !self.escaped && matches!(byte, b'\n' | b'\r') {
-                self.send_row(session)?;
+                self.send_row(session).await?;
                 self.skip_lf = byte == b'\r';
             } else {
                 self.line.push(byte);
@@ -84,7 +86,7 @@ impl CopyInput {
         Ok(())
     }
 
-    fn send_row(&mut self, session: &Session) -> PgWireResult<()> {
+    async fn send_row(&mut self, session: &Session) -> PgWireResult<()> {
         if self.line == b"\\." {
             self.ended = true;
             self.line.clear();
@@ -113,11 +115,13 @@ impl CopyInput {
             .zip(&self.types)
             .map(|(field, ty)| decode_field(field, ty))
             .collect::<PgWireResult<_>>()?;
-        session.request(Request {
-            operation: "copy_data",
-            values,
-            ..Default::default()
-        })?;
+        session
+            .request(Request {
+                operation: "copy_data",
+                values,
+                ..Default::default()
+            })
+            .await?;
         self.rows += 1;
         self.line.clear();
         Ok(())
@@ -139,7 +143,7 @@ impl CopyHandler for Session {
         // The client may have already sent more CopyData frames. Consume them
         // until CopyDone before returning the first error to pgwire.
         if input.failure.is_none() {
-            input.failure = input.accept(self, &data.data).err();
+            input.failure = input.accept(self, &data.data).await.err();
         }
         Ok(())
     }
@@ -160,12 +164,14 @@ impl CopyHandler for Session {
             return Err(err);
         }
         if !input.line.is_empty() {
-            input.send_row(self)?;
+            input.send_row(self).await?;
         }
-        let reply = self.request(Request {
-            operation: "copy_finish",
-            ..Default::default()
-        })?;
+        let reply = self
+            .request(Request {
+                operation: "copy_finish",
+                ..Default::default()
+            })
+            .await?;
         let status = if reply.transaction == "T" {
             TransactionStatus::Transaction
         } else {

@@ -355,11 +355,18 @@ where r.ev_class = @oid@ and r.rulename != '_return' order by 1"
 
 // psql displays these read-only help results where it would normally show catalog rows.
 fn pg_catalog_help(query string) ?string {
-	text := query.trim_space().trim_right(';').fields().join(' ').to_lower()
+	statement := query.trim_space().trim_right(';').fields().join(' ')
+	text := statement.to_lower_ascii()
 	if text.starts_with('select n.nspname as "schema", p.proname as "name", pg_catalog.pg_get_function_result(p.oid) as "result data type", pg_catalog.pg_get_function_arguments(p.oid) as "argument data types", case p.prokind')
 		&& text.contains('from pg_catalog.pg_proc p left join pg_catalog.pg_namespace n on n.oid = p.pronamespace')
 		&& text.ends_with('order by 1, 2, 4') {
-		return "SELECT 'PostgreSQL routine catalog (psql function listing) is not supported by PollyDB.' AS \"PollyDB\" FROM singlerow"
+		return statement.replace('OPERATOR(pg_catalog.~)', '~').replace(' COLLATE pg_catalog.default', '')
+	}
+	if text.starts_with('select e.extname as "name", e.extversion as "version", n.nspname as "schema", c.description as "description"')
+		&& text.ends_with("left join pg_catalog.pg_description c on c.objoid = e.oid and c.classoid = 'pg_catalog.pg_extension'::pg_catalog.regclass order by 1") {
+		return 'SELECT ext.extname AS "Name", ext.extversion AS "Version", n.nspname AS "Schema",
+			CAST(NULL AS VARCHAR(4096)) AS "Description" FROM pg_catalog.pg_extension ext
+			LEFT JOIN pg_catalog.pg_namespace n ON n.oid = ext.extnamespace ORDER BY 1'
 	}
 	if text.starts_with('select n.nspname as "schema", c.relname as "name", case c.relkind')
 		&& text.contains('as "column privileges", pg_catalog.array_to_string(array(')

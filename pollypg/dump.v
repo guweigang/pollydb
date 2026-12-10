@@ -188,12 +188,14 @@ fn pg_dump_database(mut db vsql.Connection, database string) !PgwireReply {
 }
 
 fn pg_dump_relations(mut db vsql.Connection) !PgwireReply {
+	builtins := db.catalog().listed_builtin_views().map(pg_catalog_oid('view', it.str()).str())
 	mut catalog_rows := db.query('SELECT oid, relname, relnamespace, relkind, relowner, relchecks, relhasindex, relhastriggers FROM pg_catalog.pg_class ORDER BY oid')!
 	mut rows := [][]string{}
 	for row in catalog_rows {
 		kind := row.get_string('RELKIND')!
 		namespace := row.get_string('RELNAMESPACE')!
-		if kind !in ['r', 'S', 'v'] || namespace == pg_catalog_oid('schema', 'PG_CATALOG').str() {
+		if kind !in ['r', 'S', 'v'] || namespace == pg_catalog_oid('schema', 'PG_CATALOG').str()
+			|| row.get_string('OID')! in builtins {
 			continue
 		}
 		rows << ['1259', row.get_string('OID')!, row.get_string('RELNAME')!, namespace, kind, '0',

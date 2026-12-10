@@ -41,7 +41,7 @@ fn bootstrap_sysadmin(registry pollymeta.Registry, name string, password string)
 fn hub_password_verifier(registry pollymeta.Registry, name string) !string {
 	state := registry.read_security()!
 	user := state.active_user(name) or {
-		audit_hub(registry, name, '', '', 'login', 'pg', false)
+		audit_hub(registry, name, '', '', 'login', 'pg', false)!
 		return error_with_code('password authentication failed', vsql.sqlstate_to_int('28P01'))
 	}
 	if user.verifier == '' {
@@ -50,8 +50,8 @@ fn hub_password_verifier(registry pollymeta.Registry, name string) !string {
 	return user.verifier
 }
 
-fn audit_hub(registry pollymeta.Registry, name string, database_id string, branch string, action string, protocol string, allowed bool) {
-	registry.audit_security(pollyhub.SecurityAudit{
+fn audit_hub(registry pollymeta.Registry, name string, database_id string, branch string, action string, protocol string, allowed bool) ! {
+	persist_hub_audit(registry, [pollyhub.SecurityAudit{
 		timestamp:   time.utc().unix_nano()
 		user:        name
 		database_id: database_id
@@ -59,8 +59,13 @@ fn audit_hub(registry pollymeta.Registry, name string, database_id string, branc
 		operation:   action
 		protocol:    protocol
 		allowed:     allowed
-	}) or {
-		eprintln('pollyd: failed to record an authorization audit event')
+	}])!
+}
+
+fn persist_hub_audit(registry pollymeta.Registry, events []pollyhub.SecurityAudit) ! {
+	registry.audit_security_batch(events) or {
+		eprintln('pollyd: could not persist authorization audit event: ${err}')
+		return error_with_code('could not persist authorization audit event', vsql.sqlstate_to_int('58030'))
 	}
 }
 
@@ -75,7 +80,7 @@ fn (session HubSession) authorize_pg(request vsql.SqlAccess) ! {
 	state := session.registry.read_security()!
 	database_id := if database := session.database { database.id } else { '' }
 	session.check_pg(state, request, database_id) or {
-		audit_hub(session.registry, session.user.name, database_id, request.branch, request.operation, 'pg', false)
+		audit_hub(session.registry, session.user.name, database_id, request.branch, request.operation, 'pg', false)!
 		return hub_permission_error(err)
 	}
 }
@@ -109,12 +114,22 @@ fn (session HubSession) check_pg(state pollyhub.SecurityState, request vsql.SqlA
 }
 
 fn configure_hub_session(mut connection vsql.Connection, session HubSession) {
-	connection.set_access_handler(fn [session] (request vsql.SqlAccess) ! {
-		session.authorize_pg(request)!
+	database_id := if entry := session.database { entry.id } else { '' }
+	connection.set_access_handler(fn [session, database_id] (request vsql.SqlAccess) ! {
+		state := session.registry.read_security()!
+		session.check_pg(state, request, database_id) or { return hub_permission_error(err) }
 	})
-	connection.set_access_result_handler(fn [session] (request vsql.SqlAccess, success bool) {
-		id := if entry := session.database { entry.id } else { '' }
-		audit_hub(session.registry, session.user.name, id, request.branch, request.operation, 'pg', success)
+	connection.set_access_batch_result_handler(fn [session, database_id] (outcomes []vsql.SqlAccessOutcome) ! {
+		events := outcomes.map(pollyhub.SecurityAudit{
+			timestamp:   it.timestamp
+			user:        session.user.name
+			database_id: database_id
+			branch:      it.access.branch
+			operation:   it.access.operation
+			protocol:    'pg'
+			allowed:     it.allowed
+		})
+		persist_hub_audit(session.registry, events)!
 	})
 	connection.set_peer_access_handler(fn [session] (name string, request vsql.SqlAccess) ! {
 		entry := hub_database(session.registry, name)!
@@ -167,15 +182,15 @@ fn (session HubSession) execute(command vsql.SecurityCommand) ![]vsql.BackendRow
 		}
 	}
 	session.check_management(state, caller, database_id, command) or {
-		audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', false)
+		audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', false)!
 		return hub_permission_error(err)
 	}
 	if command.action == .restore_owner {
 		session.registry.restore_database_owner(database_id, command.name, caller.id, caller.name) or {
-			audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', false)
+			audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', false)!
 			return hub_permission_error(err)
 		}
-		audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', true)
+		audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', true)!
 		return []
 	}
 	verifier := if command.action in [.create_user, .password] {
@@ -190,11 +205,11 @@ fn (session HubSession) execute(command vsql.SecurityCommand) ![]vsql.BackendRow
 		session.check_management(next, caller, database_id, command)!
 		reply.token = apply_hub_command(mut next, caller, database_id, command, verifier)!
 	}) or {
-		audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', false)
+		audit_hub(session.registry, caller.name, database_id, '', command.action.str(), 'pg', false)!
 		return hub_permission_error(err)
 	}
 	audit_hub(session.registry, caller.name, database_id,
-		if command.action == .branch_mode { command.name } else { '' }, command.action.str(), 'pg', true)
+		if command.action == .branch_mode { command.name } else { '' }, command.action.str(), 'pg', true)!
 	if command.action == .create_token {
 		return [vsql.BackendRow{
 			values: {
@@ -373,6 +388,6 @@ fn serve_hub_pg(mut listener net.TcpListener, registry pollymeta.Registry, facto
 	pollypg.serve_pg_authenticated(mut listener, factory, fn [registry] (name string) !string {
 		return hub_password_verifier(registry, name)
 	}, fn [registry] (name string) {
-		audit_hub(registry, name, '', '', 'login', 'pg', false)
+		audit_hub(registry, name, '', '', 'login', 'pg', false) or {}
 	}, ...gates)!
 }

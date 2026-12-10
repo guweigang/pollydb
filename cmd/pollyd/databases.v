@@ -119,10 +119,14 @@ fn mount_named_databases(configs []NamedDatabase, registry ?pollymeta.Registry, 
 }
 
 fn run_named_databases(options DaemonOptions, secured bool) ! {
-	registry := pollymeta.open_default() or {
+	mut registry := pollymeta.open_default() or {
 		eprintln('pollyd: Meta registry unavailable: ${err}')
 		pollymeta.Registry{}
 	}
+	if secured {
+		registry.start_audit()!
+	}
+	defer { registry.stop_audit() }
 	mounts := mount_named_databases(options.databases, if registry.root == '' {
 		?pollymeta.Registry(none)
 	} else {
@@ -161,6 +165,7 @@ fn run_named_databases(options DaemonOptions, secured bool) ! {
 				names: [database]
 				on_session_closed: mounts.router.on_session_closed
 				list_catalog_roles: fn [registry] () ![]pollypg.PgCatalogRole { return cluster_roles(registry) }
+				lookup_catalog_role: fn [registry] (oid i64) !(string, bool) { return registry.catalog_role_name(oid) }
 				list_catalog_databases: fn [registry, entry, database] () ![]pollypg.PgCatalogDatabase {
 					return bound_cluster_database(registry, entry, database)
 				}
@@ -181,6 +186,10 @@ fn run_meta_databases(options DaemonOptions, secured bool) ! {
 		}
 		registry.unlock_daemon(mut daemon_guard)
 	}
+	if secured {
+		registry.start_audit()!
+	}
+	defer { registry.stop_audit() }
 	mut catalog := new_daemon_catalog(registry)!
 	catalog.s3_config = options.s3
 	catalog.s3_mounts = load_s3_mounts(options.s3, [], registry)!
@@ -219,11 +228,13 @@ fn run_meta_databases(options DaemonOptions, secured bool) ! {
 	pollypg.serve_pg_sessions(mut listener, open_session, false, gate)!
 }
 
-fn run_secure_single(options DaemonOptions, registry pollymeta.Registry, default_branch string, mut listener net.TcpListener, factory pollypg.PgConnectionFactory) ! {
+fn run_secure_single(options DaemonOptions, mut registry pollymeta.Registry, default_branch string, mut listener net.TcpListener, factory pollypg.PgConnectionFactory) ! {
 	if options.database != '' && registry.is_system_database(options.database) {
 		return error('the system Meta database cannot be mounted directly')
 	}
 	entry := registry.register(options.engine.str(), options.database, default_branch, false)!
+	registry.start_audit()!
+	defer { registry.stop_audit() }
 	if options.engine == .pollytree {
 		start_http(RepositoryHttpHandler{
 			root_dir:       entry.location
@@ -247,6 +258,7 @@ fn run_secure_single(options DaemonOptions, registry pollymeta.Registry, default
 			connection: db
 			names: [database]
 			list_catalog_roles: fn [registry] () ![]pollypg.PgCatalogRole { return cluster_roles(registry) }
+			lookup_catalog_role: fn [registry] (oid i64) !(string, bool) { return registry.catalog_role_name(oid) }
 			list_catalog_databases: fn [registry, entry, database] () ![]pollypg.PgCatalogDatabase {
 				return bound_cluster_database(registry, entry, database)
 			}

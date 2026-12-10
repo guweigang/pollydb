@@ -219,8 +219,9 @@ POLLYTREE_META_DIR=/srv/polly/restored-meta pollyd --pg-port 5432 --http-addr 12
 ```
 
 The source daemon pauses PostgreSQL and HTTP operations during capture. It
-locks Meta and the registered storage publishers and takes one snapshot of
-the committed instance. Active transactions can continue after capture.
+drains the durable audit queue into Meta, locks the registered storage
+publishers, and takes one snapshot of the committed instance under the Meta
+lock. Active transactions can continue after capture.
 Pause any out-of-daemon writes, such as direct filesystem maintenance, while
 the backup is running. The daemon stages the snapshot in its private Meta
 directory. The client encrypts the archive with AES-256-GCM and a passphrase
@@ -371,6 +372,13 @@ query it with `polly sql "$(polly meta path)"`.
 and memory database lifecycle state. Use `polly meta history <database_id>`
 to view the recorded changes.
 
+In the `postgres` database, PollyHub system administrators can browse the
+read-only `public.polly_meta_*` views from TablePro's Views section or with
+`\dv public.polly_meta_*` in psql. The views cover databases, registered
+names, branch heads, change history, roles, memberships, branch policies,
+token status, and audit events. They read the current Meta records and omit
+storage paths, password verifiers, and token digests.
+
 For `pollytree` databases, Meta imports each branch's first-parent commit
 history, with commit IDs, author, and message. Asking for history also
 imports changes written through native commands. For `file` and `memory`,
@@ -380,19 +388,28 @@ close while the database itself remains process-local.
 
 ## Supported SQL statements
 
+The [PostgreSQL subset contract](pgsql_subset.md) records compatibility
+priorities, differential test coverage, and remaining gaps.
+
+The PostgreSQL object catalog lists registered scalar functions and supported
+base types. The custom-type list contains only user-defined types. Stored
+procedures, user triggers, custom types, and extensions have empty listings
+while those object kinds are unavailable. SQL that attempts to create them,
+including SQL-defined function bodies, receives SQLSTATE `0A000`.
+
 ### DDL
 
 | Statement | Supported syntax |
 | --- | --- |
-| `CREATE SCHEMA` | Named schemas |
-| `DROP SCHEMA` | Requires `RESTRICT` or `CASCADE`. `PUBLIC` is permanent. |
-| `CREATE TABLE` | Column types, `DEFAULT`, `NOT NULL`, `UNIQUE`, `CHECK`, and `REFERENCES` on columns. Supports table-level composite primary, unique, and foreign keys. A primary key is required. |
-| `DROP TABLE` | Drop by table name. Protected native dependencies can block the drop. |
+| `CREATE SCHEMA` | Named schemas and optional `IF NOT EXISTS`. |
+| `DROP SCHEMA` | Accepts `IF EXISTS`. `RESTRICT` is the default, and `CASCADE` removes contained objects. `PUBLIC` is permanent. |
+| `CREATE TABLE` | Accepts `IF NOT EXISTS`, column types, `DEFAULT`, `NOT NULL`, `UNIQUE`, `CHECK`, and `REFERENCES` on columns. Supports table-level composite primary, unique, and foreign keys. |
+| `DROP TABLE` | Drop by table name, optionally with `IF EXISTS`. Protected native dependencies can block the drop. |
 | `ALTER TABLE` | `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, table `RENAME TO`, `ALTER COLUMN SET/DROP NOT NULL`, `ALTER COLUMN SET/DROP DEFAULT`, and `ALTER COLUMN TYPE`. Supports adding `UNIQUE`, `CHECK`, and foreign keys and dropping named constraints. |
 | `CREATE VIEW` | `CREATE VIEW name [(column, ...)] AS query` creates a read-only view. Query output labels must be distinct. |
 | `DROP VIEW` | Removes a view. `RESTRICT` is the default and `CASCADE` removes dependent views. |
-| `CREATE INDEX` | `CREATE INDEX name ON table (column, ...)` creates an ordinary index and backfills the selected branch, including staged rows. A composite index can accelerate a conjunction of integer equalities that binds every key column. |
-| `DROP INDEX` | Drop by index name in the current schema, or use a schema-qualified name. PollyDB protects indexes used by native search capabilities. |
+| `CREATE INDEX` | `CREATE INDEX [IF NOT EXISTS] name ON table (column, ...)` creates an ordinary index and backfills the selected branch, including staged rows. A composite index can accelerate a conjunction of integer equalities that binds every key column. |
+| `DROP INDEX` | Accepts `IF EXISTS` and uses the current schema or a schema-qualified index name. PollyDB protects indexes used by native search capabilities. |
 | `CREATE SEQUENCE` | `START WITH`, `INCREMENT BY`, `MINVALUE` / `NO MINVALUE`, `MAXVALUE` / `NO MAXVALUE`, `CYCLE` / `NO CYCLE` |
 | `ALTER SEQUENCE` | `RESTART` / `RESTART WITH` and changes to increment, bounds, and cycling |
 | `DROP SEQUENCE` | Drop by sequence name |

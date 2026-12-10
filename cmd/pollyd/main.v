@@ -212,7 +212,7 @@ fn sql_connections(options DaemonOptions, default_branch string) !pollypg.PgConn
 }
 
 fn run_daemon(options DaemonOptions) ! {
-	registry := pollymeta.open_default()!
+	mut registry := pollymeta.open_default()!
 	mut lease := ?filelock.FileLock(none)
 	if options.trust_local {
 		lease = registry.lock_security_setup()!
@@ -256,7 +256,7 @@ fn run_daemon(options DaemonOptions) ! {
 	}
 
 	if secured {
-		run_secure_single(options, registry, default_branch, mut pg_listener, connections)!
+		run_secure_single(options, mut registry, default_branch, mut pg_listener, connections)!
 		return
 	}
 	if options.engine == .pollytree {

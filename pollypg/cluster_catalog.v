@@ -23,6 +23,7 @@ pub:
 
 pub type PgCatalogDatabases = fn () ![]PgCatalogDatabase
 pub type PgCatalogRoles = fn () ![]PgCatalogRole
+pub type PgCatalogRoleName = fn (i64) !(string, bool)
 
 const pg_database_query = "
 	SELECT database_oid AS oid,
@@ -93,7 +94,8 @@ fn register_cluster_catalog(mut db vsql.Connection, session PgDatabaseSession) !
 		}
 	}
 	if roles := session.list_catalog_roles {
-		register_catalog_role_function(mut db, roles)!
+		lookup := pg_catalog_role_lookup(session) or { return }
+		register_catalog_role_function(mut db, lookup)!
 		db.register_private_virtual_table('CREATE TABLE pg_catalog.polly_role_source
 			(role_oid BIGINT, role_name VARCHAR(63), is_sysadmin BOOLEAN, can_login BOOLEAN, password_mask VARCHAR(8))',
 			fn [roles] (mut table vsql.VirtualTable) ! {
@@ -126,5 +128,21 @@ fn register_cluster_catalog(mut db vsql.Connection, session PgDatabaseSession) !
 		for name in ['pg_catalog.pg_roles', 'pg_roles'] {
 			db.register_builtin_view(name, pg_roles_query, types)!
 		}
+	}
+}
+
+
+fn pg_catalog_role_lookup(session PgDatabaseSession) ?PgCatalogRoleName {
+	if lookup := session.lookup_catalog_role {
+		return lookup
+	}
+	roles := session.list_catalog_roles or { return none }
+	return fn [roles] (oid i64) !(string, bool) {
+		for role in roles()! {
+			if role.oid == oid {
+				return role.name, true
+			}
+		}
+		return '', false
 	}
 }

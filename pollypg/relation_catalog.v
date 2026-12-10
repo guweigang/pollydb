@@ -53,7 +53,7 @@ struct PgCatalogObject {
 
 fn pg_view_and_sequence_objects(mut catalog vsql.CatalogConnection, schemas []string) ![]PgCatalogObject {
 	mut objects := []PgCatalogObject{}
-	for name in catalog.view_names() {
+	for name in catalog.visible_view_names() {
 		if name.schema_name in schemas {
 			objects << PgCatalogObject{ name: name, oid: pg_catalog_oid('view', name.str()), kind: 'v' }
 		}
@@ -119,7 +119,8 @@ fn register_pg_relations(mut db vsql.Connection, owner_oid i64) ! {
 		relowner BIGINT, relam BIGINT, relchecks INTEGER, relhasindex BOOLEAN, relhasrules BOOLEAN,
 		relhastriggers BOOLEAN, relrowsecurity BOOLEAN, relforcerowsecurity BOOLEAN,
 		relispartition BOOLEAN, reltablespace BIGINT, reloftype BIGINT, relpersistence VARCHAR(1),
-		relreplident VARCHAR(1), reltoastrelid BIGINT, reloptions VARCHAR(4096), pollydb_storage VARCHAR(256))',
+		relreplident VARCHAR(1), reltoastrelid BIGINT, reloptions VARCHAR(4096),
+		pollydb_storage VARCHAR(256), reltuples REAL)',
 		fn [mut db, owner_oid, engine, table_method, table_storage, index_storage] (mut rows vsql.VirtualTable) ! {
 			relations := pg_relations(mut db)!
 			// psql asks for foreign-key details when this flag is set. PollyDB
@@ -174,7 +175,7 @@ fn register_pg_relations(mut db vsql.Connection, owner_oid i64) ! {
 					}
 				}
 			}
-			for name in db.catalog().view_names() {
+			for name in db.catalog().visible_view_names() {
 				oid := pg_catalog_oid('view', name.str())
 				for i, column in db.describe_catalog_view(name)! {
 					pg_attribute_row(mut rows, oid, i + 1, column, false, false)
@@ -262,6 +263,9 @@ fn pg_class_row(mut rows vsql.VirtualTable, oid i64, name string, namespace i64,
 		zero,
 		vsql.new_null_value(.is_varchar),
 		vsql.new_varchar_value(description),
+		// Like an unanalyzed PostgreSQL table, there is no planner estimate.
+		// Clients can use COUNT when they need an exact result.
+		vsql.new_real_value(-1),
 	])
 }
 

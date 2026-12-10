@@ -33,19 +33,7 @@ fn new_daemon_catalog(registry pollymeta.Registry) !&DaemonCatalog {
 }
 
 fn (mut catalog DaemonCatalog) database_names() ![]string {
-	mut names := []string{}
-	for name, entry in catalog.registry.connectable_databases()! {
-		if catalog.database_available(name, entry) {
-			names << name
-		}
-	}
-	mut mutex := catalog.mutex
-	mutex.@lock()
-	names << catalog.memory.keys()
-	mutex.unlock()
-	names << pollymeta.maintenance_database
-	names.sort()
-	return names
+	return catalog.visible_database_catalog(none)!.map(it.name)
 }
 
 fn (catalog DaemonCatalog) database_available(name string, entry pollymeta.Database) bool {
@@ -121,9 +109,10 @@ fn (mut catalog DaemonCatalog) open_session(name string) !pollypg.PgDatabaseSess
 fn (mut catalog DaemonCatalog) open_session_as(name string, actor ?pollyhub.User) !pollypg.PgDatabaseSession {
 	if name == pollymeta.maintenance_database {
 		if user := actor {
-			audit_hub(catalog.registry, user.name, '', '', 'login', 'pg', true)
+			audit_hub(catalog.registry, user.name, '', '', 'login', 'pg', true)!
 		}
 		mut db := pollysql.open_memory(mut catalog.maintenance, 'main')!
+		catalog.registry.register_management_views(mut db, actor)!
 		return catalog.session_as(mut db, none, actor)
 	}
 	if local := catalog.local_database(name) {
@@ -160,10 +149,10 @@ fn (catalog DaemonCatalog) require_connect(actor ?pollyhub.User, entry pollymeta
 	if user := actor {
 		state := catalog.registry.read_security()!
 		state.authorize(user, entry.id, .reader) or {
-			audit_hub(catalog.registry, user.name, entry.id, '', 'connect', 'pg', false)
+			audit_hub(catalog.registry, user.name, entry.id, '', 'connect', 'pg', false)!
 			return hub_permission_error(err)
 		}
-		audit_hub(catalog.registry, user.name, entry.id, '', 'connect', 'pg', true)
+		audit_hub(catalog.registry, user.name, entry.id, '', 'connect', 'pg', true)!
 	}
 }
 
@@ -178,13 +167,14 @@ fn (mut catalog DaemonCatalog) session_as(mut db vsql.Connection, entry ?pollyme
 	return pollypg.PgDatabaseSession{
 		connection:             &db
 		list_database_names:    fn [mut catalog, actor] () ![]string {
-			return catalog.visible_database_names(actor)
+			return catalog.visible_database_catalog(actor)!.map(it.name)
 		}
 		list_catalog_roles:     fn [registry] () ![]pollypg.PgCatalogRole {
 			return cluster_roles(registry)
 		}
-		list_catalog_databases: fn [mut catalog, actor, registry] () ![]pollypg.PgCatalogDatabase {
-			return cluster_databases(registry, catalog.visible_database_names(actor)!)
+		lookup_catalog_role: fn [registry] (oid i64) !(string, bool) { return registry.catalog_role_name(oid) }
+		list_catalog_databases: fn [mut catalog, actor] () ![]pollypg.PgCatalogDatabase {
+			return catalog.visible_database_catalog(actor)
 		}
 		list_dump_settings: fn [registry, entry, actor] () !pollypg.PgDumpDatabaseSettings {
 			database := entry or { return pollypg.PgDumpDatabaseSettings{} }
@@ -208,28 +198,31 @@ fn (mut catalog DaemonCatalog) session_as(mut db vsql.Connection, entry ?pollyme
 	}
 }
 
-fn (mut catalog DaemonCatalog) visible_database_names(actor ?pollyhub.User) ![]string {
-	if user := actor {
-		state := catalog.registry.read_security()!
-		current := state.active_user(user.name)!
-		if !current.sysadmin {
-			mut names := [pollymeta.maintenance_database]
-			for entry in catalog.registry.databases()! {
-				if entry.connection_name != '' && catalog.database_available(entry.connection_name, entry)
-					&& hub_can_connect(state, current, entry.id) {
-					names << entry.connection_name
-				}
+fn (mut catalog DaemonCatalog) visible_database_catalog(actor ?pollyhub.User) ![]pollypg.PgCatalogDatabase {
+	entries := catalog.registry.catalog_databases_for(actor)!
+	mut rows := []pollypg.PgCatalogDatabase{cap: entries.len}
+	for entry in entries {
+		if entry.name == ''
+			|| (!entry.registered.is_system && !catalog.database_available(entry.name, entry.registered)) {
+			continue
+		}
+		if entry.registered.engine == 'memory' && !entry.registered.is_system {
+			live := catalog.local_database(entry.name) or { continue }
+			if live.entry.id != entry.registered.id {
+				continue
 			}
-			names.sort()
-			return names
+		}
+		rows << pollypg.PgCatalogDatabase{
+			oid: entry.oid
+			owner_oid: entry.owner_oid
+			name: entry.name
+			allowconn: entry.registered.state == 'open'
+			connect_roles: entry.connect_roles
+			public_connect: entry.registered.is_system
 		}
 	}
-	return catalog.database_names()
-}
-
-fn hub_can_connect(state pollyhub.SecurityState, user pollyhub.User, database_id string) bool {
-	state.authorize(user, database_id, .reader) or { return false }
-	return true
+	rows.sort(a.name < b.name)
+	return rows
 }
 
 fn cluster_roles(registry pollymeta.Registry) ![]pollypg.PgCatalogRole {
@@ -240,17 +233,6 @@ fn cluster_roles(registry pollymeta.Registry) ![]pollypg.PgCatalogRole {
 		login_enabled: it.login_enabled
 		sysadmin:  it.sysadmin
 	})
-}
-
-fn cluster_databases(registry pollymeta.Registry, visible []string) ![]pollypg.PgCatalogDatabase {
-	mut rows := []pollypg.PgCatalogDatabase{}
-	for entry in registry.catalog_databases()! {
-		if entry.name in visible {
-			rows << pollypg.PgCatalogDatabase{ oid: entry.oid, owner_oid: entry.owner_oid, name: entry.name, allowconn: entry.registered.state == 'open', connect_roles: entry.connect_roles, public_connect: entry.registered.is_system }
-		}
-	}
-	rows.sort(a.name < b.name)
-	return rows
 }
 
 fn bound_cluster_database(registry pollymeta.Registry, entry pollymeta.Database, name string) ![]pollypg.PgCatalogDatabase {

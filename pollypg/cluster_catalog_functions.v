@@ -59,20 +59,22 @@ fn register_catalog_database_functions(mut db vsql.Connection) ! {
 	}
 }
 
-fn register_catalog_role_function(mut db vsql.Connection, roles PgCatalogRoles) ! {
+fn register_catalog_role_function(mut db vsql.Connection, lookup PgCatalogRoleName) ! {
 	for schema in ['', 'PG_CATALOG.'] {
-		db.register_function('${schema}pg_get_userbyid(bigint) varchar', fn [roles] (args []vsql.Value) !vsql.Value {
-			if args[0].is_null {
-				return vsql.new_null_value(.is_varchar)
-			}
-			oid := args[0].int_value()
-			for role in roles()! {
-				if role.oid == oid {
-					return vsql.new_varchar_value(role.name)
-				}
-			}
-			return vsql.new_varchar_value('unknown (OID=${oid})')
-		})!
+		for typ in ['oid', 'integer', 'smallint'] {
+			db.register_function('${schema}pg_get_userbyid(${typ}) varchar',
+				fn [lookup] (args []vsql.Value) !vsql.Value {
+					if args[0].is_null {
+						return vsql.new_null_value(.is_varchar)
+					}
+					oid := args[0].int_value()
+					name, found := lookup(oid)!
+					if found {
+						return vsql.new_varchar_value(name)
+					}
+					return vsql.new_varchar_value('unknown (OID=${oid})')
+				})!
+		}
 	}
 }
 

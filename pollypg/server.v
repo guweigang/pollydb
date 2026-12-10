@@ -46,6 +46,7 @@ pub:
 	list_database_names    ?PgDatabaseNames
 	list_catalog_databases ?PgCatalogDatabases
 	list_catalog_roles     ?PgCatalogRoles
+	lookup_catalog_role    ?PgCatalogRoleName
 	list_dump_settings ?PgDumpSettingsProvider
 }
 
@@ -104,14 +105,26 @@ pub fn serve_pg_authenticated(mut listener net.TcpListener, open_session PgAuthe
 }
 
 fn pg_simple_query(statement string) string {
+	normalized := pg_browser_normalize(statement)
+	prefix := 'select c.reltuples::bigint from pg_catalog.pg_class c '
+	if normalized.to_lower_ascii().starts_with(prefix) {
+		return 'SELECT CAST(c.reltuples AS BIGINT) AS reltuples FROM pg_catalog.pg_class c ' + normalized[prefix.len..]
+	}
+	if listing := pg_table_browser_listing(statement) {
+		return listing
+	}
+	if listing := pg_object_browser_listing(statement) {
+		return listing
+	}
 	if help := pg_catalog_help(statement) {
 		return help
 	}
 	return pg_lower_table_description(statement)
 }
 
-fn configure_pg_database(mut db vsql.Connection, name string, session PgDatabaseSession) ! {
+fn configure_pg_database(mut db vsql.Connection, name string, session PgDatabaseSession) !PgObjectCatalogIdentity {
 	db.use_pg_ordering()
+	db.use_pg_identifiers()
 	register_pg_functions(mut db)!
 	register_pg_database_identity(mut db, name, session.names, session.list_database_names)!
 	mut owner_oid := i64(0)
@@ -125,4 +138,5 @@ fn configure_pg_database(mut db vsql.Connection, name string, session PgDatabase
 	}
 	register_pg_catalog(mut db, owner_oid)!
 	register_cluster_catalog(mut db, session)!
+	return PgObjectCatalogIdentity{ owner_oid: owner_oid, lookup: pg_catalog_role_lookup(session) }
 }

@@ -25,7 +25,7 @@ fn register_pg_relation_functions(mut db vsql.Connection) ! {
 				if !args[0].is_null && !args[1].is_null {
 					catalog := db.catalog()
 					oid := args[0].int_value()
-					for name in catalog.view_names() {
+					for name in catalog.visible_view_names() {
 						if pg_catalog_oid('view', name.str()) == oid {
 							if view := catalog.catalog_view_definition(name) {
 								return vsql.new_varchar_value(view.query)
@@ -35,10 +35,13 @@ fn register_pg_relation_functions(mut db vsql.Connection) ! {
 				}
 				return vsql.new_null_value(.is_varchar)
 			})!
-		db.register_function('${schema}col_description(bigint,integer) varchar',
-			fn (_ []vsql.Value) !vsql.Value {
+		// PollyDB currently has no persisted PostgreSQL object comments.
+		for prototype in ['col_description(bigint,integer)', 'obj_description(bigint)',
+			'obj_description(bigint,varchar)', 'shobj_description(bigint,varchar)'] {
+			db.register_function('${schema}${prototype} text', fn (_ []vsql.Value) !vsql.Value {
 				return vsql.new_null_value(.is_varchar)
 			})!
+		}
 		db.register_function('${schema}format_type(bigint,integer) varchar', pg_format_catalog_type)!
 		db.register_function('${schema}pg_get_expr(varchar,bigint,boolean) varchar', pg_catalog_expression)!
 		db.register_function('${schema}pg_get_expr(varchar,bigint) varchar', pg_catalog_expression)!
@@ -110,6 +113,8 @@ fn pg_format_catalog_type(args []vsql.Value) !vsql.Value {
 		20 { 'bigint' }
 		21 { 'smallint' }
 		23 { 'integer' }
+		25 { 'text' }
+		26 { 'oid' }
 		700 { 'real' }
 		701 { 'double precision' }
 		1042, 1043 {

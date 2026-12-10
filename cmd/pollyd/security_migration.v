@@ -64,7 +64,7 @@ fn import_legacy_governance(registry pollymeta.Registry, database_name string) !
 		}
 		state.migrations[database.id] = true
 	})!
-	audit_hub(registry, 'local bootstrap', database.id, '', 'import_legacy_governance', 'local', true)
+	audit_hub(registry, 'local bootstrap', database.id, '', 'import_legacy_governance', 'local', true)!
 }
 
 fn legacy_account(mut state pollyhub.SecurityState, mut actors map[string]pollyhub.User, database_id string, actor string) !pollyhub.User {

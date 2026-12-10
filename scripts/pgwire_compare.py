@@ -105,6 +105,11 @@ class Client:
         with self.result(self.pq.exec, query.encode()) as result:
             return self.rows(result)
 
+    def sql_fields(self, query):
+        with self.result(self.pq.exec, query.encode()) as result:
+            fields = tuple(self.pq.fname(result, i) for i in range(self.pq.nfields(result)))
+            return fields, self.rows(result)
+
     def sql_error_state(self, query):
         result = self.pq.exec(self.connection, query.encode())
         require(result, self.pq.errorMessage(self.connection).decode())
@@ -222,9 +227,14 @@ def run_pipeline_cases(writer, observer):
         return responses
 
     with Pipeline(writer) as pipe:
+        check("read-only implicit transaction closes on Sync", pipe.batch(
+            [(lookup, 1)]), [TUPLES_OK, PIPELINE_SYNC], IDLE)
+
+        pipe.send(lookup, 1)
         pipe.send(insert, 1, 10)
         pipe.send(lookup, 1)
-        before_sync = pipe.flush(2)
+        before_sync = pipe.flush(3)
+        require(before_sync[0][3] == [], f"lookup before insert found rows: {before_sync!r}")
         require(before_sync[-1][3] == [(b"10",)], f"read-your-writes failed: {before_sync!r}")
         observed["Flush returns results before Sync"] = before_sync
         require(observer.sql(snapshot) == [], "Flush committed the transaction early")
@@ -250,8 +260,8 @@ def run_pipeline_cases(writer, observer):
             [(insert, 5, 50), ("SELECT (",), (insert, 6, 60)]), batch_fail_states, IDLE)
         require(parse_error[1][1] == b"42601", f"unexpected syntax SQLSTATE: {parse_error!r}")
 
-        check("explicit BEGIN survives Sync", pipe.batch(
-            [("BEGIN",), (insert, 7, 70)]), [COMMAND_OK, COMMAND_OK, PIPELINE_SYNC],
+        check("explicit BEGIN READ WRITE survives Sync", pipe.batch(
+            [("BEGIN READ WRITE",), (insert, 7, 70)]), [COMMAND_OK, COMMAND_OK, PIPELINE_SYNC],
             IN_TRANSACTION)
         require(observer.sql(snapshot) == [(b"1", b"10"), (b"4", b"40")],
                 "Sync promoted an explicit transaction to committed")
@@ -354,6 +364,89 @@ def run_cases(client, pg_numeric_payloads=None):
     return results, rows
 
 
+def run_identifier_cases(client):
+    client.sql("CREATE SCHEMA CaseRules")
+    client.sql('CREATE TABLE CASERULES.CaseFold (ID INTEGER, "ID" INTEGER, "iD" INTEGER)')
+    client.sql('INSERT INTO "caserules"."casefold" ("id", "ID", "iD") VALUES (1, 2, 3)')
+    results = {
+        "unquoted names fold across schema, table and column": client.sql_fields(
+            'SELECT Id, "ID", "iD" FROM CaSeRuLeS.CaSeFoLd'
+        ),
+        "quoted lowercase matches the unquoted name": client.sql_fields(
+            'SELECT "id" FROM CASERULES."casefold" WHERE "id" = 1'
+        ),
+        "quoted uppercase column cannot see a lowercase column": client.sql_error_state(
+            'SELECT "Id" FROM caserules.casefold'
+        ),
+        "quoted uppercase cannot see a lowercase table": client.sql_error_state(
+            'SELECT * FROM caserules."CASEFOLD"'
+        ),
+        "duplicate lowercase form rejects CREATE TABLE": client.sql_error_state(
+            'CREATE TABLE "caserules"."casefold" (payload INTEGER)'
+        ),
+    }
+    client.sql('CREATE TABLE caserules."CASEFOLD" (payload INTEGER)')
+    client.sql('CREATE TABLE caserules."CaseFold" (payload INTEGER)')
+    client.sql('INSERT INTO caserules."CASEFOLD" VALUES (20)')
+    client.sql('INSERT INTO caserules."CaseFold" VALUES (30)')
+    client.sql('UPDATE "caserules".CaseFold SET "ID" = 12 WHERE Id = 1')
+    client.sql('CREATE SCHEMA "CASERULES"')
+    client.sql('CREATE TABLE "CASERULES"."has.dot" ("a""b" INTEGER)')
+    client.sql('INSERT INTO "CASERULES"."has.dot" VALUES (40)')
+    client.sql('CREATE VIEW caserules."CASEVIEW" AS SELECT "ID", id FROM caserules.casefold')
+    client.sql('CREATE TABLE caserules.checked (id INTEGER, "ID" INTEGER, CHECK ("ID" > id))')
+    client.sql('INSERT INTO caserules.checked VALUES (1, 2)')
+    client.sql('ALTER TABLE caserules.checked ALTER COLUMN "ID" TYPE BIGINT USING "ID" + 2')
+    client.sql('CREATE TABLE caserules.Équipe$One (id INTEGER)')
+    client.sql('INSERT INTO caserules."Équipe$one" VALUES (50)')
+    results.update({
+        "unquoted and quoted case variants coexist": (
+            client.sql_fields('SELECT "id", "ID", "iD" FROM caserules.casefold'),
+            client.sql_fields('SELECT payload FROM caserules."CASEFOLD"'),
+            client.sql_fields('SELECT payload FROM caserules."CaseFold"'),
+        ),
+        "quotes and dots inside delimited names": client.sql_fields(
+            'SELECT "a""b" FROM "CASERULES"."has.dot"'
+        ),
+        "view replay preserves the creation dialect": client.sql_fields(
+            'SELECT "ID", id FROM caserules."CASEVIEW"'
+        ),
+        "saved CHECK distinguishes quoted uppercase columns": client.sql_error_state(
+            'INSERT INTO caserules.checked VALUES (2, 1)'
+        ),
+        "saved USING distinguishes quoted uppercase columns": client.sql_fields(
+            'SELECT "ID", id FROM caserules.checked'
+        ),
+        "UTF-8 letters preserve case while ASCII folds": client.sql_fields(
+            'SELECT id FROM caserules.ÉQUIPE$ONE'
+        ),
+        "PostgreSQL catalog exposes exact case and names": client.sql(
+            "SELECT c.relname FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid "
+            "WHERE n.nspname = 'caserules' AND c.relname LIKE 'case%' ORDER BY c.relname"
+        ),
+    })
+    client.sql("SET SCHEMA 'caserules'")
+    results["SET SCHEMA resolves the PostgreSQL schema label"] = client.sql_fields(
+        'SELECT "id" FROM casefold'
+    )
+    client.sql("SET SCHEMA 'public'")
+    client.sql('CREATE TABLE public.cache_scope (payload INTEGER)')
+    client.sql('CREATE TABLE caserules.cache_scope (payload BIGINT)')
+    client.sql('INSERT INTO public.cache_scope VALUES (1)')
+    client.sql('INSERT INTO caserules.cache_scope VALUES (2)')
+    scope_query = 'SELECT payload FROM cache_scope'
+    scope_params = scope_query + ' WHERE payload = $1'
+    first = (client.sql(scope_query), client.prepare(b"scope_int", scope_params))
+    client.sql("SET SCHEMA 'caserules'")
+    second = (client.sql(scope_query), client.prepare(b"scope_bigint", scope_params))
+    client.sql("SET SCHEMA 'public'")
+    results["same SQL resolves names and infers types in the current schema"] = (
+        first, second, client.sql(scope_query)
+    )
+    return results
+
+
 def run_query_compatibility_cases(client):
     client.sql("CREATE TABLE samples (id INTEGER PRIMARY KEY, qty INTEGER, label VARCHAR(20))")
     client.sql(
@@ -361,6 +454,37 @@ def run_query_compatibility_cases(client):
         "(3, 9, 'y'), (4, NULL, 'z'), (5, NULL, 'z')"
     )
     results = {
+        "oid casts preserve unsigned values and null": client.sql(
+            "SELECT CAST('0xff' AS pg_catalog.oid), CAST(-1 AS oid), CAST(NULL AS oid)"
+        ),
+        "oid casts reject an out-of-range bigint": client.sql_error_state(
+            "SELECT CAST(4294967296 AS pg_catalog.oid)"
+        ),
+        "oid casts reject a negative bigint": client.sql_error_state(
+            "SELECT CAST(CAST(-1 AS bigint) AS pg_catalog.oid)"
+        ),
+        "oid casts reject malformed input": client.sql_error_state(
+            "SELECT CAST('1.0' AS pg_catalog.oid)"
+        ),
+        "oid casts infer the wire parameter type": client.prepare(
+            b"oid_cast", "SELECT $1::pg_catalog.oid"
+        ),
+        "oid casts use an unsigned four-byte wire result": client.execute(
+            b"oid_cast", ((struct.pack("!I", 4294967295), 1),), binary=True
+        ),
+        "one message scopes catalog reads to pg_catalog": client.sql(
+            "SET LOCAL search_path = pg_catalog, pg_temp; "
+            "SELECT COUNT(*) FROM pg_database WHERE datname = current_database()"
+        ),
+        "a semicolon inside a catalog batch literal stays in the query": client.sql(
+            "SET LOCAL search_path = pg_catalog, pg_temp; SELECT '前;后'"
+        ),
+        "catalog-qualified COUNT uses ordinary aggregate semantics": client.sql(
+            "SELECT pg_catalog.count(*), pg_catalog.count(qty) FROM samples"
+        ),
+        "quoted catalog names can be used to browse a table": client.sql(
+            'SELECT "id", "label" FROM "public"."samples" WHERE "id" = 1'
+        ),
         "ordinary ORDER BY ordinal": client.sql("SELECT id FROM samples ORDER BY 1 DESC"),
         "ordinary ORDER BY output alias": client.sql(
             "SELECT id, -id AS qty FROM samples ORDER BY qty LIMIT 2"
@@ -769,6 +893,33 @@ def run_savepoint_cases(client, observer):
     return results
 
 
+def run_editor_transaction_cases(client, observer):
+    client.sql("CREATE TABLE editor_rows (id INTEGER PRIMARY KEY, note VARCHAR(40), tally INTEGER)")
+    client.sql("INSERT INTO editor_rows VALUES (1, 'before', 0)")
+    read = "SELECT note, tally FROM editor_rows WHERE id = 1"
+    update = 'UPDATE "public"."editor_rows" SET "note" = $1, "tally" = $2 WHERE "id" = $3'
+    client.sql("BEGIN READ WRITE")
+    results = {
+        "editor UPDATE infers assignment and primary-key types": client.prepare(b"editor_update", update),
+    }
+    client.execute(b"editor_update", ((b"saved", 0), (b"42", 0), (b"1", 0)))
+    results.update({
+        "editor reads its write before commit": client.sql(read),
+        "editor write remains private before commit": observer.sql(read),
+    })
+    client.sql("COMMIT")
+    results["editor write persists after commit"] = observer.sql(read)
+    client.sql("START TRANSACTION READ WRITE")
+    client.sql("UPDATE editor_rows SET tally = '43' WHERE id = 1")
+    results["editor DELETE infers its primary-key type"] = client.prepare(
+        b"editor_delete", 'DELETE FROM "public"."editor_rows" WHERE "id" = $1'
+    )
+    client.execute(b"editor_delete", ((b"1", 0),))
+    client.sql("ROLLBACK")
+    results["editor rollback leaves committed data intact"] = observer.sql(read)
+    return results
+
+
 def run_copy_cases(client, observer):
     pq, connection = client.pq, client.connection
     client.sql(
@@ -925,11 +1076,13 @@ def main():
             version = reference.sql("SHOW server_version")[0][0].decode()
             expected, pg_numeric_payloads = run_cases(reference)
             expected_queries = run_query_compatibility_cases(reference)
+            expected_queries.update(run_identifier_cases(reference))
             expected_queries.update(run_set_operation_cases(reference))
             expected_queries.update(run_temporal_cases(reference))
             with pq.connection(pg_port, "postgres", postgres) as observer:
                 expected_pipeline = run_pipeline_cases(reference, observer)
                 expected_queries.update(run_savepoint_cases(reference, observer))
+                expected_queries.update(run_editor_transaction_cases(reference, observer))
                 expected_queries.update(run_copy_cases(reference, observer))
         with pq.connection(polly_port, "postgres", pollyd) as polly:
             for engine in ("memory", "file", "pollytree"):
@@ -938,11 +1091,13 @@ def main():
             with pq.connection(polly_port, f"compare_{engine}", pollyd) as client:
                 actual, _ = run_cases(client, pg_numeric_payloads)
                 actual.update(run_query_compatibility_cases(client))
+                actual.update(run_identifier_cases(client))
                 actual.update(run_set_operation_cases(client))
                 actual.update(run_temporal_cases(client))
                 with pq.connection(polly_port, f"compare_{engine}", pollyd) as observer:
                     actual_pipeline = run_pipeline_cases(client, observer)
                     actual.update(run_savepoint_cases(client, observer))
+                    actual.update(run_editor_transaction_cases(client, observer))
                     actual.update(run_copy_cases(client, observer))
             actual.update(actual_pipeline)
             for label, result in (expected | expected_pipeline | expected_queries).items():
