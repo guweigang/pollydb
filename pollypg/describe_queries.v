@@ -362,11 +362,8 @@ fn pg_catalog_help(query string) ?string {
 		&& text.ends_with('order by 1, 2, 4') {
 		return statement.replace('OPERATOR(pg_catalog.~)', '~').replace(' COLLATE pg_catalog.default', '')
 	}
-	if text.starts_with('select e.extname as "name", e.extversion as "version", n.nspname as "schema", c.description as "description"')
-		&& text.ends_with("left join pg_catalog.pg_description c on c.objoid = e.oid and c.classoid = 'pg_catalog.pg_extension'::pg_catalog.regclass order by 1") {
-		return 'SELECT ext.extname AS "Name", ext.extversion AS "Version", n.nspname AS "Schema",
-			CAST(NULL AS VARCHAR(4096)) AS "Description" FROM pg_catalog.pg_extension ext
-			LEFT JOIN pg_catalog.pg_namespace n ON n.oid = ext.extnamespace ORDER BY 1'
+	if extensions := pg_psql_extension_listing(query) {
+		return extensions
 	}
 	if text.starts_with('select n.nspname as "schema", c.relname as "name", case c.relkind')
 		&& text.contains('as "column privileges", pg_catalog.array_to_string(array(')
@@ -375,6 +372,46 @@ fn pg_catalog_help(query string) ?string {
 		return "SELECT 'PostgreSQL object ACLs are not supported by PollyDB. To inspect PollyHub grants, run SELECT * FROM POLLY_GRANTS(''dbname'').' AS \"PollyDB\" FROM singlerow"
 	}
 	return none
+}
+
+const pg_psql_extension_prefix = 'select e.extname as "name", e.extversion as "version", '
+const pg_psql_extension_source = ' from pg_catalog.pg_extension e left join pg_catalog.pg_namespace n on n.oid = e.extnamespace left join pg_catalog.pg_description '
+const pg_psql_extension_class = "classoid = 'pg_catalog.pg_extension'::pg_catalog.regclass"
+
+fn pg_psql_extension_listing(query string) ?string {
+	source := pg_browser_normalize(query)
+	text := source.to_lower_ascii()
+	legacy := pg_psql_extension_prefix + 'n.nspname as "schema", c.description as "description"'
+		+ pg_psql_extension_source + 'c on c.objoid = e.oid and c.' + pg_psql_extension_class
+	current := pg_psql_extension_prefix
+		+ 'ae.default_version as "default version",n.nspname as "schema", d.description as "description"'
+		+ pg_psql_extension_source + 'd on d.objoid = e.oid and d.' + pg_psql_extension_class
+		+ ' left join pg_catalog.pg_available_extensions() ae(name, default_version, comment) on ae.name = e.extname'
+	mut prefix := legacy
+	mut version := ''
+	if text.starts_with(current) {
+		prefix = current
+		// PollyDB has no server-side extension packages to supply a default version.
+		version = 'CAST(NULL AS VARCHAR(4096)) AS "Default version", '
+	}
+	order := ' order by 1'
+	if !text.starts_with(prefix) || !text.ends_with(order) {
+		return none
+	}
+	tail := source[prefix.len..source.len - order.len]
+	mut filter := ''
+	if tail != '' {
+		pattern_prefix := ' where e.extname operator(pg_catalog.~) '
+		pattern_suffix := ' collate pg_catalog.default'
+		lower := tail.to_lower_ascii()
+		if !lower.starts_with(pattern_prefix) || !lower.ends_with(pattern_suffix) {
+			return none
+		}
+		filter = ' WHERE ext.extname ~ ' + tail[pattern_prefix.len..tail.len - pattern_suffix.len]
+	}
+	return 'SELECT ext.extname AS "Name", ext.extversion AS "Version", ${version}n.nspname AS "Schema",
+		CAST(NULL AS VARCHAR(4096)) AS "Description" FROM pg_catalog.pg_extension ext
+		LEFT JOIN pg_catalog.pg_namespace n ON n.oid = ext.extnamespace${filter} ORDER BY 1'
 }
 
 // Match the full probe, allowing only the relation OID to vary. Other queries

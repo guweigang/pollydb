@@ -280,7 +280,7 @@ def check_live_revocation(pq, pg, process):
 
 def check_psql(psql, pg):
     for user in ("root", "alice"):
-        for command in (r"\l", r"\du", r"\df", r"\dfp", r"\dx", r"\dv public.polly_meta_*"):
+        for command in (r"\l", r"\du", r"\df", r"\dfp", r"\dx", r"\dx pl*", r"\dv public.polly_meta_*"):
             args = [psql, "-XAtw", "-v", "ON_ERROR_STOP=1",
                     "-d", f"host=127.0.0.1 port={pg} user={user} dbname=postgres sslmode=disable",
                     "-c", command]
