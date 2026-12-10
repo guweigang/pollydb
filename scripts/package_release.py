@@ -219,7 +219,7 @@ def smoke_test(extracted, suffix, pg_config):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    with subprocess.Popen([daemon, "--engine", "memory", "--pg-port", str(port)],
+    with subprocess.Popen([daemon, "--trust-local", "--engine", "memory", "--pg-port", str(port)],
                           cwd=extracted.parent, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True) as server:
         try:
