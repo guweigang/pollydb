@@ -1,5 +1,6 @@
 module vsql
 
+import core
 import time
 
 pub const default_schema_name = 'PUBLIC'
@@ -27,9 +28,12 @@ pub struct Connection {
 mut:
 	catalogs            map[string]&CatalogConnection
 	active_cursor       ?&QueryCursor
+	parse_cache         &core.FifoCache[SqlParse] = &core.FifoCache[SqlParse]{ capacity: 128 }
 	pg_inference        ?&PgTypeInference
 	pg_sort_order       bool
+	pg_identifiers      bool
 	pg_read_only        bool
+	pg_shared_snapshot  bool
 	view_expansion      []string
 	view_dependencies   ?&ViewDependencies
 	scalar_scope        ?&ScalarQueryScope
@@ -39,6 +43,7 @@ mut:
 	committed_writes    i64
 	// funcs are initialized when the connection opens.
 	funcs []Func
+	builtin_func_count int
 	// cast_rules are use for CAST() (see cast.v)
 	cast_rules map[string]CastFunc
 	// unary_operators and binary_operators are for operators (see operators.v)
@@ -53,6 +58,8 @@ mut:
 	create_database_handler ?CreateDatabaseHandler
 	access_handler          ?SqlAccessHandler
 	access_result_handler   ?SqlAccessResultHandler
+	access_batch_result_handler ?SqlAccessBatchResultHandler
+	access_audit_batch      ?&SqlAccessAuditBatch
 	peer_access_handler     ?SqlPeerAccessHandler
 	current_branch_provider ?SqlCurrentBranch
 	pending_access          []SqlAccess
@@ -87,6 +94,7 @@ fn new_sql_connection(catalog_name string) !&Connection {
 		sql_clock:       local_sql_clock()
 	}
 	register_builtin_funcs(mut conn)!
+	conn.builtin_func_count = conn.funcs.len
 	register_operators(mut conn)
 	return conn
 }
@@ -125,10 +133,15 @@ pub fn (mut conn Connection) add_memory_catalog(catalog_name string) ! {
 // prepare returns a precompiled statement that can be executed multiple times
 // with different provided parameters.
 pub fn (mut conn Connection) prepare(sql_stmt string) !PreparedStmt {
-	return conn.prepare_tokens(tokenize(sql_stmt)!, sql_stmt)
+	return conn.prepare_with_identifiers(sql_stmt, conn.pg_identifiers)
 }
 
-fn (mut conn Connection) prepare_tokens(input []Token, source string) !PreparedStmt {
+fn (mut conn Connection) prepare_with_identifiers(sql_stmt string, pg_identifiers bool) !PreparedStmt {
+	prepared, _ := conn.prepare_cached(sql_stmt, false, pg_identifiers)!
+	return prepared
+}
+
+fn (mut conn Connection) prepare_tokens(input []Token, source string, pg_identifiers bool) !PreparedStmt {
 	t := start_timer()
 	mut tokens := input
 
@@ -144,15 +157,22 @@ fn (mut conn Connection) prepare_tokens(input []Token, source string) !PreparedS
 			tokens = tokens[1..].clone()
 		}
 	}
+	if tokens.len == 0 {
+		return sqlstate_42601('missing statement after EXPLAIN')
+	}
 
 	if tokens.len > 0 && tokens[0].token == token_truncate {
-		stmt := parse_truncate_table(tokens)!
+		stmt := parse_truncate_table(if pg_identifiers { pg_identifier_tokens(tokens)! } else { tokens })!
 		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
 	}
 	if tokens.len > 0 && tokens[0].token == token_copy {
 		return error_with_code('COPY streaming requires the PostgreSQL simple query protocol', sqlstate_to_int('0A000'))
 	}
-	primary_key := parse_pg_primary_key(tokens)!
+	primary_key := parse_pg_primary_key(if pg_identifiers && tokens[0].token == token_alter {
+		pg_identifier_tokens(tokens)!
+	} else {
+		tokens
+	})!
 	if primary_key.add != none {
 		return PreparedStmt{primary_key, map[string]Value{}, explain, &conn, t.elapsed()}
 	}
@@ -160,9 +180,9 @@ fn (mut conn Connection) prepare_tokens(input []Token, source string) !PreparedS
 	if savepoint.name != '' {
 		return PreparedStmt{savepoint, map[string]Value{}, explain, &conn, t.elapsed()}
 	}
-	if tokens.len >= 3 && tokens[0].token in [token_create, token_alter, token_drop]
-		&& database_keyword(tokens[1], 'EXTENSION') {
-		return error_with_code('PostgreSQL extensions are not supported by PollyDB', sqlstate_to_int('0A000'))
+	if feature := unsupported_pg_object_ddl(tokens) {
+		return error_with_code('PostgreSQL ${feature} are not supported by PollyDB',
+			sqlstate_to_int('0A000'))
 	}
 
 	if tokens.len >= 3 && ((tokens[0].token in [token_create, token_alter] && security_keyword(tokens[1], 'ROLE'))
@@ -199,7 +219,7 @@ fn (mut conn Connection) prepare_tokens(input []Token, source string) !PreparedS
 		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
 	}
 
-	mut lexer := Lexer{tokens, 0}
+	mut lexer := Lexer{if pg_identifiers { pg_identifier_tokens(tokens)! } else { tokens }, 0}
 	mut parser := yy_new_parser()
 	parser.parse(mut lexer)!
 
@@ -219,6 +239,27 @@ fn (mut conn Connection) prepare_tokens(input []Token, source string) !PreparedS
 	elapsed_parse := t.elapsed()
 
 	return PreparedStmt{stmt, map[string]Value{}, explain, &conn, elapsed_parse}
+}
+
+fn unsupported_pg_object_ddl(tokens []Token) ?string {
+	if tokens.len < 3 || tokens[0].token !in [token_create, token_alter, token_drop] {
+		return none
+	}
+	position := if tokens.len > 4 && tokens[0].token == token_create
+		&& tokens[1].token == token_or && tokens[2].token == token_replace { 3 } else { 1 }
+	for keyword, feature in {
+		'PROCEDURE': 'stored procedures'
+		'FUNCTION':  'SQL-defined functions'
+		'TRIGGER':   'triggers'
+		'TYPE':      'user-defined types'
+		'DOMAIN':    'domains'
+		'EXTENSION': 'extensions'
+	} {
+		if security_keyword(tokens[position], keyword) {
+			return feature
+		}
+	}
+	return none
 }
 
 // query executes a statement. If there is a result set it will be returned.
@@ -243,7 +284,7 @@ pub fn (mut conn Connection) query_script(script string) ![]Result {
 	conn.require_idle_cursor()!
 	mut results := []Result{}
 	for tokens in conn.script_statements(script)! {
-		mut prepared := conn.prepare_tokens(tokens, script) or {
+		mut prepared := conn.prepare_tokens(tokens, script, conn.pg_identifiers) or {
 			conn.transaction_aborted()
 			return err
 		}
@@ -253,7 +294,7 @@ pub fn (mut conn Connection) query_script(script string) ![]Result {
 }
 
 fn (mut conn Connection) script_statements(script string) ![][]Token {
-	tokens := tokenize(script) or {
+	tokens, _ := tokenize_sql(script, false, conn.pg_identifiers) or {
 		conn.transaction_aborted()
 		return err
 	}
@@ -490,21 +531,56 @@ fn (mut conn Connection) resolve_schema_identifier(identifier Identifier) !Ident
 	ident := conn.resolve_catalog_identifier(identifier)!
 
 	catalog := conn.catalogs[ident.catalog_name] or { return sqlstate_3d000(ident.catalog_name) }
-	if !catalog.has_schema(ident.schema_name)! {
-		return sqlstate_3f000(ident.schema_name) // schema does not exist
-	}
+	return Identifier{ ...ident, schema_name: conn.resolve_existing_schema(catalog, ident.schema_name)! }
+}
 
-	return ident
+fn (conn &Connection) resolve_existing_schema(catalog CatalogConnection, name string) !string {
+	if catalog.has_schema(name)! {
+		return name
+	}
+	previous := conn.pg_previous_identifier(name)
+	if previous != name && catalog.has_schema(previous)! {
+		return previous
+	}
+	return sqlstate_3f000(name)
+}
+
+fn (conn &Connection) pg_catalog_relation_name(catalog CatalogConnection, name Identifier) !Identifier {
+	previous := conn.pg_previous_identifier(name.entity_name)
+	if previous == name.entity_name {
+		return name
+	}
+	if _ := catalog.virtual_table(name.storage_id(), conn.builtin_view_scope) {
+		return name
+	}
+	if _ := catalog.lookup_view(name) {
+		return name
+	}
+	catalog.lookup_table(name) or {
+		if err.code() == sqlstate_to_int('42P01') {
+			alias := Identifier{ ...name, entity_name: previous }
+			if _ := catalog.lookup_view(alias) {
+				return alias
+			}
+			if _ := catalog.lookup_table(alias) {
+				return alias
+			}
+			return name
+		}
+		return err
+	}
+	return name
 }
 
 // resolve_table_identifier returns a new identifer that would represent the
 // canonical (fully qualified) form of the provided identifier or an error.
 fn (mut conn Connection) resolve_table_identifier(identifier Identifier, allow_virtual bool) !Identifier {
-	ident := conn.resolve_schema_identifier(identifier)!
-	id := ident.storage_id()
-	mut catalog := conn.catalogs[ident.catalog_name] or {
-		return error('unknown catalog: ${ident.catalog_name}')
+	resolved := conn.resolve_schema_identifier(identifier)!
+	mut catalog := conn.catalogs[resolved.catalog_name] or {
+		return error('unknown catalog: ${resolved.catalog_name}')
 	}
+	ident := conn.pg_catalog_relation_name(catalog, resolved)!
+	id := ident.storage_id()
 
 	if allow_virtual {
 		if _ := catalog.virtual_table(id, conn.builtin_view_scope) {

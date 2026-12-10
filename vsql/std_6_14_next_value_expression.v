@@ -23,6 +23,10 @@ fn (e NextValueExpression) compile(mut c Compiler) !CompileResult {
 	}
 	return CompileResult{
 		run:          fn [name, mut catalog] (mut conn Connection, data Row, params map[string]Value) !Value {
+			if conn.pg_read_only {
+				return error_with_code('cannot advance a sequence in a read-only transaction',
+					sqlstate_to_int('25006'))
+			}
 			next := if mut backend := catalog.backend {
 				backend.next_sequence_value(name)!
 			} else {

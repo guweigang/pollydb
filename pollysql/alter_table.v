@@ -47,7 +47,7 @@ fn duplicate_column(column string) IError {
 	return error_with_code('column already exists: ${column}', vsql.sqlstate_to_int('42701'))
 }
 
-fn (mut backend PollyBackend) alter_table_set_type(table vsql.Table, definition vsql.Column, expression string, clock time.Time, offset i16) ! {
+fn (mut backend PollyBackend) alter_table_set_type(table vsql.Table, definition vsql.Column, expression string, clock time.Time, offset i16, pg_identifiers bool) ! {
 	spec := backend.spec(table)!
 	physical := native_constraint_columns(spec, [definition.name.sub_entity_name])![0]
 	column := native_column_definition(vsql.Column{
@@ -55,5 +55,5 @@ fn (mut backend PollyBackend) alter_table_set_type(table vsql.Table, definition 
 		name: vsql.Identifier{ sub_entity_name: physical }
 	}, physical in spec.table.primary_key)!
 	backend.tx.stage_sql_set_type(backend.db, spec.name(), column, sql_column_names(spec), table.name,
-		expression, clock, offset)!
+		expression, clock, offset, pg_identifiers)!
 }

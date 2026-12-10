@@ -62,6 +62,7 @@ fn (stmt AlterTableShapeStatement) execute(mut conn Connection, elapsed_parse ti
 						backend.alter_table_add_constraint(table, TableConstraint{
 							...constraint
 							columns:          [decl.column.name.sub_entity_name]
+							pg_identifiers:   conn.pg_identifiers
 							referenced_table: if constraint.referenced_table.entity_name == '' {
 								constraint.referenced_table
 							} else {
@@ -96,7 +97,7 @@ fn (stmt AlterTableShapeStatement) execute(mut conn Connection, elapsed_parse ti
 				}
 				clock, offset := conn.sql_clock()
 				backend.alter_table_set_type(table, Column{ ...definition, typ: stmt.new_type }, stmt.using_expression, clock,
-					offset)!
+					offset, conn.pg_identifiers)!
 			}
 			.set_default {
 				definition := table.column(column)!

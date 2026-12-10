@@ -26,13 +26,13 @@ fn (stmt SetSchemaStatement) execute(mut conn Connection, params map[string]Valu
 		conn:   conn
 		params: params
 	}
-	new_schema := stmt.schema_name.compile(mut c)!.run(mut conn, Row{}, map[string]Value{})!.str()
-
-	if !conn.catalog().has_schema(new_schema)! {
-		return sqlstate_3f000(new_schema) // schema does not exist
+	mut new_schema := stmt.schema_name.compile(mut c)!.run(mut conn, Row{}, map[string]Value{})!.str()
+	if conn.pg_identifiers {
+		quoted := '"${new_schema.replace('"', '""')}"'
+		new_schema = new_schema_identifier(pg_identifier_spelling(quoted)!)!.schema_name
 	}
 
-	conn.current_schema = new_schema
+	conn.current_schema = conn.resolve_existing_schema(conn.catalog(), new_schema)!
 
 	return new_result_msg('SET SCHEMA 1', elapsed_parse, t.elapsed())
 }

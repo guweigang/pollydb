@@ -18,11 +18,11 @@ mut:
 	row Row
 }
 
-fn (scope &ScalarQueryScope) compile_column(name Identifier) !CompileResult {
-	column := name.scoped_column(scope.tables) or {
+fn (scope &ScalarQueryScope) compile_column(name Identifier, conn &Connection) !CompileResult {
+	column := name.scoped_column(scope.tables, conn) or {
 		if err.code() == sqlstate_to_int('42703') && !name.qualifies_local_table(scope.tables) {
 			if parent := scope.parent {
-				return parent.compile_column(name)
+				return parent.compile_column(name, conn)
 			}
 		}
 		return err

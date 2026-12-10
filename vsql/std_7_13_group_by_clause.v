@@ -26,7 +26,7 @@ fn new_group_operation(aggregates map[string]AggregateFunction, group_exprs []Id
 	mut columns := []Column{}
 
 	for expr in group_exprs {
-		columns << expr.scoped_column(tables)!
+		columns << expr.scoped_column(tables, conn)!
 	}
 
 	mut c := Compiler{

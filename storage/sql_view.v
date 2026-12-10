@@ -12,6 +12,7 @@ pub:
 	projection_ids    []string
 	table_names       []string
 	view_keys         []string
+	pg_identifiers    bool
 }
 
 pub fn sql_view_key(schema string, name string) string {

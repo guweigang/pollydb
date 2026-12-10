@@ -19,6 +19,7 @@ pub:
 	default_branch string
 mut:
 	engine                PersistentEngine
+	published_catalog     ?&PublishedCatalog
 	catalog               map[string]TypedTableSpec
 	catalog_metadata      CatalogMetadata
 	projectors            map[string]AggregateProjectionDef
@@ -2847,18 +2848,60 @@ pub fn PersistentDatabase.open_profiled(root_dir string, default_branch string) 
 }
 
 pub fn PersistentDatabase.open_with_provider_profiled(provider LocalDatabaseBackendProvider) !PersistentDatabaseOpenResult {
+	return open_database_profiled(provider, .checkpoint)
+}
+
+// Open a frequently accessed database without checkpointing each durable journal
+// write on the next read. Large journals still use normal checkpoint recovery.
+pub fn PersistentDatabase.open_with_journal(root_dir string, default_branch string) !PersistentDatabase {
+	provider := LocalDatabaseBackendProvider.new(root_dir, default_branch)
+	return (open_database_profiled(provider, .small_journal)!).database
+}
+
+// open_published captures the durable repository and catalog without replaying
+// the journal into the chunk files. Callers use the result for snapshot reads.
+pub fn PersistentDatabase.open_published(root_dir string, default_branch string) !PersistentDatabase {
+	provider := LocalDatabaseBackendProvider.new(root_dir, default_branch)
+	return (open_database_profiled(provider, .published)!).database
+}
+
+enum LocalDatabaseOpenMode {
+	checkpoint
+	small_journal
+	published
+}
+
+fn open_database_engine_and_catalog_locked(provider LocalDatabaseBackendProvider, mode LocalDatabaseOpenMode) !(PersistentEngineOpenResult, []u8) {
+	if mode == .published {
+		overlay := read_repository_journal_overlay(provider.root_dir)!
+		revision := if overlay.catalog.len > 0 { overlay.catalog } else { read_catalog_snapshot(provider.root_dir)! }
+		result := open_repository_overlay_locked(provider.root_dir, provider.default_branch(), overlay)!
+		return PersistentEngineOpenResult{
+			engine: PersistentEngine{root_dir: provider.root_dir, repository: result.repository}
+			timings: PersistentEngineOpenTimings{repository: result.timings}
+		}, revision
+	}
+	mut engine := open_persistent_engine_locked_with_journal(provider, mode == .small_journal)!
+	revision := read_catalog_snapshot(provider.root_dir) or {
+		engine.engine.repository.close_without_checkpoint()
+		return err
+	}
+	return engine, revision
+}
+
+fn open_database_profiled(provider LocalDatabaseBackendProvider, mode LocalDatabaseOpenMode) !PersistentDatabaseOpenResult {
 	mut total_sw := time.new_stopwatch()
 	mut guard := acquire_repository_io(provider.root_dir)!
 	defer {
 		release_repository_io(mut guard)
 	}
-	mut engine_result := open_persistent_engine_locked(provider)!
+	return open_database_profiled_locked(provider, mode, mut total_sw)
+}
+
+fn open_database_profiled_locked(provider LocalDatabaseBackendProvider, mode LocalDatabaseOpenMode, mut total_sw time.StopWatch) !PersistentDatabaseOpenResult {
+	mut engine_result, revision := open_database_engine_and_catalog_locked(provider, mode)!
 	backends_ms := i64(0)
 	mut catalog_sw := time.new_stopwatch()
-	revision := read_catalog_snapshot(provider.root_dir) or {
-		engine_result.engine.repository.close_without_checkpoint()
-		return err
-	}
 	catalog, projectors, memory_capabilities, catalog_metadata := catalog_from_data(revision) or {
 		engine_result.engine.repository.close_without_checkpoint()
 		return err
@@ -2962,6 +3005,10 @@ pub fn (mut database PersistentDatabase) persist_catalog() ! {
 }
 
 pub fn (mut database PersistentDatabase) close() ! {
+	if database.published_catalog != none {
+		database.close_without_checkpoint()
+		return
+	}
 	database.checkpoint() or {}
 	if database.fts_sidecar_open {
 		database.fts_sidecar.close() or {}
@@ -2974,6 +3021,12 @@ pub fn (mut database PersistentDatabase) close_without_checkpoint() {
 	if database.fts_sidecar_open {
 		database.fts_sidecar.close() or {}
 		database.fts_sidecar_open = false
+	}
+	if snapshot := database.published_catalog {
+		database.published_catalog = none
+		database.engine = PersistentEngine{}
+		release_published_catalog(snapshot)
+		return
 	}
 	database.engine.repository.close_without_checkpoint()
 }
@@ -4658,9 +4711,15 @@ fn (mut database PersistentDatabase) apply_session_write_set(branch_name string,
 	mut virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
 	base := database.engine.checkout(branch_name)!
 	virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, specs, [], false, [])
+	mut publication := catalog
+	if change := catalog {
+		if change.updated.len == 0 && normalized_write_set.len() > 0 {
+			publication = CatalogPublication{ ...change, row_writes: normalized_write_set.ops }
+		}
+	}
 	stage_sw.restart()
 	commit_result := database.engine.commit_profiled_with_catalog(branch_name, normalized_tree, meta,
-		virtual_roots, catalog)!
+		virtual_roots, publication)!
 	commit_us := stage_sw.elapsed().microseconds()
 	vector_progress('typed write fts ops=${normalized_write_set.len()}')
 	stage_sw.restart()

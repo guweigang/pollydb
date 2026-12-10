@@ -34,7 +34,8 @@ fn postfix_cast(primary ValueExpressionPrimary, target Type) CastSpecification {
 
 fn pg_cast_type(name string) !Type {
 	return match name.to_upper().trim_string_left('PG_CATALOG.') {
-		'TEXT' { Type{typ: .is_varchar, pg_oid: 25} }
+		'OID' { pg_oid_type }
+		'TEXT' { pg_text_type }
 		'INT2' { new_type('SMALLINT', 0, 0) }
 		'INT4' { new_type('INTEGER', 0, 0) }
 		'INT8' { new_type('BIGINT', 0, 0) }

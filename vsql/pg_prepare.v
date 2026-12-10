@@ -5,14 +5,18 @@ pub fn (mut conn Connection) use_pg_ordering() {
 	conn.pg_sort_order = true
 }
 
+// use_pg_identifiers selects PostgreSQL identifier rules on this SQL session.
+pub fn (mut conn Connection) use_pg_identifiers() {
+	conn.pg_identifiers = true
+}
+
 fn pg_parameter_name(position int) string {
 	return '__polly_pg_${position}'
 }
 
 // prepare_pg parses a statement with PostgreSQL-style positional parameters.
 pub fn (mut conn Connection) prepare_pg(statement string) !(PreparedStmt, int) {
-	tokens, count := tokenize_sql(statement, true)!
-	return conn.prepare_tokens(tokens, statement)!, count
+	return conn.prepare_cached(statement, true, true)
 }
 
 pub fn pg_parameters(values []Value) map[string]Value {
@@ -120,6 +124,13 @@ pub enum PgTransactionCommand {
 	savepoint
 }
 
+pub fn (p PreparedStmt) pg_begin_tag() string {
+	if p.stmt is StartTransactionStatement {
+		return if p.stmt.start_keyword { 'START TRANSACTION' } else { 'BEGIN' }
+	}
+	return ''
+}
+
 pub fn (p PreparedStmt) pg_transaction_command() PgTransactionCommand {
 	return match p.stmt {
 		StartTransactionStatement { .begin }
@@ -146,7 +157,23 @@ pub fn (mut conn Connection) abort_pg_transaction() {
 struct PgTypeInference {
 mut:
 	unresolved map[string]bool
+	context_required map[string]bool
 	hints      map[string]Type
+}
+
+fn (conn &Connection) require_pg_parameter_context(name string) {
+	if mut inference := conn.pg_inference {
+		if name in inference.unresolved {
+			inference.context_required[name] = true
+		}
+	}
+}
+
+fn (conn &Connection) pg_parameter_unresolved(name string) bool {
+	if inference := conn.pg_inference {
+		return name in inference.unresolved
+	}
+	return false
 }
 
 fn (conn &Connection) hint_pg_parameter(name string, typ SQLType) ! {
@@ -188,7 +215,7 @@ pub fn (mut p PreparedStmt) infer_pg_parameter_wire_types(values []Value, missin
 		}
 	}
 	mut types := map[int]Type{}
-	if inference.unresolved.len == 0 {
+	if missing.len == 0 {
 		return types
 	}
 	p.c.pg_inference = inference
@@ -196,8 +223,19 @@ pub fn (mut p PreparedStmt) infer_pg_parameter_wire_types(values []Value, missin
 		p.c.pg_inference = none
 	}
 	params := pg_parameters(values)
-	if p.stmt is InsertStatement {
-		p.infer_pg_insert_types(p.stmt, p.combined_params(params))!
+	match p.stmt {
+		InsertStatement {
+			p.infer_pg_insert_types(p.stmt, p.combined_params(params))!
+		}
+		UpdateStatementSearched {
+			p.infer_pg_write_types(p.stmt.table_name, p.stmt.where, p.stmt.set,
+				p.combined_params(params))!
+		}
+		DeleteStatementSearched {
+			p.infer_pg_write_types(p.stmt.table_name, p.stmt.where, map[string]UpdateSource{},
+				p.combined_params(params))!
+		}
+		else {}
 	}
 	if p.stmt is BranchStatement {
 		for name in [p.stmt.source_commit.parameter, p.stmt.target_commit.parameter,
@@ -218,22 +256,61 @@ pub fn (mut p PreparedStmt) infer_pg_parameter_wire_types(values []Value, missin
 	p.describe_query(params)!
 	for i, unknown in missing {
 		if unknown {
-			if typ := inference.hints[pg_parameter_name(i + 1)] {
+			name := pg_parameter_name(i + 1)
+			if typ := inference.hints[name] {
 				types[i] = typ
+			} else if name in inference.context_required {
+				return error_with_code('could not determine data type of parameter $${i + 1}',
+					sqlstate_to_int('42P18'))
 			}
 		}
 	}
 	return types
 }
 
-fn (mut p PreparedStmt) infer_pg_insert_types(stmt InsertStatement, params map[string]Value) ! {
-	if stmt.values.len == 0 {
-		return
+fn (mut p PreparedStmt) infer_pg_write_types(target Identifier, predicate ?BooleanValueExpression, assignments map[string]UpdateSource, params map[string]Value) ! {
+	name := p.c.resolve_table_identifier(target, false)!
+	catalog := p.c.catalogs[name.catalog_name] or { return sqlstate_3d000(name.catalog_name) }
+	table := catalog.lookup_table(name)!
+	mut compiler := Compiler{
+		conn:   p.c
+		params: params
+		tables: {table.name.id(): table}
 	}
+	if condition := predicate {
+		compile_write_predicate(condition, 'WHERE', mut compiler)!
+	}
+	for column_name, expression in assignments {
+		column := p.c.pg_resolve_column(table, column_name)!
+		compile_write_assignment(column, expression, map[string]Value{}, mut compiler)!
+	}
+}
+
+fn (mut p PreparedStmt) infer_pg_insert_types(stmt InsertStatement, params map[string]Value) ! {
 	name := p.c.resolve_table_identifier(stmt.table_name, false)!
 	catalog := p.c.catalogs[name.catalog_name] or { return sqlstate_3d000(name.catalog_name) }
 	table := catalog.lookup_table(name)!
+	if conflict := stmt.conflict {
+		if conflict.do_update {
+			conflict.compile_update(table, map[string]Value{}, params, mut p.c)!
+		}
+	}
 	columns := if stmt.columns.len == 0 { table.columns.map(it.name) } else { stmt.columns }
+	if query := stmt.query {
+		mut plan := create_query_expression_plan(query, params, mut p.c, Correlation{})!
+		last := plan.operations.last()
+		if last is ExprOperation {
+			projections := last.compile_projections()!
+			if projections.len != columns.len {
+				return sqlstate_42601('INSERT query does not match target columns')
+			}
+			for i, projection in projections {
+				target := p.c.pg_resolve_column(table, columns[i].sub_entity_name)!
+				p.c.hint_pg_parameter_type(projection.expr.parameter_name, target.typ)!
+			}
+		}
+		return
+	}
 
 	for constructor in stmt.values {
 		values := insert_constructor_values(constructor)
@@ -244,7 +321,7 @@ fn (mut p PreparedStmt) infer_pg_insert_types(stmt InsertStatement, params map[s
 			if value is DefaultSpecification {
 				continue
 			}
-			target := table.column(columns[i].sub_entity_name)!
+		target := p.c.pg_resolve_column(table, columns[i].sub_entity_name)!
 			mut compiler := Compiler{ conn: p.c, params: params, null_type: target.typ }
 			compiled := value.compile(mut compiler)!
 			p.c.hint_pg_parameter(compiled.parameter_name, target.typ.typ)!

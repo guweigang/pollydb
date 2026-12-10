@@ -33,6 +33,7 @@ pub mut:
 	is_null bool
 	// untyped_parameter allows text wire values to use the type of a comparison operand.
 	untyped_parameter bool
+	pg_unknown_literal bool
 	// v packs the actual value. You need to use one of the methods to get the
 	// actual value safely.
 	v InternalValue
@@ -44,6 +45,7 @@ fn (e Value) compile(mut c Compiler) !CompileResult {
 			return e
 		}
 		typ:          e.typ
+		pg_unknown_text: if e.pg_unknown_literal { ?string(e.string_value()) } else { none }
 		contains_agg: false
 	}
 }

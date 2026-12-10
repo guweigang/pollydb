@@ -13,7 +13,8 @@ pub fn parse_pg_copy_table(statement string) !(PgCopyTable, bool) {
 	if !statement.to_lower().contains('copy') {
 		return PgCopyTable{}, false
 	}
-	mut tokens := tokenize(statement.trim_space())!
+	raw_tokens, _ := tokenize_sql(statement.trim_space(), false, true)!
+	mut tokens := pg_identifier_tokens(raw_tokens)!
 	if tokens.len == 0 || tokens[0].token != token_copy {
 		return PgCopyTable{}, false
 	}
@@ -102,7 +103,7 @@ pub fn (mut conn Connection) prepare_pg_copy_insert(spec PgCopyTable) !(Prepared
 		columns = table.columns.clone()
 	} else {
 		for column in spec.columns {
-			columns << table.column(column.sub_entity_name)!
+			columns << conn.pg_resolve_column(table, column.sub_entity_name)!
 		}
 	}
 	mut placeholders := []string{cap: columns.len}
@@ -131,7 +132,7 @@ fn pg_copy_identifier(token Token) !string {
 }
 
 fn pg_copy_quote(name string) string {
-	return '"${name.replace('"', '""')}"'
+	return '"${pg_identifier_label(name).replace('"', '""')}"'
 }
 
 fn (spec PgCopyTable) table_sql() string {

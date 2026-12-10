@@ -189,9 +189,13 @@ fn test_sql_branch_lifecycle_from_one_session() ! {
 	defer { conn.close() }
 	base := sql_branch_head(mut conn, 'main')!
 	conn.query("INSERT INTO items VALUES (2, 'main')")!
+	query := 'SELECT id FROM items ORDER BY id'
+	mut main_rows := conn.query(query)!
+	assert (main_rows.next() or { return error('missing first main row') }).get_int('ID')! == 1
+	assert (main_rows.next() or { return error('missing second main row') }).get_int('ID')! == 2
 	conn.query("CREATE BRANCH review FROM COMMIT '${base}'")!
 	conn.query('SWITCH BRANCH review')!
-	mut rows := conn.query('SELECT id FROM items ORDER BY id')!
+	mut rows := conn.query(query)!
 	assert (rows.next() or { return error('missing historical row') }).get_int('ID')! == 1
 	assert rows.next() == none
 

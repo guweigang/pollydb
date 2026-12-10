@@ -72,13 +72,27 @@ pub fn PersistentEngine.open_with_provider_profiled(provider LocalDatabaseBacken
 }
 
 fn open_persistent_engine_locked(provider LocalDatabaseBackendProvider) !PersistentEngineOpenResult {
+	return open_persistent_engine_locked_with_journal(provider, false)
+}
+
+fn open_persistent_engine_locked_with_journal(provider LocalDatabaseBackendProvider, keep_journal bool) !PersistentEngineOpenResult {
 	mut total_sw := time.new_stopwatch()
-	repository_result := open_default_repository_profiled_locked(provider.root_dir,
-		provider.default_branch())!
+	repository_result := if keep_journal {
+		open_repository_with_journal_locked(provider.root_dir, provider.default_branch())!
+	} else {
+		open_default_repository_profiled_locked(provider.root_dir, provider.default_branch())!
+	}
+	mut repository := repository_result.repository
+	if keep_journal {
+		// A replay can leave the on-disk indexes stale. The journal overlay only
+		// touches pending maps, so these snapshots can serve subsequent opens.
+		repository.node_store.chunks.refresh_index_snapshot() or {}
+		repository.commit_store.chunks.refresh_index_snapshot() or {}
+	}
 	return PersistentEngineOpenResult{
 		engine:  PersistentEngine{
 			root_dir:   provider.root_dir
-			repository: repository_result.repository
+			repository: repository
 		}
 		timings: PersistentEngineOpenTimings{
 			repository: repository_result.timings

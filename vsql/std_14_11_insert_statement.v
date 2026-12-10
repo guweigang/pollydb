@@ -87,12 +87,13 @@ fn insert_query_changes(query QueryExpression, table Table, columns []Identifier
 	mut targets := []Column{cap: columns.len}
 	mut names := map[string]bool{}
 	for column in columns {
-		name := column.sub_entity_name
+		target := conn.pg_resolve_column(table, column.sub_entity_name)!
+		name := target.name.sub_entity_name
 		if name in names {
 			return sqlstate_42601('duplicate INSERT column ${name}')
 		}
 		names[name] = true
-		targets << table.column(name)!
+		targets << target
 	}
 
 	source_columns := plan.columns()
@@ -149,11 +150,11 @@ fn build_insert_row(table Table, columns []Identifier, constructor ContextuallyT
 	mut row := map[string]Value{}
 
 	for i, column in columns {
-		column_name := column.sub_entity_name
+		table_column := conn.pg_resolve_column(table, column.sub_entity_name)!
+		column_name := table_column.name.sub_entity_name
 		if column_name in row {
 			return sqlstate_42601('duplicate INSERT column ${column_name}')
 		}
-		table_column := table.column(column_name)!
 
 		mut c := Compiler{
 			conn:          conn

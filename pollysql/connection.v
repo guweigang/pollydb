@@ -2,14 +2,10 @@ module pollysql
 
 import encoding.hex
 import os
-import os.filelock
 import crypto.rand
 import storage
-import sync
 import time
 import vsql
-
-const sql_io_mutex = sync.new_mutex()
 
 @[heap]
 struct PollyBackend {
@@ -99,7 +95,7 @@ fn open_repository_backend(root_dir string, default_branch string, branch string
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	mut db := storage.open_database(backend.root_dir, default_branch)!
 	defer {
@@ -109,28 +105,8 @@ fn open_repository_backend(root_dir string, default_branch string, branch string
 	return backend
 }
 
-fn (backend PollyBackend) acquire_storage() !filelock.FileLock {
-	mut mutex := sql_io_mutex
-	mutex.@lock()
-	return backend.lock_file() or {
-		mutex.unlock()
-		return err
-	}
-}
-
-fn (backend PollyBackend) lock_file() !filelock.FileLock {
-	path := os.join_path(backend.root_dir, '.pollydb', 'sql.lock')
-	mut lock_file := os.open_append(path)!
-	lock_file.close()
-	mut guard := filelock.new_file(path, filelock.LockOptions{ mode: .exclusive })
-	guard.acquire()!
-	return guard
-}
-
-fn release_storage(mut guard filelock.FileLock) {
-	guard.release()
-	mut mutex := sql_io_mutex
-	mutex.unlock()
+fn (backend PollyBackend) acquire_storage() !storage.RepositoryIoGuard {
+	return storage.acquire_repository_sql_io(backend.root_dir)
 }
 
 fn (mut backend PollyBackend) begin() ! {
@@ -172,12 +148,32 @@ fn (mut backend PollyBackend) refresh_s3_snapshot() ! {
 fn (mut backend PollyBackend) begin_repository_access(read_only bool) ! {
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	backend.db = storage.open_database(backend.root_dir, backend.default_branch)!
 	backend.active = true
 	backend.read_only = read_only
 	backend.open_session()!
+}
+
+// Catalog queries read durable metadata without replaying the checkpoint
+// journal or creating a writable working set for a local repository.
+fn (mut backend PollyBackend) begin_catalog_snapshot() ! {
+	if backend.local != none {
+		return backend.begin_read()
+	}
+	backend.refresh_s3_snapshot()!
+	backend.db = if backend.s3_repository != none {
+		storage.PersistentDatabase.open_published(backend.root_dir, backend.default_branch)!
+	} else {
+		storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir, backend.default_branch)!
+	}
+	backend.active = true
+	backend.read_only = true
+	backend.open_session() or {
+		backend.rollback()
+		return err
+	}
 }
 
 fn (mut backend PollyBackend) open_session() ! {
@@ -212,6 +208,11 @@ fn (mut backend PollyBackend) rollback() {
 		backend.s3_checkout = ''
 		backend.root_dir = backend.s3_cache_root
 	}
+}
+
+fn (backend PollyBackend) pg_implicit_transaction_unchanged() bool {
+	return backend.branch_change == none && backend.commit_message == none && !backend.sequence_used
+		&& !backend.tx.has_changes()
 }
 
 fn (mut backend PollyBackend) commit() ! {
@@ -257,7 +258,7 @@ fn s3_sql_error(err IError) IError {
 fn (mut backend PollyBackend) commit_repository() ! {
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	mut current := storage.open_database(backend.root_dir, backend.default_branch)!
 	defer {
@@ -279,7 +280,7 @@ fn (backend PollyBackend) tables() ![]vsql.Table {
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	mut db := storage.open_database(backend.root_dir, backend.default_branch)!
 	defer {
@@ -301,7 +302,7 @@ fn (backend PollyBackend) schema_names() ![]string {
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	mut db := storage.open_database(backend.root_dir, backend.default_branch)!
 	defer {

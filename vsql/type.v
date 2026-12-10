@@ -5,6 +5,8 @@ module vsql
 import strconv
 
 const max_fixed_point_scale = i16(32766)
+const pg_oid_type = Type{typ: .is_bigint, pg_oid: 26}
+const pg_text_type = Type{typ: .is_varchar, pg_oid: 25}
 
 // Represents a fully-qualified SQL type.
 pub struct Type {
@@ -179,6 +181,8 @@ fn new_type(name string, size int, scale i16) Type {
 	name_without_size := name.split('(')[0]
 
 	return match name_without_size {
+		'OID' { pg_oid_type }
+		'TEXT' { pg_text_type }
 		'BIGINT' {
 			Type{typ: .is_bigint, size: size, scale: scale, not_null: false}
 		}
@@ -233,6 +237,9 @@ fn new_type(name string, size int, scale i16) Type {
 
 // The SQL representation, such as ``TIME(3) WITHOUT TIME ZONE``.
 fn (t Type) str() string {
+	if t.pg_oid == 26 {
+		return 'OID'
+	}
 	mut s := match t.typ {
 		.is_bigint {
 			'BIGINT'

@@ -13,7 +13,7 @@ mut:
 
 fn (mut conn Connection) require_pg_snapshot_transaction() ! {
 	conn.require_idle_cursor()!
-	if conn.pg_transaction_status() != `T` || !conn.pg_read_only {
+	if conn.pg_transaction_status() != `T` || !conn.pg_shared_snapshot {
 		return error_with_code('shared snapshots require an active repeatable-read, read-only transaction',
 			sqlstate_to_int('25001'))
 	}

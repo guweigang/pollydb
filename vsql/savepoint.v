@@ -44,10 +44,15 @@ fn parse_savepoint_statement(tokens []Token) !SavepointStatement {
 	if action != .create && index < tokens.len && tokens[index].token == token_savepoint {
 		index++
 	}
-	if index + 1 != tokens.len || tokens[index].token != token_literal_identifier {
+	if index + 1 != tokens.len {
 		return sqlstate_42601('expected a savepoint name')
 	}
-	name := new_column_identifier((tokens[index].sym.v as IdentifierChain).identifier)!
+	token := tokens[index]
+	if token.token != token_literal_identifier && (!(token.sym.v is string)
+		|| is_reserved_word(token.sym.v as string)) {
+		return sqlstate_42601('expected a savepoint name')
+	}
+	name := new_column_identifier(pg_copy_identifier(token)!)!
 	return SavepointStatement{ action: action, name: name.sub_entity_name }
 }
 

@@ -55,8 +55,9 @@ fn (stmt UpdateStatementSearched) execute(mut conn Connection, params map[string
 		row2.id = row.id
 		row2.tid = row.tid
 
-		for column_name, v in stmt.set {
-			table_column := table.column(column_name)!
+		for requested, v in stmt.set {
+			table_column := conn.pg_resolve_column(table, requested)!
+			column_name := table_column.name.sub_entity_name
 			c.context = Identifier{
 				catalog_name: table_column.name.catalog_name
 				schema_name:  table_column.name.schema_name
@@ -86,18 +87,20 @@ fn (stmt UpdateStatementSearched) execute(mut conn Connection, params map[string
 			// TODO(elliotchance): This has the side effect that NULL being
 			//  replaced with NULL is true, which is unnecessary, even if the
 			//  logic is a bit murky.
-			column_id := '${table_name.id()}.${column_name}'
+			column_id := table_column.name.id()
 			value := cast(mut conn, 'for column ${column_name}', raw_value, table_column.typ)!
-			cmp := compare(row.data[column_id], raw_value)!
+			cmp := compare(row.data[column_id], value)!
 			if cmp != .is_equal {
 				did_modify = true
 				row2.data[column_id] = value
 			}
 		}
 
+		if did_modify || conn.pg_identifiers {
+			modify_count++
+		}
 		if did_modify {
 			// To be able to write the row back we need to clean the column names.
-			modify_count++
 			if catalog.backend != none {
 				changes << RowChange{.update, row2.backend_row(table, true)}
 			} else {
@@ -118,8 +121,9 @@ fn (stmt UpdateStatementSearched) execute(mut conn Connection, params map[string
 	// comes at the cost of evaulating the row when we might not need to.
 	if rows.len == 0 {
 		empty_row := new_empty_row(table.columns, '')
-		for column_name, v in stmt.set {
-			table_column := table.column(column_name)!
+		for requested, v in stmt.set {
+			table_column := conn.pg_resolve_column(table, requested)!
+			column_name := table_column.name.sub_entity_name
 			match v {
 				ValueExpression {
 					raw_value := v.compile(mut c)!.run(mut conn, empty_row, params)!

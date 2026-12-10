@@ -26,6 +26,7 @@ pub:
 	check_expression   string
 	check_aliases      []string
 	check_table        vsql.Identifier
+	pg_identifiers     bool
 }
 
 pub fn (constraint SQLConstraint) is_unique() bool {
@@ -297,7 +298,7 @@ fn constraint_keys(view TableView, table TableDef, columns []ColumnDef, unique_c
 	return keys
 }
 
-fn (mut repository PersistentRepository) validate_sql_constraint_publication(branch string, commit_cid string, current Repository, old_catalog []u8, updated_catalog []u8) ! {
+fn (mut repository PersistentRepository) validate_sql_constraint_publication(branch string, commit_cid string, current Repository, old_catalog []u8, updated_catalog []u8, row_writes []TypedWriteOp) ! {
 	catalog := if updated_catalog.len > 0 { updated_catalog } else { old_catalog }
 	if !catalog.bytestr().contains(sql_constraints_extension) {
 		return
@@ -305,6 +306,9 @@ fn (mut repository PersistentRepository) validate_sql_constraint_publication(bra
 	specs, _, _, metadata := catalog_from_data(catalog)!
 	constraints := metadata.sql_table_constraints
 	if constraints.len == 0 {
+		return
+	}
+	if row_writes.len > 0 && repository.validate_child_row_writes(commit_cid, row_writes, specs, constraints)! {
 		return
 	}
 	repository.validate_sql_constraint_commit(commit_cid, specs, constraints)!
@@ -327,6 +331,66 @@ fn (mut repository PersistentRepository) validate_sql_constraint_publication(bra
 		}
 		repository.validate_sql_constraint_commit(head, specs, constraints)!
 	}
+}
+
+// A checked catalog and branch head guarantee that unchanged rows remain
+// valid. This path only accepts puts to one table with outgoing foreign keys.
+fn (mut repository PersistentRepository) validate_child_row_writes(commit_cid string, writes []TypedWriteOp, specs map[string]TypedTableSpec, constraints map[string][]SQLConstraint) !bool {
+	owner := writes[0].table_name
+	if writes.any(it.delete || it.table_name != owner) {
+		return false
+	}
+	outgoing := constraints[owner] or { return false }
+	if outgoing.any(it.referenced_table == '' || it.check_expression != '') {
+		return false
+	}
+	for _, definitions in constraints {
+		if definitions.any(it.referenced_table == owner) {
+			return false
+		}
+	}
+	commit := repository.commit_store.get(commit_cid)!
+	table := specs[owner]!.table
+	row_root := typed_index_reader_row_root_cid(commit, table.storage_name(), commit.root_cid)
+	codec := TypedRowCodec.new(table)
+	mut rows := []TypedRowData{cap: writes.len}
+	for write in writes {
+		item := Tree.lookup_in_byte_store(row_root, encode_table_row_key(table.storage_name(),
+			write.primary_key), mut repository.node_store)!
+		rows << codec.decode(item.value)!
+	}
+	for constraint in outgoing {
+		columns := constraint_columns(table, constraint.columns)!
+		parent := specs[constraint.referenced_table]!.table
+		parent_keys := repository.child_write_parent_keys(commit, parent, constraint)!
+		for row in rows {
+			key, applies := sql_constraint_key(row, columns)!
+			if applies && key !in parent_keys {
+				return sql_constraint_error('23503', 'foreign key ${constraint.name} on ${table.name} has no matching row in ${parent.name}')
+			}
+		}
+	}
+	return true
+}
+
+fn (mut repository PersistentRepository) child_write_parent_keys(commit Commit, parent TableDef, constraint SQLConstraint) !map[string]bool {
+	root := typed_index_reader_row_root_cid(commit, parent.storage_name(), commit.root_cid)
+	columns := constraint_columns(parent, constraint.referenced_columns)!
+	codec := TypedRowCodec.new(parent)
+	mut cursor := ByteStorePrefixCursor.new(root, database_table_row_prefix(parent.storage_name()), 0,
+		mut repository.node_store)!
+	mut keys := map[string]bool{}
+	for {
+		item, found := cursor.next(mut repository.node_store)!
+		if !found {
+			break
+		}
+		parent_key, present := sql_constraint_key(codec.decode(item.value)!, columns)!
+		if present {
+			keys[parent_key] = true
+		}
+	}
+	return keys
 }
 
 fn sql_constraints_added(previous map[string][]SQLConstraint, next map[string][]SQLConstraint) bool {

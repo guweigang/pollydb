@@ -9,19 +9,21 @@ import time
 struct DropSchemaStatement {
 	schema_name Identifier
 	behavior    string // CASCADE or RESTRICT
+	if_exists bool
 }
 
 fn (stmt DropSchemaStatement) execute(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
 	t := start_timer()
 
 	mut catalog := conn.catalog()
-	schema_name := stmt.schema_name.schema_name
 	if catalog.backend != none {
 		conn.resolve_catalog_identifier(stmt.schema_name)!
 	}
-
-	if !catalog.has_schema(schema_name)! {
-		return sqlstate_3f000(schema_name) // schema does not exist
+	schema_name := conn.resolve_existing_schema(catalog, stmt.schema_name.schema_name) or {
+		if stmt.if_exists && err.code() == sqlstate_to_int('3F000') {
+			return new_result_msg('DROP SCHEMA 0', elapsed_parse, t.elapsed())
+		}
+		return err
 	}
 
 	if mut backend := catalog.backend {

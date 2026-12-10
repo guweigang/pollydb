@@ -1,5 +1,7 @@
 module vsql
 
+import time
+
 pub enum SqlAccessLevel {
 	reader
 	writer
@@ -22,7 +24,8 @@ pub:
 }
 
 pub type SqlAccessHandler = fn (SqlAccess) !
-pub type SqlAccessResultHandler = fn (SqlAccess, bool)
+pub type SqlAccessResultHandler = fn (SqlAccess, bool) !
+pub type SqlAccessBatchResultHandler = fn ([]SqlAccessOutcome) !
 pub type SqlPeerAccessHandler = fn (string, SqlAccess) !
 pub type SqlCurrentBranch = fn () string
 
@@ -34,10 +37,61 @@ pub fn (mut conn Connection) set_access_result_handler(handler SqlAccessResultHa
 	conn.access_result_handler = handler
 }
 
-fn (conn &Connection) report_access_result(requirement SqlAccess, allowed bool) {
+pub struct SqlAccessOutcome {
+pub:
+	access    SqlAccess
+	allowed   bool
+	timestamp i64
+}
+
+@[heap]
+struct SqlAccessAuditBatch {
+mut:
+	outcomes []SqlAccessOutcome
+}
+
+pub fn (mut conn Connection) set_access_batch_result_handler(handler SqlAccessBatchResultHandler) {
+	conn.access_batch_result_handler = handler
+}
+
+// A catalog batch buffers audit outcomes. Authorization itself still runs for
+// each statement using the active branch and the latest permission snapshot.
+pub fn (mut conn Connection) pg_begin_catalog_audit() {
+	if conn.access_batch_result_handler != none {
+		conn.access_audit_batch = &SqlAccessAuditBatch{}
+	}
+}
+
+// Complete persistence before any part of the reply can be returned.
+pub fn (mut conn Connection) pg_finish_catalog_audit() ! {
+	if batch := conn.access_audit_batch {
+		conn.access_audit_batch = none
+		if handler := conn.access_batch_result_handler {
+			if batch.outcomes.len > 0 {
+				handler(batch.outcomes) or {
+					conn.abort_pg_transaction()
+					return err
+				}
+			}
+		}
+	}
+}
+
+fn (conn &Connection) report_access_result(requirement SqlAccess, allowed bool) ! {
+	if handler := conn.access_batch_result_handler {
+		branch := if requirement.branch == '' { conn.active_branch() } else { requirement.branch }
+		outcome := SqlAccessOutcome{SqlAccess{ ...requirement, branch: branch }, allowed, time.utc().unix_nano()}
+		if group := conn.access_audit_batch {
+			mut batch := group
+			batch.outcomes << outcome
+		} else {
+			handler([outcome])!
+		}
+		return
+	}
 	if handler := conn.access_result_handler {
 		branch := if requirement.branch == '' { conn.active_branch() } else { requirement.branch }
-		handler(SqlAccess{ ...requirement, branch: branch }, allowed)
+		handler(SqlAccess{ ...requirement, branch: branch }, allowed)!
 	}
 }
 
@@ -64,12 +118,18 @@ pub fn (conn &Connection) active_branch() string {
 }
 
 pub fn (conn &Connection) authorize_access(requirement SqlAccess) ! {
-	if conn.pg_read_only && requirement.head == .direct {
+	if conn.pg_read_only && requirement.head != .observe {
 		return error_with_code('cannot write in a read-only transaction', sqlstate_to_int('25006'))
 	}
 	if handler := conn.access_handler {
 		branch := if requirement.branch == '' { conn.active_branch() } else { requirement.branch }
-		handler(SqlAccess{ ...requirement, branch: branch })!
+		access := SqlAccess{ ...requirement, branch: branch }
+		handler(access) or {
+			if conn.access_batch_result_handler != none {
+				conn.report_access_result(access, false)!
+			}
+			return err
+		}
 	}
 }
 

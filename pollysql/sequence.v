@@ -52,7 +52,7 @@ fn (backend PollyBackend) sequences(schema string) ![]vsql.Sequence {
 	} else {
 		mut guard := backend.acquire_storage()!
 		defer {
-			release_storage(mut guard)
+			guard.release()
 		}
 		mut db := storage.open_database(backend.root_dir, backend.default_branch)!
 		defer {

@@ -186,11 +186,12 @@ fn create_select_plan_without_join(condition ?BooleanValueExpression, from_claus
 					params, mut conn, allow_virtual)!
 				return aliased_query_plan(bare.plan, from_clause.correlation, condition, params, mut conn)
 			}
-			table_name := conn.resolve_schema_identifier(name)!
-			table_name_id := table_name.storage_id()
-			mut catalog := conn.catalogs[table_name.catalog_name] or {
-				return error('unknown catalog: ${table_name.catalog_name}')
+			resolved := conn.resolve_schema_identifier(name)!
+			mut catalog := conn.catalogs[resolved.catalog_name] or {
+				return error('unknown catalog: ${resolved.catalog_name}')
 			}
+			table_name := conn.pg_catalog_relation_name(catalog, resolved)!
+			table_name_id := table_name.storage_id()
 
 			source := if allow_virtual {
 				catalog.virtual_table(table_name_id, conn.builtin_view_scope)

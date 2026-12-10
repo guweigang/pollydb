@@ -37,10 +37,10 @@ fn (e Identifier) resolve_identifiers(conn &Connection, tables map[string]Table)
 	// If the table name is not provided we need to find it.
 	if e.entity_name == '' {
 		for _, table in tables {
-			if (table.column(e.sub_entity_name) or { Column{} }).name.sub_entity_name == e.sub_entity_name {
+			if column := conn.pg_resolve_column(table, e.sub_entity_name) {
 				return Identifier{
 					...table.name
-					sub_entity_name: e.sub_entity_name
+					sub_entity_name: column.name.sub_entity_name
 				}
 			}
 		}
@@ -48,6 +48,16 @@ fn (e Identifier) resolve_identifiers(conn &Connection, tables map[string]Table)
 
 	// TODO(elliotchance): Need tests for table qualifier not existing.
 	return conn.resolve_identifier(e)
+}
+
+fn (conn &Connection) pg_resolve_column(table Table, name string) !Column {
+	return table.column(name) or {
+		previous := conn.pg_previous_identifier(name)
+		if previous != name {
+			return table.column(previous)
+		}
+		return err
+	}
 }
 
 // new_table_identifier is the correct way to create a new Identifier that
@@ -241,9 +251,9 @@ fn requote_identifier(s string) string {
 
 fn (e Identifier) compile(mut c Compiler) !CompileResult {
 	if c.check_expression {
-		column := e.scoped_column(c.tables)!
+		column := e.scoped_column(c.tables, c.conn)!
 		c.check_columns[column.name.sub_entity_name] = true
-		return e.compile_scoped_column(c.tables)
+		return e.compile_scoped_column(c.tables, c.conn)
 	}
 	// There are lots of ways to reoslve an identifer...
 	//
@@ -266,12 +276,12 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 			}
 			return e.compile_scoped_column({
 				c.unqualified_table: table
-			})
+			}, c.conn)
 		}
-		return e.compile_scoped_column(c.tables) or {
+		return e.compile_scoped_column(c.tables, c.conn) or {
 			if err.code() == sqlstate_to_int('42703') && !e.qualifies_local_table(c.tables) {
 				if scope := c.conn.scalar_scope {
-					return scope.compile_column(e)
+					return scope.compile_column(e, c.conn)
 				}
 			}
 			return err
@@ -280,11 +290,11 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 
 	// 2. A qualified field in a subquery table.
 	if table := c.tables[e.entity_name] {
-		column := table.column(e.sub_entity_name) or { Column{} }
-		if column.name.sub_entity_name == e.sub_entity_name {
+		if column := c.conn.pg_resolve_column(table, e.sub_entity_name) {
+			key := Identifier{ ...e, sub_entity_name: column.name.sub_entity_name }
 			return CompileResult{
-				run:          fn [e] (mut conn Connection, data Row, params map[string]Value) !Value {
-					return data.data[e.id()] or { return sqlstate_42601('unknown column: ${e}') }
+				run:          fn [key] (mut conn Connection, data Row, params map[string]Value) !Value {
+					return data.data[key.id()] or { return sqlstate_42601('unknown column: ${key}') }
 				}
 				typ:          column.typ
 				contains_agg: false
@@ -318,8 +328,8 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 	for table in catalog_tables {
 		if table.name.schema_name == ident.schema_name
 			&& table.name.entity_name == ident.entity_name {
-			column := table.column(ident.sub_entity_name) or { Column{} }
-			if column.name.sub_entity_name == ident.sub_entity_name {
+			if column := c.conn.pg_resolve_column(table, ident.sub_entity_name) {
+				ident = Identifier{ ...ident, sub_entity_name: column.name.sub_entity_name }
 				return CompileResult{
 					run:          fn [ident] (mut conn Connection, data Row, params map[string]Value) !Value {
 						return data.data[ident.id()] or {
@@ -336,8 +346,7 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 	// 3. An bare field in a subquery tables.
 	ident = c.conn.resolve_identifier(e)
 	for _, table in c.tables {
-		column := table.column(e.sub_entity_name) or { Column{} }
-		if column.name.sub_entity_name == e.sub_entity_name {
+		if column := c.conn.pg_resolve_column(table, e.sub_entity_name) {
 			ident = column.name
 
 			return CompileResult{
@@ -357,8 +366,8 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 		for table in catalog_tables {
 			if table.name.schema_name == ident.schema_name
 				&& table.name.entity_name == ident.entity_name {
-				column := table.column(ident.sub_entity_name) or { Column{} }
-				if column.name.sub_entity_name == ident.sub_entity_name {
+				if column := c.conn.pg_resolve_column(table, ident.sub_entity_name) {
+					ident = Identifier{ ...ident, sub_entity_name: column.name.sub_entity_name }
 					return CompileResult{
 						run:          fn [ident] (mut conn Connection, data Row, params map[string]Value) !Value {
 							return data.data[ident.id()] or {
@@ -378,8 +387,7 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 	// TODO(elliotchance): Check for ambiguous field name.
 	for table in catalog_tables {
 		if table.name.schema_name == ident.schema_name {
-			column := table.column(ident.sub_entity_name) or { Column{} }
-			if column.name.sub_entity_name == ident.sub_entity_name {
+			if column := c.conn.pg_resolve_column(table, ident.sub_entity_name) {
 				ident = column.name
 
 				return CompileResult{
@@ -395,7 +403,11 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 		}
 	}
 
-	return sqlstate_42601('unknown column: ${ident}')
+	return if c.conn.pg_identifiers {
+		sqlstate_42703(ident.str())
+	} else {
+		sqlstate_42601('unknown column: ${ident}')
+	}
 }
 
 fn (identifier Identifier) qualifies_local_table(tables map[string]Table) bool {
@@ -413,8 +425,8 @@ fn (identifier Identifier) qualifies_local_table(tables map[string]Table) bool {
 	return false
 }
 
-fn (identifier Identifier) compile_scoped_column(tables map[string]Table) !CompileResult {
-	column := identifier.scoped_column(tables)!
+fn (identifier Identifier) compile_scoped_column(tables map[string]Table, conn &Connection) !CompileResult {
+	column := identifier.scoped_column(tables, conn)!
 	key := column.name.id()
 	return CompileResult{
 		run:          fn [key] (mut conn Connection, data Row, params map[string]Value) !Value {
@@ -425,7 +437,7 @@ fn (identifier Identifier) compile_scoped_column(tables map[string]Table) !Compi
 	}
 }
 
-fn (identifier Identifier) scoped_column(tables map[string]Table) !Column {
+fn (identifier Identifier) scoped_column(tables map[string]Table, conn &Connection) !Column {
 	mut found := ?Column(none)
 	for _, table in tables {
 		name := table.name
@@ -439,7 +451,7 @@ fn (identifier Identifier) scoped_column(tables map[string]Table) !Column {
 			&& identifier.entity_name != name.id() {
 			continue
 		}
-		column := table.column(identifier.sub_entity_name) or { continue }
+		column := conn.pg_resolve_column(table, identifier.sub_entity_name) or { continue }
 		if found != none {
 			return error_with_code('ambiguous column: ${identifier}', sqlstate_to_int('42702'))
 		}

@@ -21,6 +21,7 @@ struct SQLHistoricalCast {
 	qualifier    vsql.Identifier
 	clock_unix   i64
 	clock_offset i16
+	pg_identifiers bool
 }
 
 fn (conversion SQLHistoricalCast) compile_expression() !vsql.RowProgram {
@@ -32,7 +33,7 @@ fn (conversion SQLHistoricalCast) compile_expression() !vsql.RowProgram {
 	return vsql.compile_row_expression(conversion.expression, vsql.Table{
 		name:    conversion.qualifier
 		columns: columns
-	})
+	}, conversion.pg_identifiers)
 }
 
 fn (codec TypedRowCodec) sql_historical_value(slot int, column ColumnDef, fallback []u8, fields []SQLHistoricalField) !ColumnValue {
@@ -103,7 +104,7 @@ fn sql_cast_column_default(old ColumnDef, target ColumnDef, clock time.Time, off
 	return target.with_sql_default(old.sql_default)
 }
 
-pub fn (mut session TransactionSession) stage_sql_set_type(database PersistentDatabase, name string, column ColumnDef, aliases []string, qualifier vsql.Identifier, expression string, clock time.Time, offset i16) ! {
+pub fn (mut session TransactionSession) stage_sql_set_type(database PersistentDatabase, name string, column ColumnDef, aliases []string, qualifier vsql.Identifier, expression string, clock time.Time, offset i16, pg_identifiers bool) ! {
 	spec := session.table_spec(name)!
 	old := spec.table.column(column.name)!
 	session.validate_view_table_drop(name)!
@@ -145,6 +146,7 @@ pub fn (mut session TransactionSession) stage_sql_set_type(database PersistentDa
 		qualifier:    qualifier
 		clock_unix:   clock.local_unix()
 		clock_offset: offset
+		pg_identifiers: pg_identifiers
 	}
 	if expression == '' {
 		casts[(slots.len - 1).str()] = change

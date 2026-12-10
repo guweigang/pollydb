@@ -47,6 +47,25 @@ fn (e CaseExpression) compile(mut c Compiler) !CompileResult {
 		}
 		CaseExpressionCoalesce {
 			compiled_exprs := e.exprs.map(it.compile(mut c)!)
+			if c.conn.pg_identifiers && compiled_exprs.all(it.typ.typ.is_number()) {
+				mut target := compiled_exprs[0].typ
+				for arg in compiled_exprs[1..] {
+					target = set_column_type(.union_rows, target, arg.typ, false, false)!
+				}
+				return CompileResult{
+					run: fn [compiled_exprs, target] (mut conn Connection, data Row, params map[string]Value) !Value {
+						for arg in compiled_exprs {
+							value := arg.run(mut conn, data, params)!
+							if !value.is_null {
+								return cast(mut conn, 'COALESCE', value, target)
+							}
+						}
+						return new_null_value(target.typ)
+					}
+					typ: target
+					contains_agg: compiled_exprs.any(it.contains_agg)
+				}
+			}
 
 			mut contains_agg := false
 			for _, compiled_expr in compiled_exprs {

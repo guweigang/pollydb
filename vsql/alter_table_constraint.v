@@ -24,7 +24,10 @@ fn (stmt AlterTableConstraintStatement) execute(mut conn Connection, elapsed_par
 					referenced_table: conn.resolve_schema_identifier(constraint.referenced_table)!
 				}
 			}
-			backend.alter_table_add_constraint(table, definition)!
+			backend.alter_table_add_constraint(table, TableConstraint{
+				...definition
+				pg_identifiers: conn.pg_identifiers
+			})!
 		} else {
 			backend.alter_table_drop_constraint(table, stmt.drop, stmt.cascade)!
 		}

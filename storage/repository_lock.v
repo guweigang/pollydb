@@ -4,22 +4,86 @@ import os
 import os.filelock
 import sync
 
-// POSIX file locks are process-scoped. The mutex also serializes publishers
-// using separate handles inside the same process.
-const repository_io_mutex = sync.new_mutex()
+@[heap]
+struct RepositoryLockEntry {
+	mutex &sync.Mutex = sync.new_mutex()
+mut:
+	users int
+}
 
-fn acquire_repository_io(root_dir string) !filelock.FileLock {
-	mut mutex := repository_io_mutex
+@[heap]
+struct RepositoryLocks {
+	mutex &sync.Mutex = sync.new_mutex()
+mut:
+	entries map[string]&RepositoryLockEntry
+}
+
+const repository_locks = &RepositoryLocks{}
+
+// RepositoryIoGuard keeps the process-local mutex and interprocess file lock
+// together. POSIX record locks alone cannot serialize threads in one process.
+pub struct RepositoryIoGuard {
+	path  string
+	entry &RepositoryLockEntry
+mut:
+	file filelock.FileLock
+}
+
+fn (mut locks RepositoryLocks) retain(path string) &RepositoryLockEntry {
+	mut mutex := locks.mutex
 	mutex.@lock()
-	return lock_repository_file(root_dir) or {
-		mutex.unlock()
-		return err
+	defer { mutex.unlock() }
+	mut entry := locks.entries[path] or {
+		new_entry := &RepositoryLockEntry{}
+		locks.entries[path] = new_entry
+		new_entry
+	}
+	entry.users++
+	return entry
+}
+
+fn (mut locks RepositoryLocks) forget(path string, mut entry RepositoryLockEntry) {
+	mut mutex := locks.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	entry.users--
+	if entry.users == 0 {
+		locks.entries.delete(path)
 	}
 }
 
-fn lock_repository_file(root_dir string) !filelock.FileLock {
-	path := os.join_path(repository_layout_dir(root_dir), 'repository.lock')
-	os.mkdir_all(os.dir(path))!
+fn repository_lock_path(root_dir string, name string) !string {
+	directory := repository_layout_dir(root_dir)
+	os.mkdir_all(directory)!
+	return os.real_path(os.join_path(os.real_path(directory), name))
+}
+
+fn acquire_repository_io(root_dir string) !RepositoryIoGuard {
+	return acquire_repository_lock(repository_lock_path(root_dir, 'repository.lock')!)
+}
+
+// acquire_repository_sql_io serializes the SQL operations that need both a
+// stable repository and SQL sidecars. It uses the existing sql.lock file.
+pub fn acquire_repository_sql_io(root_dir string) !RepositoryIoGuard {
+	return acquire_repository_lock(repository_lock_path(root_dir, 'sql.lock')!)
+}
+
+fn acquire_repository_lock(path string) !RepositoryIoGuard {
+	mut locks := repository_locks
+	mut entry := locks.retain(path)
+	mut mutex := entry.mutex
+	mutex.@lock()
+	guard := lock_repository_file(path) or {
+		mutex.unlock()
+		locks.forget(path, mut entry)
+		return err
+	}
+	return RepositoryIoGuard{ path: path, entry: entry, file: guard }
+}
+
+fn lock_repository_file(path string) !filelock.FileLock {
+	// Opening and closing this descriptor must happen under the path mutex:
+	// POSIX can drop a process's record lock when any descriptor is closed.
 	mut file := os.open_append(path)!
 	file.close()
 	mut guard := filelock.new_file(path, filelock.LockOptions{ mode: .exclusive })
@@ -27,8 +91,15 @@ fn lock_repository_file(root_dir string) !filelock.FileLock {
 	return guard
 }
 
-fn release_repository_io(mut guard filelock.FileLock) {
-	guard.release()
-	mut mutex := repository_io_mutex
+pub fn (mut guard RepositoryIoGuard) release() {
+	guard.file.release()
+	mut mutex := guard.entry.mutex
 	mutex.unlock()
+	mut locks := repository_locks
+	mut entry := guard.entry
+	locks.forget(guard.path, mut entry)
+}
+
+fn release_repository_io(mut guard RepositoryIoGuard) {
+	guard.release()
 }

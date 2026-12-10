@@ -17,6 +17,17 @@ comparison_predicate_part_2:
       $2.v as RowValueConstructorPredicand
     }
   }
+| null_safe_comp_op row_value_predicand {
+    $$.v = ComparisonPredicatePart2{$1.v as string, $2.v as RowValueConstructorPredicand}
+  }
+| null_safe_comp_op NULL {
+    literal := NonparenthesizedValueExpressionPrimary(ValueSpecification(new_null_value(.is_varchar)))
+    $$.v = ComparisonPredicatePart2{$1.v as string, RowValueConstructorPredicand(BooleanPredicand(literal))}
+  }
+
+null_safe_comp_op:
+  IS_DISTINCT_FROM { $$.v = "IS DISTINCT FROM" }
+| IS_NOT_DISTINCT_FROM { $$.v = "IS NOT DISTINCT FROM" }
 
 comp_op:
   equals_operator { $$.v = $1.v as string }

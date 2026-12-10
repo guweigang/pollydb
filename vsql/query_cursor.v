@@ -142,7 +142,7 @@ pub fn (mut conn Connection) query_script_each(script string, visitor fn (mut Qu
 	conn.require_idle_cursor()!
 	statements := conn.script_statements(script)!
 	for tokens in statements {
-		mut prepared := conn.prepare_tokens(tokens, script) or {
+		mut prepared := conn.prepare_tokens(tokens, script, conn.pg_identifiers) or {
 			conn.transaction_aborted()
 			return err
 		}

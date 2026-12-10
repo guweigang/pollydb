@@ -17,8 +17,21 @@ fn (e ComparisonPredicate) pstr(params map[string]Value) string {
 }
 
 fn (e ComparisonPredicate) compile(mut c Compiler) !CompileResult {
-	compiled_left := e.left.compile(mut c)!
-	compiled_right := e.right.compile(mut c)!
+	mut compiled_left := e.left.compile(mut c)!
+	mut compiled_right := e.right.compile(mut c)!
+	if !compiled_right.typ.uses_string() {
+		compiled_left = coerce_pg_comparison_literal(compiled_left, compiled_right.typ, mut c)!
+	}
+	if !compiled_left.typ.uses_string() {
+		compiled_right = coerce_pg_comparison_literal(compiled_right, compiled_left.typ, mut c)!
+	}
+	if c.conn.pg_identifiers
+		&& (compiled_left.parameter_name != '' || compiled_right.parameter_name != '')
+		&& !c.conn.pg_parameter_unresolved(compiled_left.parameter_name)
+		&& !c.conn.pg_parameter_unresolved(compiled_right.parameter_name)
+		&& compiled_left.typ.uses_string() != compiled_right.typ.uses_string() {
+		return sqlstate_42883('operator ${e.op} does not accept ${compiled_left.typ} and ${compiled_right.typ}')
+	}
 	if compiled_right.parameter_name == '' {
 		c.conn.hint_pg_parameter(compiled_left.parameter_name, compiled_right.typ.typ)!
 	}
@@ -36,6 +49,14 @@ fn (e ComparisonPredicate) compile(mut c Compiler) !CompileResult {
 			}
 			if right.untyped_parameter && !left.typ.uses_string() {
 				right = cast(mut conn, 'parameter', right, left.typ)!
+			}
+			if e.op in ['IS DISTINCT FROM', 'IS NOT DISTINCT FROM'] {
+				distinct := if left.is_null || right.is_null {
+					left.is_null != right.is_null
+				} else {
+					compare(left, right)! != .is_equal
+				}
+				return new_boolean_value(distinct == (e.op == 'IS DISTINCT FROM'))
 			}
 			if e.op in ['~', '!~'] {
 				if left.is_null || right.is_null {

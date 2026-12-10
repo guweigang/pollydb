@@ -33,7 +33,7 @@ mut:
 	alter_table_rename(table Table, name Identifier) !
 	alter_table_add_column(table Table, column Column, value ColumnDefault, now time.Time, offset i16) !
 	alter_table_set_default(table Table, column string, value ColumnDefault) !
-	alter_table_set_type(table Table, column Column, expression string, clock time.Time, offset i16) !
+	alter_table_set_type(table Table, column Column, expression string, clock time.Time, offset i16, pg_identifiers bool) !
 	alter_table_drop_column(table Table, column string, cascade bool) !
 	alter_table_rename_column(table Table, column string, name string) !
 	alter_table_set_nullable(table Table, column string, nullable bool) !
@@ -141,7 +141,8 @@ fn (catalog CatalogConnection) has_schema(name string) !bool {
 	return name in catalog.storage.schemas
 }
 
-fn (catalog CatalogConnection) catalog_tables() ![]Table {
+// catalog_tables returns the physical tables in the current storage snapshot.
+pub fn (catalog CatalogConnection) catalog_tables() ![]Table {
 	if backend := catalog.backend {
 		return backend.tables()
 	}
@@ -165,20 +166,23 @@ fn (mut p PreparedStmt) query_backend(params map[string]Value) !Result {
 		p.c.authorize_access(requirement)!
 	}
 	result := p.execute_backend(params) or {
-		p.c.report_access_result(requirement, false)
+		p.c.report_access_result(requirement, false)!
 		return err
 	}
-	p.c.report_access_result(requirement, true)
 	if !p.explain {
-		p.c.track_committed_writes(stmt)
+		if result.command_tag !in ['CREATE SCHEMA 0', 'DROP SCHEMA 0', 'CREATE TABLE 0',
+			'DROP TABLE 0', 'CREATE INDEX 0', 'DROP INDEX 0'] {
+			p.c.track_committed_writes(stmt)
+		}
 		if stmt is CommitStatement || stmt is RollbackStatement {
-			p.c.pg_read_only = false
+			p.c.pg_set_read_only(false)
 			p.c.pending_access.clear()
 		} else if requirement.level in [.writer, .admin] && p.c.pg_transaction_status() == `T`
 			&& requirement !in p.c.pending_access {
 			p.c.pending_access << requirement
 		}
 	}
+	p.c.report_access_result(requirement, true)!
 	return result
 }
 
@@ -248,8 +252,8 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				if catalog.backend_state == .active {
 					return sqlstate_25001()
 				}
-				p.c.pg_read_only = false
 				backend.begin()!
+				p.c.pg_set_read_only(stmt.read_only)
 				catalog.savepoints.clear()
 				catalog.backend_state = .active
 				return new_result_msg('START TRANSACTION', p.elapsed_parse, 0)

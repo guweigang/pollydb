@@ -1,8 +1,8 @@
 %%
 
 table_definition:
-  CREATE TABLE table_name table_contents_source {
-    $$.v = Stmt(TableDefinition{$3.v as Identifier, $4.v as []TableElement})
+  CREATE TABLE ddl_if_not_exists table_name table_contents_source {
+    $$.v = Stmt(TableDefinition{table_name: $4.v as Identifier, table_elements: $5.v as []TableElement, if_not_exists: $3.v as bool})
   }
 
 table_contents_source:

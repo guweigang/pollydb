@@ -2,7 +2,7 @@ module storage
 
 import vsql
 
-pub fn new_sql_check(table TableDef, name string, expression string, aliases []string, qualifier vsql.Identifier) !SQLConstraint {
+pub fn new_sql_check(table TableDef, name string, expression string, aliases []string, qualifier vsql.Identifier, pg_identifiers ...bool) !SQLConstraint {
 	columns := table.columns.map(it.name)
 	initial := SQLConstraint{
 		name:             name
@@ -10,6 +10,7 @@ pub fn new_sql_check(table TableDef, name string, expression string, aliases []s
 		check_expression: expression
 		check_aliases:    aliases
 		check_table:      qualifier
+		pg_identifiers:   pg_identifiers.len > 0 && pg_identifiers[0]
 	}
 	program := compile_sql_check(table, initial)!
 	references := program.column_names()
@@ -48,7 +49,7 @@ fn compile_sql_check(table TableDef, constraint SQLConstraint) !vsql.RowProgram 
 	return vsql.compile_check(constraint.check_expression, vsql.Table{
 		name:    constraint.check_table
 		columns: columns
-	})
+	}, constraint.pg_identifiers)
 }
 
 fn validate_sql_check_rows(view TableView, table TableDef, constraint SQLConstraint) ! {

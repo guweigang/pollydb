@@ -68,6 +68,17 @@ pub fn (conn CatalogConnection) view_names() []Identifier {
 	return []
 }
 
+// listed_builtin_views excludes aliases and private sources used by SQL compatibility.
+pub fn (conn CatalogConnection) listed_builtin_views() []Identifier {
+	return conn.builtin_views.values().filter(it.listed).map(it.name)
+}
+
+pub fn (conn CatalogConnection) visible_view_names() []Identifier {
+	mut names := conn.view_names()
+	names << conn.listed_builtin_views()
+	return names
+}
+
 // sequence_definitions reads the catalog without advancing or fetching counters.
 pub fn (mut conn CatalogConnection) sequence_definitions() ![]Sequence {
 	if backend := conn.backend {

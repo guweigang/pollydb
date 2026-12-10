@@ -25,6 +25,9 @@ type CastFunc = fn (conn &Connection, v Value, to Type) !Value
 // explicit cast follows the rules outlined in Subclause 9.2,
 // "Store assignment", in ISO/IEC 9075-2.
 fn cast(mut conn Connection, msg string, v Value, t Type) !Value {
+	if t.pg_oid == 26 {
+		return cast_pg_oid(v)
+	}
 	// - 1. Let T be the TARGET and let V be the VALUE in an application of the
 	// General Rules of this Subclause.
 

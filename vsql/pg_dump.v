@@ -8,6 +8,12 @@ pub fn (mut conn Connection) pg_set_catalog_search_path() {
 
 pub fn (mut conn Connection) pg_set_read_only(enabled bool) {
 	conn.pg_read_only = enabled
+	conn.pg_shared_snapshot = false
+}
+
+pub fn (mut conn Connection) pg_set_shared_snapshot_mode() {
+	conn.pg_read_only = true
+	conn.pg_shared_snapshot = true
 }
 
 pub fn (mut conn Connection) pg_check_dump_lock(names string) ! {
@@ -15,7 +21,8 @@ pub fn (mut conn Connection) pg_check_dump_lock(names string) ! {
 		return error_with_code('LOCK TABLE requires a transaction', sqlstate_to_int('25P01'))
 	}
 	conn.authorize_access(SqlAccess{ operation: 'query' })!
-	tokens := tokenize(names)!
+	raw_tokens, _ := tokenize_sql(names, false, true)!
+	tokens := pg_identifier_tokens(raw_tokens)!
 	mut parts := []string{}
 	for token in tokens {
 		if token.token == token_operator_comma {
@@ -31,7 +38,7 @@ pub fn (mut conn Connection) pg_check_dump_lock(names string) ! {
 }
 
 pub fn (mut conn Connection) pg_sequence_state(raw_name string) !Sequence {
-	name := conn.resolve_schema_identifier(new_table_identifier(raw_name.trim_space())!)!
+	name := conn.resolve_schema_identifier(new_pg_table_identifier(raw_name.trim_space())!)!
 	mut catalog := conn.catalog()
 	if backend := catalog.backend {
 		for seq in backend.sequences(name.schema_name)! {
@@ -66,7 +73,7 @@ pub fn (mut conn Connection) pg_restore_sequence_value(statement string) !i64 {
 		return sqlstate_42601('expected setval(sequence, value, is_called)')
 	}
 	value := strconv.parse_int(raw + (tokens[i].sym.v as string), 10, 64)!
-	name := new_table_identifier(raw_name)!
+	name := new_pg_table_identifier(raw_name)!
 	mut stmt := PreparedStmt{
 		stmt: AlterSequenceGeneratorStatement{
 			name:          name
@@ -149,7 +156,7 @@ pub fn (mut conn Connection) pg_dump_view_references(definition ViewDefinition) 
 	defer {
 		conn.current_schema = previous
 	}
-	prepared := conn.prepare(definition.query)!
+	prepared := conn.prepare_with_identifiers(definition.query, definition.pg_identifiers)!
 	mut refs := []Identifier{}
 	if prepared.stmt is QueryExpression {
 		collect_view_query_references(prepared.stmt, conn, mut refs)!

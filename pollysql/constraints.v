@@ -22,7 +22,7 @@ fn (mut backend PollyBackend) stage_constraints(table_name string, sql_name vsql
 				}
 			}
 			constraints << storage.new_sql_check(spec.table, name, definition.check_expression,
-				sql_column_names(spec), sql_name)!
+				sql_column_names(spec), sql_name, definition.pg_identifiers)!
 			continue
 		}
 		columns := native_constraint_columns(spec, definition.columns)!

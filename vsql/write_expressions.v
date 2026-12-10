@@ -27,6 +27,7 @@ fn compile_write_assignment(column Column, value UpdateSource, defaults map[stri
 	if expr.contains_agg {
 		return sqlstate_42601('aggregate functions are not allowed in a write assignment')
 	}
+	compiler.conn.hint_pg_parameter_type(expr.parameter_name, column.typ)!
 	return WriteAssignment{column, expr}
 }
 

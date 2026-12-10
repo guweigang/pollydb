@@ -1331,6 +1331,33 @@ fn test_recovery_ignores_unpublished_partial_head_record() ! {
 	assert check.branch('main')!.commit_cid == next.branch.commit_cid
 }
 
+fn test_journal_backed_open_keeps_commits_visible_to_standard_recovery() ! {
+	dir := os.join_path(os.vtmp_dir(), 'pollytree-journal-open-${os.getpid()}')
+	defer { os.rmdir_all(dir) or {} }
+	cfg := ChunkConfig{min_size: 64, max_size: 128}
+	tree := repository_fixture_tree(cfg)!
+	mut writer := PersistentRepository.init(dir, 'main')!
+	first := writer.commit_to_branch('main', tree, CommitMeta{message: 'first'})!
+	writer.close_without_checkpoint()
+	size := checkpoint_journal_size(dir)
+	assert size > 0
+
+	mut reopened := (open_repository_with_journal_locked(dir, 'main')!).repository
+	assert reopened.branch('main')!.commit_cid == first.branch.commit_cid
+	assert reopened.tree_at_branch('main')!.root.cid == tree.root.cid
+	assert checkpoint_journal_size(dir) == size
+	updated := tree.put(KVPair{key: 'another'.bytes(), value: 'value'.bytes()}, cfg)!
+	second := reopened.commit_to_branch('main', updated, CommitMeta{message: 'second'})!
+	reopened.close_without_checkpoint()
+	assert checkpoint_journal_size(dir) > size
+
+	mut recovered := PersistentRepository.open_default(dir, 'main')!
+	defer { recovered.close_without_checkpoint() }
+	assert recovered.branch('main')!.commit_cid == second.branch.commit_cid
+	assert recovered.tree_at_branch('main')!.root.cid == updated.root.cid
+	assert checkpoint_journal_size(dir) == 0
+}
+
 fn test_recovery_ignores_catalog_payload_with_incomplete_branch_record() ! {
 	dir := os.join_path(os.vtmp_dir(), 'pollytree-partial-catalog-${os.getpid()}')
 	defer {

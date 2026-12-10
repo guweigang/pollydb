@@ -15,6 +15,7 @@ fn (backend PollyBackend) lookup_view(name vsql.Identifier) ?vsql.ViewDefinition
 		query:             view.query
 		columns:           view.columns
 		projection_ids:    view.projection_ids
+		pg_identifiers:    view.pg_identifiers
 	}
 }
 
@@ -54,6 +55,7 @@ fn (backend PollyBackend) storage_view(definition vsql.ViewDefinition) !storage.
 		projection_ids:    definition.projection_ids
 		table_names:       table_names
 		view_keys:         view_keys
+		pg_identifiers:    definition.pg_identifiers
 	}
 }
 

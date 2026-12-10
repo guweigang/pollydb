@@ -799,6 +799,89 @@ fn open_default_repository_profiled_locked(dir string, default_branch string) !P
 	}
 }
 
+const journal_open_limit = u64(1024 * 1024)
+
+// Keep small, already durable records in the repository's pending chunk maps.
+// A catalog change or torn tail goes through normal recovery before another
+// write can append to the journal.
+fn open_repository_with_journal_locked(dir string, default_branch string) !PersistentRepositoryOpenResult {
+	size := checkpoint_journal_size(dir)
+	if size == 0 || size > journal_open_limit {
+		return open_default_repository_profiled_locked(dir, default_branch)
+	}
+	overlay := read_repository_journal_overlay(dir) or {
+		return open_default_repository_profiled_locked(dir, default_branch)
+	}
+	if overlay.catalog.len > 0 {
+		return open_default_repository_profiled_locked(dir, default_branch)
+	}
+	return open_repository_overlay_locked(dir, default_branch, overlay)
+}
+
+struct RepositoryJournalOverlay {
+	nodes map[string][]u8
+	commits map[string][]u8
+	heads []JournalHeadUpdate
+	catalog []u8
+}
+
+// The repository I/O lock pins the durable journal, chunk files and catalog
+// while a reader captures them. Opening the overlay never checkpoints it.
+fn read_repository_journal_overlay(dir string) !RepositoryJournalOverlay {
+	path := repository_checkpoint_journal_path(dir)
+	if !os.exists(path) {
+		return RepositoryJournalOverlay{}
+	}
+	data := os.read_bytes(path)!
+	mut nodes := map[string][]u8{}
+	mut commits := map[string][]u8{}
+	mut heads := []JournalHeadUpdate{}
+	mut catalog := []u8{}
+	mut cursor := 0
+	for cursor < data.len {
+		record := read_checkpoint_journal_record(data, cursor)!
+		if record.catalog.len > 0 {
+			catalog = record.catalog
+		}
+		read_journal_chunks(record.node_records, mut nodes)!
+		read_journal_chunks(record.commit_records, mut commits)!
+		heads << record.heads
+		cursor = record.end
+	}
+	return RepositoryJournalOverlay{nodes, commits, heads, catalog}
+}
+
+fn open_repository_overlay_locked(dir string, default_branch string, overlay RepositoryJournalOverlay) !PersistentRepositoryOpenResult {
+	result := open_repository_profiled(repository_metadata_path(dir), repository_nodes_path(dir),
+		repository_commits_path(dir), default_branch)!
+	mut repo := result.repository
+	for head in overlay.heads {
+		repo.repo.apply_branch_head(head.name, head.new_commit_cid)
+	}
+	repo.node_store.pending = overlay.nodes
+	repo.commit_store.pending = overlay.commits
+	return PersistentRepositoryOpenResult{ repository: repo, timings: result.timings }
+}
+
+fn read_journal_chunks(data []u8, mut chunks map[string][]u8) ! {
+	mut cursor := 0
+	for cursor < data.len {
+		if data.len - cursor < 8 {
+			return error('truncated chunk header in checkpoint journal')
+		}
+		cid_len := int(chunk_store_read_u32_le(data[cursor..cursor + 4]))
+		length := int(chunk_store_read_u32_le(data[cursor + 4..cursor + 8]))
+		cursor += 8
+		if cid_len <= 0 || cid_len > data.len - cursor || length < 0 || length > data.len - cursor - cid_len {
+			return error('invalid chunk in checkpoint journal')
+		}
+		cid := data[cursor..cursor + cid_len].bytestr()
+		cursor += cid_len
+		chunks[cid] = data[cursor..cursor + length]
+		cursor += length
+	}
+}
+
 pub fn Repository.open(path string) !Repository {
 	data := repository_read_bytes(path) or {
 		if !os.exists(path) {
@@ -1244,7 +1327,8 @@ pub fn (mut persistent PersistentRepository) close_without_checkpoint() {
 		persistent.node_store.chunks.close_without_checkpoint()
 		persistent.commit_store.chunks.close_without_checkpoint()
 	}
-	if persistent.node_store.pending.len == 0 && persistent.commit_store.pending.len == 0 {
+	if persistent.node_store.journaled_record_size == persistent.node_store.journal_records.len
+		&& persistent.commit_store.journaled_record_size == persistent.commit_store.journal_records.len {
 		return
 	}
 	// Pending chunks may belong to a commit already in the journal. Raw
@@ -1312,6 +1396,7 @@ struct CatalogPublication {
 	expected []u8
 	updated []u8
 	sequence_counter_checks map[string][]u8
+	row_writes []TypedWriteOp
 }
 
 fn (mut persistent PersistentRepository) publish_branch_head(name string, old_commit_cid string, new_commit_cid string, catalog ?CatalogPublication) !Branch {
@@ -1357,8 +1442,9 @@ fn (mut persistent PersistentRepository) publish_branch_head_checked(name string
 	}
 	persistent.validate_sql_layout_publication(name, new_commit_cid, current_repo,
 		current_catalog, snapshot)!
+	row_writes := if change := catalog { change.row_writes } else { []TypedWriteOp{} }
 	persistent.validate_sql_constraint_publication(name, new_commit_cid, current_repo,
-		current_catalog, snapshot)!
+		current_catalog, snapshot, row_writes)!
 	persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid, new_commit_cid, snapshot)!
 	persistent.repo.branches[name] = new_commit_cid
 	persistent.meta_dirty = true

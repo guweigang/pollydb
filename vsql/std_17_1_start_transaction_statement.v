@@ -7,6 +7,8 @@ import time
 // Start an SQL-transaction and set its characteristics.
 
 struct StartTransactionStatement {
+	read_only bool
+	start_keyword bool
 }
 
 fn (stmt StartTransactionStatement) execute(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
@@ -30,6 +32,7 @@ fn (stmt StartTransactionStatement) execute(mut conn Connection, params map[stri
 	// same isolation scope (the transaction).
 	catalog.storage.isolation_start()!
 	catalog.storage.transaction_state = .active
+	conn.pg_set_read_only(stmt.read_only)
 
 	// This would fail is a implicit or explicit transaction did not perform
 	// cleanup.

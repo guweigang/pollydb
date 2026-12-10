@@ -8,6 +8,7 @@ import time
 
 struct SchemaDefinition {
 	schema_name Identifier
+	if_not_exists bool
 }
 
 fn (stmt SchemaDefinition) execute(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
@@ -19,7 +20,10 @@ fn (stmt SchemaDefinition) execute(mut conn Connection, params map[string]Value,
 		conn.resolve_catalog_identifier(stmt.schema_name)!
 	}
 
-	if catalog.has_schema(schema_name)! {
+	if catalog.has_schema(schema_name)! || catalog.has_schema(conn.pg_previous_identifier(schema_name))! {
+		if stmt.if_not_exists {
+			return new_result_msg('CREATE SCHEMA 0', elapsed_parse, t.elapsed())
+		}
 		return sqlstate_42p06(schema_name)
 	}
 	if mut backend := catalog.backend {

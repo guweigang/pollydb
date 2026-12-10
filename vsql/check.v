@@ -41,16 +41,18 @@ pub fn (program RowProgram) accepts(values map[string]Value) !bool {
 	return value.is_null || value.bool_value() != .is_false
 }
 
-pub fn compile_check(source string, table Table) !RowProgram {
-	program := compile_row_expression(source, table)!
+pub fn compile_check(source string, table Table, pg_identifiers ...bool) !RowProgram {
+	program := compile_row_expression(source, table, ...pg_identifiers)!
 	if program.code.typ.typ != .is_boolean {
 		return sqlstate_42601('CHECK requires a Boolean expression')
 	}
 	return program
 }
 
-pub fn compile_row_expression(source string, table Table) !RowProgram {
-	mut lexer := Lexer{tokenize('VALUES ROW(${source})')!, 0}
+pub fn compile_row_expression(source string, table Table, pg_identifiers ...bool) !RowProgram {
+	pg := pg_identifiers.len > 0 && pg_identifiers[0]
+	tokens, _ := tokenize_sql('VALUES ROW(${source})', false, pg)!
+	mut lexer := Lexer{if pg { pg_identifier_tokens(tokens)! } else { tokens }, 0}
 	mut parser := yy_new_parser()
 	parser.parse(mut lexer)!
 	stmt := (parser as YYParserImpl).lval.v as Stmt
@@ -69,7 +71,7 @@ pub fn compile_row_expression(source string, table Table) !RowProgram {
 	if exprs.len != 1 {
 		return sqlstate_42601('expected one row expression')
 	}
-	mut conn := &Connection{ strict_column_scope: true, sql_clock: default_now }
+	mut conn := &Connection{ strict_column_scope: true, sql_clock: default_now, pg_identifiers: pg }
 	register_builtin_funcs(mut conn)!
 	register_operators(mut conn)
 	mut compiler := Compiler{

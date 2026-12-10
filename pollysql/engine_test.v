@@ -5,6 +5,32 @@ import storage
 import time
 import vsql
 
+fn test_catalog_readers_keep_their_published_revision_across_ddl() ! {
+	root := os.join_path(os.temp_dir(), 'polly-catalog-revision-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut writer := create_database(root, CreateOptions{ engine: .pollytree })!
+	defer { writer.close() }
+	writer.query_script('CREATE TABLE items (id BIGINT PRIMARY KEY); INSERT INTO items VALUES (1);')!
+	mut old := open(root, 'main', 'main')!
+	defer { old.close() }
+	mut fresh := open(root, 'main', 'main')!
+	defer { fresh.close() }
+	assert old.pg_begin_catalog_snapshot()!
+	writer.query_script('ALTER TABLE items ADD COLUMN qty BIGINT; UPDATE items SET qty = 42 WHERE id = 1;')!
+	assert fresh.pg_begin_catalog_snapshot()!
+	mut current := fresh.query('SELECT * FROM items')!
+	assert current.columns.len == 2
+	assert (current.next() or { return error('missing row in new publication') }).get_int('QTY')! == 42
+	fresh.pg_end_catalog_snapshot()
+	mut pinned := old.query('SELECT * FROM items')!
+	assert pinned.columns.len == 1
+	assert (pinned.next() or { return error('missing row in pinned publication') }).get_int('ID')! == 1
+	old.pg_end_catalog_snapshot()
+	assert old.pg_begin_catalog_snapshot()!
+	assert old.query('SELECT * FROM items')!.columns.len == 2
+	old.pg_end_catalog_snapshot()
+}
+
 fn test_memory_engine_shares_sql_behavior_and_rolls_back() ! {
 	mut database := storage.MemoryDatabase.new('main')!
 	mut writer := open_memory(mut database, 'main')!

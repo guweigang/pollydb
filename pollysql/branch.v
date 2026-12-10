@@ -26,7 +26,7 @@ fn (mut backend PollyBackend) switch_branch(name string) ! {
 	backend.refresh_s3_snapshot()!
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	mut db := storage.open_database(backend.root_dir, backend.default_branch)!
 	defer {
@@ -87,7 +87,7 @@ fn (mut backend PollyBackend) publish_branch_change(change vsql.BranchChange) ! 
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
-		release_storage(mut guard)
+		guard.release()
 	}
 	backend.check_branch_write_permission()!
 	mut current := storage.open_database(backend.root_dir, backend.default_branch)!

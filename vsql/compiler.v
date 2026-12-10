@@ -27,6 +27,7 @@ struct CompileResult {
 	typ            Type       @[required]
 	contains_agg   bool       @[required]
 	parameter_name string
+	pg_unknown_text ?string
 }
 
 fn (c CompileResult) with_agg(contains_agg bool) CompileResult {

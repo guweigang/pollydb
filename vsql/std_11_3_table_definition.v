@@ -12,6 +12,7 @@ type TableElement = ColumnDeclaration | TableConstraint | UniqueConstraintDefini
 struct TableDefinition {
 	table_name     Identifier
 	table_elements []TableElement
+	if_not_exists bool
 }
 
 struct ColumnDeclaration {
@@ -52,6 +53,7 @@ pub:
 	referenced_table   Identifier
 	referenced_columns []string
 	check_expression   string
+	pg_identifiers     bool
 	on_delete          ReferentialAction
 	on_update          ReferentialAction
 }
@@ -76,10 +78,20 @@ fn (stmt TableDefinition) execute(mut conn Connection, params map[string]Value, 
 
 	mut catalog := conn.catalog()
 	mut table_name := conn.resolve_schema_identifier(stmt.table_name)!
-	if _ := catalog.lookup_table(table_name) {
-		return sqlstate_42p07(table_name.str()) // duplicate table
+	existing_name := conn.pg_catalog_relation_name(catalog, table_name)!
+	table_exists := if _ := catalog.lookup_table(existing_name) {
+		true
+	} else {
+		if err.code() != sqlstate_to_int('42P01') {
+			return err
+		}
+		false
 	}
-	if _ := catalog.lookup_view(table_name) {
+	view_exists := if _ := catalog.lookup_view(existing_name) { true } else { false }
+	if table_exists || view_exists {
+		if stmt.if_not_exists {
+			return new_result_msg('CREATE TABLE 0', elapsed_parse, t.elapsed())
+		}
 		return sqlstate_42p07(table_name.str())
 	}
 
@@ -145,6 +157,9 @@ fn (stmt TableDefinition) execute(mut conn Connection, params map[string]Value, 
 		primary_key << name.sub_entity_name
 	}
 	for mut constraint in constraints {
+		if constraint.check_expression != '' {
+			constraint = TableConstraint{ ...constraint, pg_identifiers: conn.pg_identifiers }
+		}
 		if constraint.referenced_table.entity_name != '' {
 			constraint = TableConstraint{
 				...constraint

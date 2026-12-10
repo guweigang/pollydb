@@ -9,6 +9,7 @@ insert_statement:
 returning_clause:
   { $$.v = ReturningClause{} }
 | RETURNING select_list { $$.v = ReturningClause{select_list: $2.v as SelectList} }
+| PG_RETURNING select_list { $$.v = ReturningClause{select_list: $2.v as SelectList} }
 
 insertion_target:
   table_name { $$.v = $1.v as Identifier }

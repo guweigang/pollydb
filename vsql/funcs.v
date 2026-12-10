@@ -10,6 +10,43 @@ struct Func {
 	return_type Type
 }
 
+pub struct CatalogRoutine {
+pub:
+	schema string
+	name string
+	args []Type
+	result Type
+	aggregate bool
+}
+
+// catalog_routines exposes registered signatures, including overloads.
+pub fn (conn &Connection) catalog_routines() []CatalogRoutine {
+	mut routines := []CatalogRoutine{cap: conn.funcs.len}
+	for i, routine in conn.funcs {
+		parts := routine.name.split('.')
+		name := parts.last()
+		schema := if parts.len > 1 {
+			parts[parts.len - 2]
+		} else if i < conn.builtin_func_count || conn.funcs.any(it.name == 'PG_CATALOG.${name}'
+			&& it.arg_types == routine.arg_types) {
+			'PG_CATALOG'
+		} else {
+			default_schema_name
+		}
+		entry := CatalogRoutine{
+			schema: schema
+			name: name
+			args: routine.arg_types
+			result: routine.return_type
+			aggregate: routine.is_agg
+		}
+		if entry !in routines {
+			routines << entry
+		}
+	}
+	return routines
+}
+
 fn register_builtin_funcs(mut conn Connection) ! {
 	double_precision := Type{typ: SQLType.is_double_precision, size: 0, scale: 0, not_null: false}
 	integer := Type{typ: SQLType.is_integer, size: 0, scale: 0, not_null: false}

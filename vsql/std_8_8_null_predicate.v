@@ -20,6 +20,7 @@ fn (e NullPredicate) pstr(params map[string]Value) string {
 
 fn (e NullPredicate) compile(mut c Compiler) !CompileResult {
 	compiled := e.expr.compile(mut c)!
+	c.conn.require_pg_parameter_context(compiled.parameter_name)
 
 	return CompileResult{
 		run:          fn [e, compiled] (mut conn Connection, data Row, params map[string]Value) !Value {

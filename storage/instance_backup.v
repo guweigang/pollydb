@@ -1,22 +1,24 @@
 module storage
 
 import os
-import os.filelock
 
 // with_backup_sources blocks cooperating repository publishers and SQLite writers
 // until the caller has copied every source. The daemon separately gates PG and HTTP.
 pub fn with_backup_sources(repositories []string, files []string, capture fn () !) ! {
-	mut mutex := repository_io_mutex
-	mutex.@lock()
-	defer { mutex.unlock() }
-	mut guards := []filelock.FileLock{}
+	// Order the canonical paths before acquiring any lock. Overlapping
+	// backups can list the same repositories in different orders or by aliases.
+	mut paths := map[string]bool{}
+	for root in repositories {
+		paths[repository_lock_path(root, 'repository.lock')!] = true
+	}
+	mut guards := []RepositoryIoGuard{cap: paths.len}
 	defer {
-		for mut guard in guards {
-			guard.release()
+		for i := guards.len - 1; i >= 0; i-- {
+			guards[i].release()
 		}
 	}
-	for path in repositories {
-		guards << lock_repository_file(path)!
+	for path in paths.keys().sorted() {
+		guards << acquire_repository_lock(path)!
 	}
 	mut connections := []SqliteDatabase{}
 	defer {

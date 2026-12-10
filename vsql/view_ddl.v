@@ -11,7 +11,9 @@ pub:
 	projection_ids    []string
 	references        []Identifier
 	builtin           bool
+	listed            bool
 	wire_types        map[string]int
+	pg_identifiers    bool
 }
 
 struct CreateViewStatement {
@@ -59,8 +61,9 @@ fn view_definition_source(tokens []Token, source string) !string {
 
 fn (stmt CreateViewStatement) execute(mut conn Connection, elapsed_parse time.Duration) !Result {
 	timer := start_timer()
-	name := conn.resolve_schema_identifier(stmt.name)!
+	resolved := conn.resolve_schema_identifier(stmt.name)!
 	mut catalog := conn.catalog()
+	name := conn.pg_catalog_relation_name(catalog, resolved)!
 	if mut backend := catalog.backend {
 		if _ := catalog.lookup_table(name) {
 			return sqlstate_42p07(name.str())
@@ -104,6 +107,7 @@ fn (stmt CreateViewStatement) execute(mut conn Connection, elapsed_parse time.Du
 			columns:           columns
 			projection_ids:    plan.columns().map(it.name.id())
 			references:        dependencies.references
+			pg_identifiers:    conn.pg_identifiers
 		}
 		if previous := existing {
 			old_plan := create_view_plan(previous, params, mut conn)!
@@ -162,8 +166,9 @@ fn validate_replacement_columns(old_names []string, old_columns []Column, names 
 
 fn (stmt DropViewStatement) execute(mut conn Connection, elapsed_parse time.Duration) !Result {
 	timer := start_timer()
-	name := conn.resolve_schema_identifier(stmt.name)!
+	resolved := conn.resolve_schema_identifier(stmt.name)!
 	mut catalog := conn.catalog()
+	name := conn.pg_catalog_relation_name(catalog, resolved)!
 	if name.storage_id() in catalog.builtin_views {
 		return error_with_code('system view is read-only: ${name}', sqlstate_to_int('0A000'))
 	}
@@ -270,7 +275,7 @@ fn collect_view_table_references(table TableReference, conn &Connection, common 
 }
 
 // register_builtin_view installs a read-only view in this connection's catalog.
-pub fn (mut conn Connection) register_builtin_view(view_name string, query string, wire_types map[string]int) ! {
+pub fn (mut conn Connection) register_builtin_view(view_name string, query string, wire_types map[string]int, listed ...bool) ! {
 	name := conn.resolve_schema_identifier(new_table_identifier(view_name)!)!
 	mut catalog := conn.catalogs[name.catalog_name] or { return sqlstate_3d000(name.catalog_name) }
 	catalog.virtual_tables.delete(name.storage_id())
@@ -279,6 +284,7 @@ pub fn (mut conn Connection) register_builtin_view(view_name string, query strin
 		definition_schema: name.schema_name
 		query:             query
 		builtin:           true
+		listed:            listed.len > 0 && listed[0]
 		wire_types:        wire_types
 	}
 }
@@ -323,7 +329,7 @@ fn create_view_plan(view ViewDefinition, params map[string]Value, mut conn Conne
 		common_tables:       map[string]BoundCommonTable{}
 		strict_column_scope: true
 	}
-	prepared := scoped.prepare(view.query)!
+	prepared := scoped.prepare_with_identifiers(view.query, view.pg_identifiers)!
 	query := prepared.stmt
 	if query !is QueryExpression {
 		return sqlstate_42601('invalid stored view query: ${view.name}')
