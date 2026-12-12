@@ -1,6 +1,7 @@
 module main
 
 import os
+import pollylink
 import pollymeta
 import storage
 import toml
@@ -16,11 +17,14 @@ mut:
 
 struct S3Options {
 mut:
-	uri       string
-	region    string
-	selector  []string
-	cache_dir string
-	endpoint  string
+	uri         string
+	region      string
+	selector    []string
+	cache_dir   string
+	endpoint    string
+	peer_config string
+	peer_name   string
+	peer_sync   pollylink.S3SyncConfig
 }
 
 fn split_daemon_config_argument(args []string) !(string, []string) {
@@ -131,6 +135,10 @@ fn read_s3_config(value toml.Any, base string) !S3Options {
 			'uri' { s3.uri = config_string(item, 's3.uri')! }
 			'endpoint' { s3.endpoint = config_string(item, 's3.endpoint')! }
 			'region' { s3.region = config_string(item, 's3.region')! }
+			'peer_config' {
+				s3.peer_config = resolve_daemon_path(base, config_string(item, 's3.peer_config')!)
+			}
+			'peer_name' { s3.peer_name = config_string(item, 's3.peer_name')! }
 			'cache_dir' {
 				s3.cache_dir = resolve_daemon_path(base, config_string(item, 's3.cache_dir')!)
 			}
@@ -164,6 +172,16 @@ fn resolve_daemon_path(base string, path string) string {
 }
 
 fn (mut s3 S3Options) validate() ! {
+	if s3.peer_config != '' || s3.peer_name != '' {
+		if s3.peer_config == '' || s3.peer_name == '' || s3.selector.len == 0 {
+			return error('Polly-Link S3 sync requires s3.peer_config, s3.peer_name and S3 databases')
+		}
+		s3.peer_sync = pollylink.read_s3_sync_config(s3.peer_config)!
+		local := s3.peer_sync.repositories[s3.peer_name] or { return error('s3.peer_name is not in the peer config') }
+		if !s3.selects(local.database) {
+			return error('Polly-Link peer database must be selected for S3')
+		}
+	}
 	if s3.selector.len == 0 {
 		return
 	}

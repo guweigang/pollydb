@@ -6,6 +6,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 import tempfile
 import threading
 import uuid
@@ -39,7 +43,7 @@ def index_for(events, prefix, put=False):
 
 
 def main():
-    endpoint = os.environ['POLLY_SMOKE_S3_ENDPOINT']
+    endpoints = {group: os.environ[f'POLLY_SMOKE_{group.upper()}_S3_ENDPOINT'] for group in ('a', 'b')}
     bucket = os.environ.get('POLLY_SMOKE_S3_BUCKET', 'polly-smoke')
     polly = str(Path(os.getenv('POLLY_SMOKE_POLLY', 'build/polly')).resolve())
     pollyd = str(Path(os.getenv('POLLY_SMOKE_POLLYD', 'build/pollyd')).resolve())
@@ -54,6 +58,7 @@ def main():
     abort_candidate = threading.Event()
     lock = threading.Lock()
     events = []
+    peer_events = []
 
     def before_request(method, key):
         if (abort_candidate.is_set() and method == 'PUT' and key.startswith(target_key)
@@ -77,41 +82,95 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='polly-group-sync-') as tmp, ExitStack() as stack:
         root = Path(tmp)
-        env = dict(os.environ, POLLYTREE_META_DIR=str(root / 'import-meta'))
-        for group in ('A', 'B'):
-            for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'):
-                if name in env:
-                    env[f'POLLY_{group}_{name}'] = env[name]
-        proxy = traced_s3_proxy(endpoint, before_request, observe)
-        threading.Thread(target=proxy.serve_forever, daemon=True).start()
-        stack.callback(proxy.server_close)
-        stack.callback(proxy.shutdown)
-        proxy_endpoint = f'http://127.0.0.1:{proxy.server_port}'
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(('AWS_', 'POLLY_SMOKE_A_AWS_', 'POLLY_SMOKE_B_AWS_'))}
+        env['POLLYTREE_META_DIR'] = str(root / 'import-meta')
+
+        def proxy(origin, before, record):
+            server = traced_s3_proxy(origin, before, record)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            return f'http://127.0.0.1:{server.server_port}'
+
+        def record_peer(method, key, request, status, data):
+            if request and '/v1/sync/s3/' in key:
+                payload = json.loads(request)
+                with lock:
+                    peer_events.append((key.rsplit('/', 1)[-1], payload.get('key', ''), status))
+
+        s3_proxies = {group: proxy(endpoint, before_request, observe)
+                      for group, endpoint in endpoints.items()}
+        http_ports = {group: port_number() for group in endpoints}
+        peer_urls = {group: proxy(f'http://127.0.0.1:{port}', None, record_peer)
+                     for group, port in http_ports.items()}
+        settings = root / 'sync.toml'
+        configs = ['version=2\n']
+        for group, url in peer_urls.items():
+            configs.append(f'[repositories.{group}]\nurl="{url}"\ndatabase="orders"\n'
+                           f'token_env="POLLY_{group.upper()}_TOKEN"\n')
+        configs.append('[routes.orders_main]\nsource="a"\ntarget="b"\n'
+                       'source_branch="main"\ntarget_branch="main"\n')
+        settings.write_text('\n'.join(configs))
+
         repo = str(root / 'seed')
         run([polly, 'init', repo], env)
         run([polly, 'create-table', repo, 'main', 'notes', 'id', 'id:i64,body:markdown'], env)
         run([polly, 'sql', repo, 'CREATE TABLE items (id BIGINT PRIMARY KEY, balance BIGINT); '
              'INSERT INTO items VALUES (1, 100)'], env)
+        # The client has Polly-Link bearer tokens only. Each daemon gets credentials
+        # for its own MinIO process, with different accounts and S3 endpoints.
+        credentials = {group: dict(env, **{name: os.environ[f'POLLY_SMOKE_{group.upper()}_{name}']
+                                            for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY')})
+                       for group in endpoints}
         polly_ports = {}
+        primary = {}
+        password = 'polly-peer-smoke-password'
+
+        def admin_args(port, db='orders'):
+            args = connect(psql, port, db)
+            args[-1] = args[-1].replace('smoke@', f'admin:{password}@')
+            return args
+
         for group in ('a', 'b'):
-            settings = (f'[s3]\nuri="s3://{bucket}/{prefix}/{group}"\nregion="us-east-1"\n'
-                        f'endpoint="{endpoint}"\n')
+            group_env = credentials[group]
+            config = (f'[s3]\nuri="s3://{bucket}/{prefix}/{group}"\nregion="us-east-1"\n'
+                      f'endpoint="{s3_proxies[group]}"\n')
             import_config = root / f'import-{group}.toml'
-            import_config.write_text(settings)
+            import_config.write_text(config)
             run([pollyd, 's3-import', '--config', str(import_config),
-                 '--database', 'orders', '--from', repo], env)
+                 '--database', 'orders', '--from', repo], group_env)
             polly_ports[group] = []
             for node in range(2):
                 name = f'{group}-{node}'
                 port = port_number()
                 cfg = root / f'{name}.toml'
-                cfg.write_text(f'pg_port={port}\nhttp_addr="127.0.0.1:0"\ntrust_local=true\n'
-                               + settings + f'databases=["orders"]\ncache_dir="{name}-cache"\n')
-                daemon_env = dict(env, POLLYTREE_META_DIR=str(root / f'{name}-meta'))
-                start_node(stack, pollyd, cfg, daemon_env, port, root / f'{name}.log')
+                http_port = http_ports[group] if node == 0 else 0
+                cfg.write_text(f'pg_port={port}\nhttp_addr="127.0.0.1:{http_port}"\n'
+                               + config + f'databases=["orders"]\ncache_dir="{name}-cache"\n'
+                               + (f'peer_config="{settings}"\npeer_name="{group}"\n' if node == 0 else ''))
+                daemon_env = dict(group_env, POLLYTREE_META_DIR=str(root / f'{name}-meta'))
+                auth = subprocess.run([pollyd, 'auth-bootstrap', 'admin'], env=daemon_env,
+                                      input=password + '\n', capture_output=True, text=True, timeout=20)
+                assert auth.returncode == 0, auth.stderr
+                _, stop = start_node(stack, pollyd, cfg, daemon_env, port, root / f'{name}.log')
                 polly_ports[group].append(port)
+                if node == 0:
+                    expires = (datetime.now(timezone.utc) + timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    token = run(admin_args(port, 'postgres') + ['-v', 'ON_ERROR_STOP=1', '-c',
+                                f"CREATE TOKEN sync_peer UNTIL '{expires}';"], env).stdout.strip()
+                    assert token and '\n' not in token, 'expected one bearer token'
+                    env[f'POLLY_{group.upper()}_TOKEN'] = token
+                    stop()
+                    primary[group] = (cfg, daemon_env)
 
-        sessions = {group: [open_session(stack, connect(psql, port)) for port in ports]
+        for group, (cfg, group_env) in primary.items():
+            remote = 'b' if group == 'a' else 'a'
+            token_key = f'POLLY_{remote.upper()}_TOKEN'
+            start_node(stack, pollyd, cfg, dict(group_env, **{token_key: env[token_key]}),
+                       polly_ports[group][0], root / f'{group}-peer.log')
+
+        sessions = {group: [open_session(stack, admin_args(port)) for port in ports]
                     for group, ports in polly_ports.items()}
 
         def sql(group, statement, node=0):
@@ -119,15 +178,16 @@ def main():
             assert 'ERROR:' not in output, (group, statement, output)
             return output.strip()
 
-        settings = root / 'sync.toml'
-        configs = ['version=1\n']
-        for group in ('a', 'b'):
-            configs.append(f'[repositories.{group}]\nuri="s3://{bucket}/{prefix}/{group}"\n'
-                           f'region="us-east-1"\nendpoint="{proxy_endpoint}"\ndatabase="orders"\n'
-                           f'credential_env_prefix="POLLY_{group.upper()}"\n')
-        configs.append('[routes.orders_main]\nsource="a"\ntarget="b"\n'
-                       'source_branch="main"\ntarget_branch="main"\n')
-        settings.write_text('\n'.join(configs))
+        # A accepts reads only from authenticated callers. A token for B cannot read A.
+        req = urllib.request.Request(peer_urls['a'] + '/repos/pollytree/orders/v1/sync/s3/read',
+                                     data=b'{"route":"orders_main","key":"databases/orders.json"}',
+                                     headers={'Authorization': 'Bearer ' + env['POLLY_B_TOKEN']})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+        else:
+            raise AssertionError('B token was accepted by A')
         reverse_config = root / 'reverse.toml'
         reverse_config.write_text(settings.read_text() + '\n[routes.reverse]\n'
                                   'source="b"\ntarget="a"\nsource_branch="main"\n'
@@ -135,6 +195,11 @@ def main():
         rejected = run([polly, 'sync', 'push', '--config', str(reverse_config),
                         '--route', 'reverse'], env, desired=1)
         assert 'must be one-way' in rejected.stderr, rejected.stderr
+        drifted = root / 'drifted.toml'
+        drifted.write_text(settings.read_text().replace('source_branch="main"', 'source_branch="other"'))
+        mismatch = run([polly, 'sync', 'push', '--config', str(drifted),
+                        '--route', 'orders_main'], env, desired=1)
+        assert 'route differs' in mismatch.stderr, mismatch.stderr
 
         def sync(action, desired=0):
             proc = run([polly, '--json', 'sync', action, '--config', str(settings),
@@ -149,6 +214,8 @@ def main():
         sql('a', 'CREATE BRANCH unrelated FROM main; SWITCH BRANCH unrelated; INSERT INTO items VALUES (99, 999);')
         sql('a', "INSERT INTO notes VALUES (99, '# unrelated document'); SWITCH BRANCH main;")
         take_events()
+        with lock:
+            peer_events.clear()
         first = sync('push')
         assert first['status'] == 'applied', first
         transfer = take_events()
@@ -170,6 +237,11 @@ def main():
         assert any(file['path'].startswith('markdown/sources/') for file in src['files'])
         assert not any(file['path'].startswith('markdown/sources/') for file in after['files'])
         verify_transfer(transfer, source_key, target_key, expected)
+        with lock:
+            over_link = Counter(object_digest(key) for op, key, status in peer_events
+                                if op == 'read' and status == 200 and object_digest(key) in expected)
+            assert [event[0] for event in peer_events if event[0] != 'read'] == ['pull', 'push']
+        assert over_link == Counter({digest: times for digest, times in expected.items() if times}), over_link
         assert sql('b', 'SELECT sum(balance) FROM items', node=1) == '600'
         take_events()
         repeat = sync('pull')
@@ -249,7 +321,7 @@ def main():
         assert sql('b', "SELECT head_commit FROM POLLY_BRANCHES() WHERE branch_name='main'", node=1) == b_head
         assert sql('b', 'SELECT id FROM items WHERE id IN (5,6)', node=1) == '6'
         assert sql('a', 'SELECT id FROM items WHERE id IN (5,6)', node=1) == '5'
-        print('Concurrent target main commit won; PUSH returned 40001 and both groups retained their own commits.')
+        print('Concurrent target main commit won; Polly-Link PUSH returned 40001 and both groups retained their own commits.')
         sql('b', 'CREATE SEQUENCE test_sequence')
         assert '55000' in sync('pull', 1)
 

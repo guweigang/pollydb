@@ -81,7 +81,9 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	} else {
 		return hub_http_response(.not_found, 'unknown repository')
 	}
-	if database.engine != 'pollytree' || database.is_s3() || handler.s3_config.selects(name) {
+	s3 := database.is_s3() || handler.s3_config.selects(name)
+	if database.engine != 'pollytree' || (s3 && (!sidecar || handler.s3_config.peer_name == ''
+		|| req.method != .post || routed.url !in ['/v1/sync/s3/read', '/v1/sync/s3/push', '/v1/sync/s3/pull'])) {
 		return hub_http_response(.not_found, 'unknown repository')
 	}
 	state := registry.read_security() or { return hub_http_response(.service_unavailable, 'authorization unavailable') }
@@ -89,6 +91,9 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	user := state.authenticate_token(pollyhub.extract_bearer_token(authorization)) or {
 		audit_hub(registry, '', database.id, '', 'authenticate', 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.unauthorized, 'invalid bearer token')
+	}
+	if s3 {
+		return handler.handle_s3_peer(registry, state, user, database, name, routed)
 	}
 	body := if req.method != .get {
 		json2.decode[HubHttpBody](req.data) or { return hub_http_response(.bad_request, 'invalid request body') }

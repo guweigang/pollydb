@@ -324,3 +324,23 @@ fn (mut side S3SyncSide) upload_s3_sync_file(path string, data []u8) !S3SeedFile
 	}
 	return S3SeedFile{ path: path, size: u64(data.len), parts: parts }
 }
+
+// Read only the binding and publication objects belonging to the authorized database.
+pub fn read_s3_peer_object(mut store S3PublicationStore, database string, key string) !S3ObjectRead {
+	if key == s3_database_binding_key(database)! {
+		return store.get(key, '')
+	}
+	binding := lookup_s3_database(mut store, database)!
+	publisher := S3RepositoryPublisher.new(binding.repository_id)!
+	root := publisher.root + '/'
+	if !key.starts_with(root) {
+		return error_with_code('object is outside the Polly-Link repository', 403)
+	}
+	path := key[root.len..]
+	if path == 'HEAD' || (path.starts_with('objects/') && valid_s3_digest(path.all_after('/')))
+		|| (path.starts_with('manifests/') && path.ends_with('.json')
+			&& valid_s3_digest(path.all_after('/').all_before_last('.json'))) {
+		return store.get(key, '')
+	}
+	return error_with_code('invalid Polly-Link object key', 400)
+}

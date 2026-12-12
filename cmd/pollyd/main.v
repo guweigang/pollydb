@@ -103,6 +103,9 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 		databases = config.databases.clone()
 	}
 	s3.validate()!
+	if trust_local && s3.peer_name != '' {
+		return error('Polly-Link S3 sync requires authenticated pollyd')
+	}
 	validate_database_mounts(databases, s3)!
 	if databases.len > 0 {
 		if positional.len != 0 || explicit_engine {

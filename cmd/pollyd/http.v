@@ -25,6 +25,10 @@ struct RepositoryHttpHandler {
 }
 
 fn (handler RepositoryHttpHandler) handle(req http.Request) http.Response {
+	// PUSH waits for a remote PULL, which calls back to read from this server.
+	if req.method == .post && req.url.ends_with('/v1/sync/s3/push') {
+		return handler.dispatch(req)
+	}
 	if mut gate := handler.request_gate {
 		gate.rlock()
 		defer { gate.runlock() }

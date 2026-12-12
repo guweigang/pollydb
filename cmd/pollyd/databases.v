@@ -138,8 +138,8 @@ fn run_named_databases(options DaemonOptions, secured bool) ! {
 	defer {
 		listener.close() or {}
 	}
-	if mounts.repositories.len > 0 {
-		start_http(RepositoryHttpHandler{ repositories: mounts.repositories, entries: mounts.entries, security: if secured {
+	if mounts.repositories.len > 0 || options.s3.peer_name != '' {
+		start_http(RepositoryHttpHandler{ repositories: mounts.repositories, entries: mounts.entries, s3_config: options.s3, security: if secured {
 			?pollymeta.Registry(registry)
 		} else {
 			none

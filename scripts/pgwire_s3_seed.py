@@ -91,7 +91,7 @@ def traced_s3_proxy(endpoint, before_request=None, observe=None):
             finally:
                 connection.close()
 
-        do_GET = do_PUT = forward
+        do_GET = do_PUT = do_POST = forward
 
         def log_message(self, *args):
             pass
