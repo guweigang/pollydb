@@ -46,6 +46,10 @@ pub fn (remote S3MountedRepository) checkout(root string) !string {
 // publish_checkout permits concurrent sequence advances, preserving the latest
 // counters. Any other intervening publication invalidates the checkout.
 pub fn (mut remote S3MountedRepository) publish_checkout(path string, base S3RepositorySnapshot, counter_checks map[string][]u8) ! {
+	remote.publish_checkout_with_known_objects(path, base, counter_checks, map[string]bool{})!
+}
+
+fn (mut remote S3MountedRepository) publish_checkout_with_known_objects(path string, base S3RepositorySnapshot, counter_checks map[string][]u8, known_objects map[string]bool) ! {
 	if base.manifest.repository_id != remote.publisher.repository_id {
 		return error('S3 checkout belongs to another repository')
 	}
@@ -53,7 +57,7 @@ pub fn (mut remote S3MountedRepository) publish_checkout(path string, base S3Rep
 	repo := load_repository_heads(repository_metadata_path(path), base.manifest.default_branch)!
 	index := index_s3_seed(path, s3_cid_index_version)!
 	base_index := remote.read_seed_index(base)!
-	mut known := map[string]bool{}
+	mut known := known_objects.clone()
 	known[base.manifest.catalog] = true
 	for file in base_index.files {
 		for digest in file.parts {

@@ -23,6 +23,9 @@ fn (registry Registry) with_connection_names(entries []Database) ![]Database {
 	memory_live := entries.any(it.engine == 'memory' && it.name != '' && it.state == 'open')
 		&& registry.daemon_is_running()
 	for entry in entries {
+		if entry.state == 'archived' {
+			continue
+		}
 		if entry.name != '' && (registry.is_durable(entry) || (memory_live && entry.state == 'open')) {
 			reserved[entry.name] = true
 		}

@@ -37,6 +37,10 @@ fn (mut catalog DaemonCatalog) database_names() ![]string {
 }
 
 fn (catalog DaemonCatalog) database_available(name string, entry pollymeta.Database) bool {
+	if entry.is_s3_managed_bucket() {
+		catalog.s3_config.managed_bucket_mount(entry) or { return false }
+		return true
+	}
 	if entry.is_s3() || (entry.engine == 'pollytree' && catalog.s3_config.selects(name)) {
 		return name in catalog.s3_mounts
 	}
@@ -129,6 +133,12 @@ fn (mut catalog DaemonCatalog) open_session_as(name string, actor ?pollyhub.User
 	databases := catalog.registry.connectable_databases()!
 	entry := databases[name] or {
 		return error_with_code('database "${name}" does not exist', vsql.sqlstate_to_int('3D000'))
+	}
+	if entry.is_s3_managed_bucket() {
+		catalog.require_connect(actor, entry)!
+		mount := catalog.s3_config.managed_bucket_mount(entry)!
+		mut db := mount.open(if user := actor { user.name } else { '' })!
+		return catalog.session_as(mut db, entry, actor)
 	}
 	if entry.is_s3() || (entry.engine == 'pollytree' && catalog.s3_config.selects(name)) {
 		return error_with_code('S3 database ${name} is not mounted', vsql.sqlstate_to_int('3D000'))

@@ -331,6 +331,9 @@ fn sql_table_specs(catalog TypedCatalog) !([]storage.TypedTableSpec, []string) {
 	mut specs := []storage.TypedTableSpec{cap: names.len}
 	mut public_names := []string{cap: names.len}
 	for name in names {
+		if name == storage.s3_endpoint_table_name {
+			continue
+		}
 		spec := catalog.table_spec(name)!
 		specs << spec
 		schema, entity := spec.table.sql_name()
@@ -659,6 +662,9 @@ fn primary_key(table storage.TableDef, row storage.TypedRowData) ![]u8 {
 fn (mut backend PollyBackend) create_table(table vsql.Table) ! {
 	names := backend.tx.table_names()
 	mut native_name := table.name.entity_name
+	if native_name == storage.s3_endpoint_table_name && table.name.schema_name == vsql.default_schema_name {
+		return error('reserved table name: ${native_name}')
+	}
 	if table.name.schema_name != vsql.default_schema_name {
 		native_name = vsql.Identifier{
 			schema_name: table.name.schema_name

@@ -1393,6 +1393,7 @@ pub fn (mut persistent PersistentRepository) compare_and_swap_branch_head(name s
 }
 
 struct CatalogPublication {
+	multipart_receipt ?S3MultipartReceipt
 	expected []u8
 	updated []u8
 	sequence_counter_checks map[string][]u8

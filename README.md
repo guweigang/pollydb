@@ -53,6 +53,7 @@ If you are orienting to the current PollyDB surface, start here:
 - SQL queries and transactions: [docs/sql.md](docs/sql.md)
 - typed YAML DDL: [docs/typed_ddl_yaml.md](/Users/guweigang/Source/pollytree/docs/typed_ddl_yaml.md)
 - schema and storage API: [docs/storage_api.md](/Users/guweigang/Source/pollytree/docs/storage_api.md)
+- S3 storage, S3-compatible API, and Polly-Link replication: [S3 guide](docs/pollytree_s3.md#首版交付范围)
 - general FTS usage: [docs/general_fts_usage.md](/Users/guweigang/Source/pollytree/docs/general_fts_usage.md)
 - planner/query capability introspection: [docs/query_planner_introspection.md](/Users/guweigang/Source/pollytree/docs/query_planner_introspection.md)
 - memory reflector roadmap: [docs/memory_reflector_roadmap.md](/Users/guweigang/Source/pollytree/docs/memory_reflector_roadmap.md)

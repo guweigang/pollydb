@@ -168,3 +168,44 @@ pub fn (store AwsS3Store) list_databases() ![]string {
 	}
 	return names.keys().sorted()
 }
+
+fn (store AwsS3Store) list_upload_session_keys(relative_prefix string) ![]string {
+	keys := store.list_multipart_keys(relative_prefix)!
+	return keys.filter(it.len == relative_prefix.len + 37 && it.ends_with('.json')
+		&& it[relative_prefix.len..it.len - 5].bytes().all(is_s3_hex_digit))
+}
+
+fn is_s3_hex_digit(value u8) bool {
+	return value.is_hex_digit()
+}
+
+fn (store AwsS3Store) list_multipart_keys(relative_prefix string) ![]string {
+	prefix := store.object_key(relative_prefix)
+	mut keys := []string{}
+	mut tokens := map[string]bool{}
+	mut token := ''
+	for {
+		page := store.client.list(prefix: prefix, delimiter: '/', continuation_token: token)!
+		for object in page.objects {
+			if object.key.starts_with(prefix) {
+				keys << relative_prefix + object.key[prefix.len..]
+			}
+		}
+		if !page.is_truncated {
+			return keys
+		}
+		token = page.next_continuation_token
+		if token == '' || token in tokens {
+			return error('S3 multipart listing did not advance')
+		}
+		tokens[token] = true
+	}
+	return keys
+}
+
+fn (store AwsS3Store) delete_multipart_staging_key(key string) ! {
+	response := store.request(.delete, key, [], map[string]string{})!
+	if response.status_code !in [200, 204, 404] {
+		return error_with_code('S3 staging delete failed with HTTP ${response.status_code}', response.status_code)
+	}
+}

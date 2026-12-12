@@ -55,7 +55,7 @@ def verify_cid_reads(label, captured, previous=None, changed=True):
     return index
 
 
-def traced_s3_proxy(endpoint, before_request=None, observe=None):
+def traced_s3_proxy(endpoint, before_request=None, observe=None, drop_response=None, capture_reads=True):
     origin = urlsplit(endpoint)
 
     class TracedS3(BaseHTTPRequestHandler):
@@ -76,10 +76,13 @@ def traced_s3_proxy(endpoint, before_request=None, observe=None):
                 connection.request(self.command, self.path, body, dict(self.headers.items()))
                 response = connection.getresponse()
                 data = response.read()
-                if self.command == 'GET' and response.status == 200:
+                if capture_reads and self.command == 'GET' and response.status == 200:
                     trace_read(key, data)
                 if observe is not None:
                     observe(self.command, key, body, response.status, data)
+                if drop_response is not None and drop_response(self.command, self.path, response, data):
+                    self.close_connection = True
+                    return
                 self.send_response_only(response.status)
                 for name, value in response.getheaders():
                     if name.lower() not in ('content-length', 'transfer-encoding', 'connection'):
@@ -91,7 +94,7 @@ def traced_s3_proxy(endpoint, before_request=None, observe=None):
             finally:
                 connection.close()
 
-        do_GET = do_PUT = do_POST = forward
+        do_GET = do_PUT = do_POST = do_DELETE = forward
 
         def log_message(self, *args):
             pass

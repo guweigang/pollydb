@@ -1000,7 +1000,9 @@ fn rebuild_persistent_typed_indexes_for_changed_rows(root_dir string, tree Tree,
 	insert_ms := insert_sw.elapsed().milliseconds()
 	mut rebuild_sw := time.new_stopwatch()
 	use_patch_strategy := should_patch_reindex(items.len, changed_row_count, mutations.len)
-	rebuilt_tree := if use_patch_strategy {
+	rebuilt_tree := if item_map.len == 0 {
+		Tree{}
+	} else if use_patch_strategy {
 		tree.apply_mutations(mutations, cfg)!.tree
 	} else {
 		mut keys := item_map.keys()
@@ -2307,6 +2309,25 @@ fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]Aggrega
 			}
 		}
 	}
+	if metadata.multipart_receipts.len > 0 {
+		database_append_field(mut out, 'multipart_receipts_v1'.bytes())
+		keys := metadata.multipart_receipts.keys().sorted()
+		database_append_u32(mut out, u32(keys.len))
+		for id in keys {
+			receipt := metadata.multipart_receipts[id]
+			for value in [id, receipt.request, receipt.etag, receipt.commit_cid] {
+				database_append_field(mut out, value.bytes())
+			}
+			database_append_u8(mut out, if receipt.expired {
+				u8(2)
+			} else if receipt.rejected {
+				u8(1)
+			} else {
+				u8(0)
+			})
+		}
+	}
+
 	return out
 }
 
@@ -2480,6 +2501,28 @@ fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]Aggregat
 						columns: columns
 					}
 					catalog[table_name] = TypedTableSpec.new(table, spec.indexes)!
+				}
+			}
+			'multipart_receipts_v1' {
+				count := int(reader.read_u32()!)
+				for _ in 0 .. count {
+					id := reader.read_field()!.bytestr()
+					request := reader.read_field()!.bytestr()
+					etag := reader.read_field()!.bytestr()
+					commit := reader.read_field()!.bytestr()
+					state := reader.read_u8()!
+					receipt := S3MultipartReceipt{
+						id:         id
+						request:    request
+						etag:       etag
+						commit_cid: commit
+						rejected:   state == 1
+						expired:    state == 2
+					}
+					if id in metadata.multipart_receipts {
+						return error('duplicate multipart receipt')
+					}
+					metadata.multipart_receipts[id] = receipt
 				}
 			}
 			'retired_table_names_v1' {
@@ -4876,9 +4919,20 @@ fn (mut database PersistentDatabase) publish_database_working_set(mut set TypedW
 	snapshot := Snapshot.new_with_virtual_roots(normalized_tree, parents, meta, virtual_roots)
 	snapshot.persist_to_persistent(mut database.engine.repository.node_store, mut
 		database.engine.repository.commit_store)!
+	mut publication := catalog
+	if candidate := catalog {
+		if receipt := candidate.multipart_receipt {
+			data := if candidate.updated.len == 0 { candidate.expected } else { candidate.updated }
+			updated := catalog_with_multipart_receipt(data, S3MultipartReceipt{
+				...receipt
+				commit_cid: snapshot.commit.cid
+			})!
+			publication = CatalogPublication{ ...candidate, updated: updated }
+		}
+	}
 	branch := database.engine.repository.publish_branch_head_checked(set.branch_name, set.base_commit_cid,
-		snapshot.commit.cid, catalog, expected_source)!
-	update := BranchUpdate{branch: branch, snapshot: snapshot}
+		snapshot.commit.cid, publication, expected_source)!
+	update := BranchUpdate{ branch: branch, snapshot: snapshot }
 	set.sync_to_tree(update.snapshot.tree, update.snapshot.commit.cid)!
 	return BranchTypedWorkingSetResult{
 		update:             update
@@ -5019,10 +5073,13 @@ fn (spec TypedTableSpec) with_new_storage_id() !TypedTableSpec {
 
 // stage_table makes a new typed table visible in this transaction's working set.
 pub fn (mut session TransactionSession) stage_table(spec TypedTableSpec) ! {
-	if spec.indexes.any(it.is_fts()) {
+	session.stage_identified_table(spec.with_new_storage_id()!)!
+}
+
+fn (mut session TransactionSession) stage_identified_table(identified TypedTableSpec) ! {
+	if identified.indexes.any(it.is_fts()) {
 		return error('transactional table creation does not support FTS sidecars')
 	}
-	identified := spec.with_new_storage_id()!
 	session.working_set.tx.register_table(identified)!
 	session.working_set.specs << identified
 	session.new_tables << identified
@@ -7637,6 +7694,10 @@ pub fn (scheduler SnapshotReadScheduler) lookup_index_prefix_pair_from_async(lef
 }
 
 pub fn (mut session TransactionSession) commit(mut database PersistentDatabase, meta CommitMeta) !BranchTypedWorkingSetResult {
+	return session.commit_with_multipart_receipt(mut database, meta, none)
+}
+
+fn (mut session TransactionSession) commit_with_multipart_receipt(mut database PersistentDatabase, meta CommitMeta, receipt ?S3MultipartReceipt) !BranchTypedWorkingSetResult {
 	if session.root_dir != database.root_dir {
 		return error('transaction belongs to a different database')
 	}
@@ -7655,7 +7716,8 @@ pub fn (mut session TransactionSession) commit(mut database PersistentDatabase, 
 	}
 	if !session.has_catalog_changes() {
 		return database.commit_database_working_set(mut session.working_set, meta, CatalogPublication{
-			expected: session.catalog_revision
+			expected:          session.catalog_revision
+			multipart_receipt: receipt
 		}, !session.index_proofs_invalidated, session.rebuilt_sql_indexes.keys())
 	}
 	mut next := database.catalog.clone()
@@ -7689,14 +7751,26 @@ pub fn (mut session TransactionSession) commit(mut database PersistentDatabase, 
 	validate_sql_constraint_catalog(metadata.sql_table_constraints, next)!
 	revision := catalog_data(next, database.projectors, database.memory_capabilities, metadata)
 	result := database.commit_database_working_set(mut session.working_set, meta, CatalogPublication{
-		expected: session.catalog_revision
-		updated: revision
+		expected:                session.catalog_revision
+		multipart_receipt:       receipt
+		updated:                 revision
 		sequence_counter_checks: session.sequence_counter_checks
 	}, !session.index_proofs_invalidated, session.rebuilt_sql_indexes.keys())!
 	database.catalog = next
+	if completion := receipt {
+		metadata.multipart_receipts = metadata.multipart_receipts.clone()
+		metadata.multipart_receipts[completion.id] = S3MultipartReceipt{
+			...completion
+			commit_cid: result.update.branch.commit_cid
+		}
+	}
 	database.catalog_metadata = metadata
-	database.catalog_revision = revision
-	session.catalog_revision = revision
+	database.catalog_revision = if receipt == none {
+		revision
+	} else {
+		catalog_data(next, database.projectors, database.memory_capabilities, metadata)
+	}
+	session.catalog_revision = database.catalog_revision
 	session.new_tables.clear()
 	session.dropped_tables.clear()
 	session.updated_tables.clear()

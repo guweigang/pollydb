@@ -73,7 +73,7 @@ fn (mut plan S3SyncPlan) copy_s3_sync_markdown(mut source S3SyncSide, mut target
 		if raw !in available {
 			return error('missing source Markdown object for ${id}')
 		}
-		data := plan.stage_s3_markdown_file(mut source, mut target, available[raw], mut existing,
+		data := plan.stage_s3_sidecar_file(mut source, mut target, available[raw], mut existing,
 			mut known_parts, mut target_files, true)!
 		if sha256.sum(data).hex() != id[4..] {
 			return error('Markdown source hash mismatch for ${id}')
@@ -82,7 +82,7 @@ fn (mut plan S3SyncPlan) copy_s3_sync_markdown(mut source S3SyncSide, mut target
 			'markdown/occurrences/${key}.txt'] {
 			if file := available[path] {
 				root := path.starts_with('markdown/docs/')
-				contents := plan.stage_s3_markdown_file(mut source, mut target, file, mut existing,
+				contents := plan.stage_s3_sidecar_file(mut source, mut target, file, mut existing,
 					mut known_parts, mut target_files, root)!
 				if root {
 					chunks << contents.bytestr().split_into_lines().filter(it != '')
@@ -99,16 +99,16 @@ fn (mut plan S3SyncPlan) copy_s3_sync_markdown(mut source S3SyncSide, mut target
 		seen[id] = true
 		path := 'markdown/chunks/${markdown_file_key(id)}.bin'
 		file := available[path] or { return error('missing Markdown chunk ${id}') }
-		data := plan.stage_s3_markdown_file(mut source, mut target, file, mut existing,
+		data := plan.stage_s3_sidecar_file(mut source, mut target, file, mut existing,
 			mut known_parts, mut target_files, true)!
 		chunks << s3_sync_markdown_chunk_refs(data)!
 	}
 }
 
-fn (mut plan S3SyncPlan) stage_s3_markdown_file(mut source S3SyncSide, mut target S3SyncSide, file S3SeedFile, mut existing map[string]S3SeedFile, mut known_parts map[string]bool, mut target_files []S3SeedFile, read bool) ![]u8 {
+fn (mut plan S3SyncPlan) stage_s3_sidecar_file(mut source S3SyncSide, mut target S3SyncSide, file S3SeedFile, mut existing map[string]S3SeedFile, mut known_parts map[string]bool, mut target_files []S3SeedFile, read bool) ![]u8 {
 	present := file.path in existing
 	if present && (existing[file.path].parts != file.parts || existing[file.path].size != file.size) {
-		return error_with_code('target Markdown file differs: ${file.path}', 55000)
+		return error_with_code('target sidecar file differs: ${file.path}', 55000)
 	}
 	mut buffer := []u8{}
 	mut written := u64(0)
@@ -132,7 +132,7 @@ fn (mut plan S3SyncPlan) stage_s3_markdown_file(mut source S3SyncSide, mut targe
 		}
 	}
 	if read && written != file.size {
-		return error('S3 Markdown file size mismatch: ${file.path}')
+		return error('S3 sidecar file size mismatch: ${file.path}')
 	}
 	if !present {
 		existing[file.path] = file

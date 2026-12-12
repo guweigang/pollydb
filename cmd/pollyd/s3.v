@@ -81,7 +81,13 @@ fn load_s3_mounts(config S3Options, named []NamedDatabase, registry pollymeta.Re
 		'/${location.prefix}'
 	}
 	cache := os.join_path(config.cache_dir, sha256.hexhash('${base}\x00${config.endpoint}'))
+	registered := if named.len == 0 { registry.connectable_databases()! } else { map[string]pollymeta.Database{} }
 	for name in names {
+		if entry := registered[name] {
+			if entry.is_s3_managed_bucket() {
+				continue
+			}
+		}
 		root := storage.restore_s3_repository(mut store, name, cache) or {
 			eprintln('pollyd: cannot restore S3 database ${name}: ${err}')
 			continue
@@ -100,4 +106,20 @@ fn load_s3_mounts(config S3Options, named []NamedDatabase, registry pollymeta.Re
 fn (mount S3Mount) open(actor string) !&vsql.Connection {
 	mut repository := mount.repository
 	return pollysql.open_s3(mut repository, actor)
+}
+
+fn (config S3Options) bucket_backend_root() !string {
+	location := storage.parse_s3_location(config.uri)!
+	return 's3://' + location.bucket + if location.prefix == '' { '' } else { '/${location.prefix}' }
+}
+
+// The Meta binding for an API-created bucket contains its stable repository ID.
+fn (config S3Options) managed_bucket_mount(entry pollymeta.Database) !S3Mount {
+	base := config.bucket_backend_root()!
+	id := os.base(entry.location)
+	if !entry.is_s3_managed_bucket() || entry.location != '${base}/repos/${id}' {
+		return error('bucket is not in the configured S3 backend')
+	}
+	cache := os.join_path(config.cache_dir, sha256.hexhash('${base}\x00${config.endpoint}'))
+	return S3Mount{storage.S3MountedRepository.new(id, cache, config.object_store()!)!, entry}
 }

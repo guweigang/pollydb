@@ -39,6 +39,7 @@ mut:
 	commits        map[string]Commit
 	nodes          map[string]bool
 	markdown_ids   map[string]bool
+	object_blobs   map[string]bool
 	staged         map[string]bool
 	nodes_copied   int
 	commits_copied int
@@ -106,7 +107,7 @@ pub fn sync_s3_branch(mut source_store S3PublicationStore, mut target_store S3Pu
 			}
 			return error_with_code('target branch has diverged (source ${source_head}, target ${target_head})', 40001)
 		}
-		catalog := catalog_for_repository_import(into.catalog, from.catalog)!
+		catalog := s3_sync_catalog_for_import(into.catalog, from.catalog)!
 		if !planned {
 			plan.walk_s3_sync_nodes(mut source, mut target, from.index.nodes, into.index.nodes)!
 			planned = true
@@ -211,6 +212,8 @@ fn (mut side S3SyncSide) s3_sync_contains(inventory map[string]string, head stri
 }
 
 fn (mut plan S3SyncPlan) walk_s3_sync_nodes(mut source S3SyncSide, mut target S3SyncSide, from map[string]string, into map[string]string) ! {
+	object_codec := TypedRowCodec.new(s3_endpoint_table_spec()!.table)
+	object_row_prefix := database_table_row_prefix(s3_endpoint_table_name)
 	mut queue := []string{}
 	for _, commit in plan.commits {
 		queue << commit.root_cid
@@ -241,6 +244,10 @@ fn (mut plan S3SyncPlan) walk_s3_sync_nodes(mut source S3SyncSide, mut target S3
 			}
 		} else {
 			for i in 0 .. layout.item_count {
+				if has_prefix_bytes(layout.key_view(i), object_row_prefix) {
+					blob := s3_endpoint_sync_blob(object_codec, layout.value_view(i))!
+					plan.object_blobs[blob] = true
+				}
 				for id in s3_sync_markdown_refs(layout.value_view(i)) {
 					plan.markdown_ids[id] = true
 				}
@@ -287,6 +294,7 @@ fn (mut plan S3SyncPlan) prepare_s3_sync_update(mut source S3SyncSide, mut targe
 	mut files := into.index.files.filter(it.path !in ['repo.meta', 'branch_heads.journal',
 		'checkpoint.journal'])
 	plan.copy_s3_sync_markdown(mut source, mut target, from.index.files, mut files)!
+	plan.copy_s3_endpoint_blobs(mut source, mut target, from.index.files, mut files)!
 	mut catalog_digest := into.snapshot.manifest.catalog
 	if catalog.updated.len > 0 {
 		files = files.filter(it.path != 'catalog.meta')

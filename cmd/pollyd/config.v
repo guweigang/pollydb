@@ -13,6 +13,7 @@ mut:
 	trust_local bool
 	databases   []NamedDatabase
 	s3          S3Options
+	s3_api      S3ApiOptions
 }
 
 struct S3Options {
@@ -86,6 +87,7 @@ fn read_daemon_config(path string) !DaemonConfig {
 			}
 			'databases' { config.databases = read_config_mounts(value, base)! }
 			's3' { config.s3 = read_s3_config(value, base)! }
+			's3_api' { config.s3_api = read_s3_api_config(value, base)! }
 			else { return error('unknown field ${field}') }
 		}
 	}
@@ -226,4 +228,77 @@ fn validate_database_mounts(databases []NamedDatabase, s3 S3Options) ! {
 			return error('database ${database.name} requires a path')
 		}
 	}
+}
+
+struct S3ApiOptions {
+mut:
+	addr          string
+	region        string = 'us-east-1'
+	access_key_id string
+	secret_env    string = 'POLLY_S3_API_SECRET'
+	credentials_file string
+	multipart_ttl_seconds i64 = 86400
+	multipart_gc_interval_seconds i64 = 300
+	user          string
+	databases     []string
+}
+
+fn read_s3_api_config(value toml.Any, base string) !S3ApiOptions {
+	if value !is map[string]toml.Any {
+		return error('s3_api must be a table')
+	}
+	mut api := S3ApiOptions{}
+	for field, item in value {
+		match field {
+			'addr' { api.addr = config_string(item, 's3_api.addr')! }
+			'region' { api.region = config_string(item, 's3_api.region')! }
+			'access_key_id' { api.access_key_id = config_string(item, 's3_api.access_key_id')! }
+			'secret_env' { api.secret_env = config_string(item, 's3_api.secret_env')! }
+			'user' { api.user = config_string(item, 's3_api.user')! }
+			'credentials_file' {
+				api.credentials_file = resolve_daemon_path(base, config_string(item, 's3_api.credentials_file')!)
+			}
+			'multipart_ttl_seconds', 'multipart_gc_interval_seconds' {
+				if item !is int && item !is i64 {
+					return error('s3_api.${field} must be a positive integer')
+				}
+				seconds := item.i64()
+				if seconds < 1 || seconds > 31536000 {
+					return error('s3_api.${field} must be between 1 and 31536000')
+				}
+				if field == 'multipart_ttl_seconds' {
+					api.multipart_ttl_seconds = seconds
+				} else {
+					api.multipart_gc_interval_seconds = seconds
+				}
+			}
+			'databases' {
+				if item is []toml.Any {
+					for entry in item {
+						api.databases << config_string(entry, 's3_api.databases entry')!
+					}
+				} else if item is string && item == '*' {
+					api.databases = ['*']
+				} else {
+					return error('s3_api.databases must be a database name array or "*"')
+				}
+			}
+			else { return error('unknown s3_api field ${field}') }
+		}
+	}
+
+	if api.addr == '' || api.region == '' || api.databases.len == 0 {
+		return error('s3_api requires addr, region and databases')
+	}
+	if api.credentials_file == '' {
+		if api.access_key_id == '' || api.secret_env == '' || api.user == '' {
+			return error('s3_api requires credentials_file or access_key_id, secret_env and user')
+		}
+	} else if api.access_key_id != '' || api.user != '' {
+		return error('s3_api.credentials_file is mutually exclusive with access_key_id and user')
+	}
+	if api.databases != ['*'] && api.databases.any(!pollymeta.valid_database_name(it)) {
+		return error('invalid database name in s3_api.databases')
+	}
+	return api
 }

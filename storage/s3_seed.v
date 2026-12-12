@@ -10,7 +10,7 @@ const s3_seed_part_size = 8 * 1024 * 1024
 const s3_seed_files = ['repo.meta', 'nodes.chunk', 'commits.chunk', 'branch_heads.journal',
 	'checkpoint.journal', 'catalog.meta', 'refs.json']
 const s3_seed_directories = ['markdown/chunks', 'markdown/docs', 'markdown/manifests',
-	'markdown/sources', 'markdown/occurrences', 'sequence-counters']
+	'markdown/sources', 'markdown/occurrences', 'sequence-counters', s3_endpoint_blob_dir]
 
 struct S3SeedFile {
 	path  string
@@ -445,4 +445,27 @@ fn matches_s3_seed_file(root string, file S3SeedFile) bool {
 		return sha256.sum(data).hex()
 	}) or { return false }
 	return parts == file.parts
+}
+
+// Initialize the repository for a Meta-managed bucket. Meta publishes the name
+// after this succeeds, so the legacy import binding is unnecessary.
+pub fn initialize_s3_managed_bucket(mut store S3PublicationStore, root string) !string {
+	id := 's3-bucket-' + rand.uuid_v4()
+	publisher := S3RepositoryPublisher.new(id)!
+	replay_checkpoint_journal(root)!
+	repo := load_repository_heads(repository_metadata_path(root), 'main')!
+	index := index_s3_seed(root, s3_cid_index_version)!
+	catalog, index_digest := upload_s3_seed(mut store, publisher, root, index,
+		json2.encode(index).bytes(), map[string]bool{}, S3SeedIndex{})!
+	mut branches := repo.branches.clone()
+	if repo.default_branch !in branches {
+		branches[repo.default_branch] = ''
+	}
+	publisher.publish(mut store, none, S3RepositoryUpdate{
+		default_branch: repo.default_branch
+		branches: branches
+		catalog: catalog
+		object_index: index_digest
+	})!
+	return id
 }

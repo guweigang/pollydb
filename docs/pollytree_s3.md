@@ -8,6 +8,27 @@
 
 S3 传输复用 V 标准库 `net.s3` 的 SigV4、对象路径和 `ListObjectsV2`。`HEAD` 等条件请求通过 `net.s3.sign_request` 和 `net.http` 保留 ETag、`304`、`412` 和其他状态，并关闭 PUT 的连接池自动重放。[V 标准库 `net.s3`](https://modules.vlang.io/net.s3.html)
 
+## 首版交付范围
+
+首版约定的 S3 存储、S3 客户端 API 和组间同步功能已实现。部署时可以按需启用。
+
+| 场景 | 能力与配置 |
+| --- | --- |
+| 多台 `pollyd` 共享一个 S3 仓库 | 通过 `[s3]` 或 CLI 按库名或 `*` 选择 PollyTree 库。支持本地库导入、冷启动恢复、已有缓存按缺失 CID 追赶、SQL 事务、序列和分支操作。各节点用仓库的条件 `HEAD` 提交。[部署步骤](#部署两台-pollyd-共享一个-aws-s3-仓库) |
+| S3 客户端访问 PollyTree | 启用 `[s3_api]`，用独立的 SigV4 入口访问本地或 S3 后端的库。支持对象读写与列举、条件写、单个及批量删除、预签名 URL、multipart 续传、临时块回收、流式传输和独立凭据轮换。Meta 模式支持创建、查询区域及删除托管 bucket。[S3 API 部署指南](pollytree_s3_api.md) · [Multipart 设计与测试](pollytree_s3_multipart.md) |
+| 两组 `pollyd` 各用一个 S3 仓库 | 通过两端 `pollyd` 的 Polly-Link 执行单向、单分支快进 PUSH/PULL。每组仅访问自己的 S3 仓库，目标仓库通过条件发布处理并发写入。[两组配置与命令](pollytree_s3_group_sync.md) |
+
+S3 API 首版使用 path-style 地址。Multipart 分片支持固定 `Content-Length` 的流式上传，下载支持流式响应和 Range。单次 PUT 上限 8 MiB，multipart 单片上限 128 MiB，完整对象上限 5 GiB。AWS `aws-chunked` 逐块签名、Bucket Policy、ACL 和 S3 版本控制配置留待后续。
+
+### MinIO 验收记录
+
+| 场景 | 验证内容 |
+| --- | --- |
+| 共享仓库 | 空缓存启动、已有缓存只下载缺失节点和提交、双节点写冲突保留已提交的数据、并发取号和分支可见性。[导入与恢复测试](../scripts/pgwire_s3_seed.py) |
+| 组间快进 | PUSH/PULL 通过 Polly-Link 传输目标缺失的 CID，重复同步复用已有数据，目标分支的并发提交得到保留。[组间同步测试](../scripts/pgwire_s3_group_sync.py) |
+| 对象与 multipart | 条件写、预签名 URL、批量删除、跨节点列举和续传、Complete 响应丢失后重试返回同一提交 CID、删除后历史对象仍可读。[对象 API 测试](../scripts/pgwire_s3_api.py) · [Multipart 测试](../scripts/pgwire_s3_multipart.py) |
+| 运维与 bucket | 288 MiB 对象下载与 Range、在线轮换与吊销凭据、过期暂存块回收及历史分片保留、并发建桶、空桶删除保护、重启恢复和同名重建。[运维测试](../scripts/pgwire_s3_ops.py) · [Bucket 测试](../scripts/pgwire_s3_buckets.py) |
+
 ## 部署两台 pollyd 共享一个 AWS S3 仓库
 
 这个部署示例让 `polly-a` 和 `polly-b` 同时服务生产 `orders` 库。两台节点使用同一个 AWS S3 桶、前缀和库名，因此读写同一个仓库 ID 和 `HEAD`。Meta、授权和缓存保存在各自节点上。
@@ -92,7 +113,7 @@ databases = ["orders", "inventory"]
 cache_dir = "/var/cache/pollyd/s3"
 ```
 
-`databases = "*"` 选择 `pollytree` 库。在 Meta 模式下，启动时枚举 S3 上所有已绑定的库。导入新库后重启节点即可发现它。命令行支持逗号分隔名单和带引号的 `'*'`。
+`databases = "*"` 选择 `pollytree` 库。在 Meta 模式下，启动时枚举 S3 前缀中的共享库名绑定。用 `s3-import` 导入新库后，重启节点即可发现它。命令行支持逗号分隔名单和带引号的 `'*'`。
 
 ```sh
 pollyd --s3-uri s3://polly-prod/production \
@@ -158,7 +179,7 @@ python3 scripts/pgwire_s3_seed.py
 ### 解析库的位置
 
 - **打开已有库。** 显式名单直接查询同名 S3 绑定，Meta 模式下的 `*` 枚举远端绑定。S3 名单可以预先包含尚未创建的库。已声明的挂载缺少远端绑定时，该库不可用。
-- **创建库。** 当前使用 `s3-import` 发布初始快照，随后以 `If-None-Match: *` 绑定库名。命中 S3 选择器的 `CREATE DATABASE … ENGINE pollytree` 返回 `0A000`。后续 SQL 建库会复用库名绑定协议。
+- **创建库。** 通过 `s3-import` 发布初始快照时，以 `If-None-Match: *` 创建共享库名绑定。S3 API 的 `CreateBucket` 则将托管库名绑定登记在当前 Meta 中，由该 Meta 管理。命中 S3 选择器的 PostgreSQL `CREATE DATABASE … ENGINE pollytree` 返回 `0A000`。[Bucket 生命周期](pollytree_s3_api.md#bucket-生命周期)
 - **处理重名和切换。** 已有数据的本地库被选中、但缺少对应迁移记录时，报告需要迁移。远端发现遇到同名本地库时，要求验证仓库身份后才能挂载。已经迁移的库在取消选择后也不能自动用旧本地目录继续写。单库挂载失败或 S3 暂时不可用时，其余本地库仍可服务。
 
 ## 对象布局与迁移
@@ -202,14 +223,14 @@ V1 文件分片仓库仍可挂载。升级所有共享该仓库的 pollyd 后，
 | 1. 统一配置和路由 | 在 [`cmd/pollyd`](../cmd/pollyd/main.v) 增加 TOML、CLI、合并和校验，将同一个库后端解析器接到 [`--db`](../cmd/pollyd/databases.v)、[Meta 打开与建库](../cmd/pollyd/catalog.v)。[`pollymeta`](../pollymeta/registry.v) 记录远端身份和位置，认证与授权使用对应的数据库 ID。 |
 | 2. 导入和启动 | 增加 S3 读取、条件写入、CID 对象和快照缓存。以现有 [`storage/sync.v`](../storage/sync.v) 的 CID 增量逻辑和编码为基础，补齐 [`Markdown`](../storage/markdown_store.v) 对象及其它权威元数据的导入和恢复。 |
 | 3. 统一发布 | 在 [`storage/backend_interfaces.v`](../storage/backend_interfaces.v)、[`engine.v`](../storage/engine.v) 和 [`repository.v`](../storage/repository.v) 抽出快照读取与条件发布边界。本地使用现有 journal，S3 使用 `HEAD`。[`pollysql`](../pollysql/connection.v) 接入事务、catalog 读取与写入、分支操作和 sequence。 |
-| 4. 切断本地写入旁路 | 核对 [`HTTP 路由`](../cmd/pollyd/http.v)、[`仓库操作`](../storage/repository_sql_ops.v)、本地 CLI 和派生索引任务。S3 模式优先交付 PostgreSQL，尚未经远端发布入口的 Polly-Link、GitHub 写操作及 tag、remote 修改须明确拒绝。 |
+| 4. 切断本地写入旁路 | 核对 [`HTTP 路由`](../cmd/pollyd/http.v)、[`仓库操作`](../storage/repository_sql_ops.v)、本地 CLI 和派生索引任务。组间 Polly-Link 快进和 S3 API 对象写入使用远端发布协议。未接入该协议的写操作须明确拒绝。 |
 
 ## 验收
 
 | 场景 | 预期 |
 | --- | --- |
 | CLI 和 TOML 等价，启动混合库 | 同一组 `orders`、`inventory`、`archive`、`scratch` 分别路由到 S3 `pollytree`、本地 `pollytree`、`file`、`memory`。覆盖配置优先级、相对路径及重复名单。 |
-| 通配符和新建库 | `*` 只选择 `pollytree`，新建库可被另一节点发现。同名并发建库只出现一个有效绑定。已有本地库缺少迁移记录时不能默认为空远端库。 |
+| 通配符和库名绑定 | `*` 只选择 `pollytree`。经 `s3-import` 发布的共享绑定可被另一节点重启发现。同名并发导入只发布一个有效绑定。已有本地库缺少迁移记录时不能默认为空远端库。 |
 | 空缓存加入和重启 | B 从 S3 打开 catalog、当前分支、Markdown 和历史提交。A 在 B 启动期间提交，B 可在打开一致快照后追到最新版本。 |
 | 跨节点可见性和冲突 | A 成功 `COMMIT` 后，B 的下一笔事务读到新值。已经开启的事务保留原快照。双写同一分支时没有覆盖提交，写不同库时可以并行发布。 |
 | DDL、分支和 sequence | DDL 与分支头同时生效。两节点并发取同一非循环 sequence 的值无重复，行事务回滚不回退已提交的计数器推进。 |

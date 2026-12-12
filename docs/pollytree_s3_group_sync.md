@@ -38,6 +38,8 @@ peer_name = "group_b"
 
 每组先确保自己的前缀中已经存在 `orders` 的库名绑定。导入前先放好下节的路由文件，或在导入专用配置里省略 `peer_config` 和 `peer_name`。初次部署可以用同一份停写的本地快照，分别在两组执行 `pollyd s3-import --config /etc/pollyd/pollyd.toml --database orders --from /srv/polly/orders`。这样两组的 `main` 从同一个提交开始。若 B 已有库，先确认其 `main` 是 A 的祖先。同名库以及从相同初始快照派生的仓库 ID 可以相同，仓库身份以 S3 服务、桶、前缀和绑定解析得到的仓库 ID 一起判断。
 
+本部署通过 `s3-import` 为每组建立共享库名绑定，使组内使用独立 Meta 的节点都能发现同一个仓库。S3 API 的 `CreateBucket` 在接收请求的 Meta 下登记库名。[Bucket 生命周期](pollytree_s3_api.md#bucket-生命周期)
+
 每台节点执行 `pollyd --config /etc/pollyd/pollyd.toml`，使用本机 Meta 和缓存，以及本组前缀的读写凭证。只在对外承担同步的节点配置 `peer_config` 和 `peer_name`；同步端必须启用 PollyHub 认证。跨主机在各节点前配置 HTTPS 入口，保留授权头并使用可信 CA 证书。本地验收可用回环 HTTP。B 完成一次组间同步后，组内节点在新事务检查本组 `HEAD` 时追上，已经开启的事务继续使用原快照。[组内部署、Meta 和授权](pollytree_s3.md#部署两台-pollyd-共享一个-aws-s3-仓库)
 
 ## 同步路由和命令
@@ -84,7 +86,7 @@ polly sync pull --config /etc/polly/polly-sync.toml --route orders_main
 1. **固定源快照。** 解析两边的库名绑定并读取各自的 `HEAD`。本次操作以 A 的不可变清单和指定分支提交为准，包括本次操作内的重试。A 可以继续接受写入。
 2. **判断目标能否快进。** 两个分支头相同则结束。这个命令以分支推进为入口，同一个分支头上的独立 catalog 变更不会触发同步。B 的分支头是固定源提交的祖先时继续。B 已包含该源提交且分支头更远时，返回 `target_ahead`。双方分叉则返回 `40001`，等待显式合并后重跑。目标分支不存在时按路由设置处理。
 3. **选择真正缺失的 CID。** 从固定的源提交遍历提交父链、数据树和虚拟根，用 B 的完整 V2 CID 索引检查存在性。B 的其他分支已有的 CID 也可复用。遍历会从 B 读取已有对象的结构和引用，A 的 CID 载荷只在 B 缺少该对象时读取并传输。B 前缀中已上传但未发布的对象也可在核对摘要后复用。相同类型和 CID 在两个索引中对应不同摘要时，报数据完整性错误。
-4. **复制对象和必需元数据。** B 通过认证 Polly-Link 请求 A 提供缺失对象，核对类型、CID 和 SHA-256，再向本组的 S3 条件 `PUT`。补齐源分支引用的 Markdown 原文和清单，同路径不同内容且无法安全合并时中止。Catalog 采用现有导入规则，双方一致时复用，空目标按规则导入，其他差异报冲突。两边任一 catalog 含 SQL sequence 时首版拒绝同步，避免把各自推进的计数器合到一起。Meta、账号和授权仍由各组管理。[现有 catalog 导入规则](../storage/repository_sql_ops.v)
+4. **复制对象和必需元数据。** B 通过认证 Polly-Link 请求 A 提供缺失对象，核对类型、CID 和 SHA-256，再向本组的 S3 条件 `PUT`。补齐源分支引用的 Markdown 原文和清单，以及同步提交引用的 S3 API 对象内容，包括 multipart 清单和分片。同路径不同内容且无法安全合并时中止。两组各自保留上传会话和完成回执。Catalog 采用现有导入规则，双方一致时复用，空目标按规则导入，其他差异报冲突。两边任一 catalog 含 SQL sequence 时首版拒绝同步，避免把各自推进的计数器合到一起。Meta、账号和授权仍由各组管理。[现有 catalog 导入规则](../storage/repository_sql_ops.v)
 5. **发布目标快照。** 从 B 的最新清单和索引出发，合入已校验的 CID 对象、必要元数据以及更新后的目标分支头。与分支头对应的 `repo.meta` 和分支 journal 文件必须和新清单一致。新清单使用 B 的仓库 ID，其父清单指向 B 本次读取的清单。全部对象、索引和文件就绪后写入新清单，再用该次读取的 ETag 条件写 B 的 `HEAD`。B 的其他分支和默认分支设置从最新目标快照保留。[CID 增量和对象校验](../storage/s3_cids.v) · [S3 条件发布](../storage/s3_publication.v)
 
 ## 目标并发写入
@@ -107,6 +109,7 @@ polly sync pull --config /etc/polly/polly-sync.toml --route orders_main
 - `cmd/polly` 解析 TOML 路由并用 Polly-Link 发起操作。要发布的配置和仓库授权由两个 `pollyd` 各自校验。
 - `storage/s3_sync.v` 实现跨仓库快进，使用 PollySync 兼容的提交和节点编码、V2 CID 索引以及 S3 的条件发布和结果确认。B 的 SQL 写入权限和事务语义继续走原入口。
 - MinIO 验收用两个前缀、每组至少两台 pollyd。核对组内可见性、PUSH 与 PULL 的方向、重复调用零 CID 传输、跨分支复用已存在 CID，以及 B 组任一节点在新事务中读到同步结果。
+- MinIO 脚本还验证普通对象和 multipart 对象通过 Polly-Link 同步，删除提交同步后目标分支看不到该对象，通过历史提交仍能下载。
 - MinIO 脚本用测试屏障停在读取 B 的 ETag 与写 `HEAD` 之间，验证目标分支和其他分支的并发写入。它还验证清单发布失败后重试复用 CID，以及双向配置和 sequence 库被拒绝。发布响应丢失的结果确认由现有 S3 发布单测覆盖。
 
 使用已构建的 `build/polly` 和 `build/pollyd`，在本地准备两个凭证独立的 MinIO 服务并在两边预建同名测试桶。脚本从 `POLLY_SMOKE_A_S3_ENDPOINT`、`POLLY_SMOKE_B_S3_ENDPOINT` 读取两个地址，从 `POLLY_SMOKE_{A,B}_AWS_ACCESS_KEY_ID` 和 `POLLY_SMOKE_{A,B}_AWS_SECRET_ACCESS_KEY` 注入各组测试凭证，并使用 `POLLY_SMOKE_S3_BUCKET` 指定桶。每个服务节点只收到所属组的 S3 凭证，CLI 进程只收到 HTTP token。脚本记录 Polly-Link 读请求、S3 对象 GET/PUT 和目标 HEAD 的条件冲突。

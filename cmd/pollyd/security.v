@@ -99,6 +99,15 @@ fn (session HubSession) check_pg(state pollyhub.SecurityState, request vsql.SqlA
 	if database_id == '' {
 		return
 	}
+	if entry := session.database {
+		if session.registry.is_managed_bucket(entry) {
+			entries := session.registry.connectable_databases()!
+			current := entries[entry.connection_name] or { return error('bucket is archived') }
+			if current.id != entry.id {
+				return error('bucket is archived')
+			}
+		}
+	}
 	role := match request.level {
 		.reader { pollyhub.RepoRole.reader }
 		.writer { pollyhub.RepoRole.writer }

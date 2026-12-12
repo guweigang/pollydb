@@ -37,6 +37,7 @@ struct DaemonOptions {
 	discover_from_meta bool
 	trust_local        bool
 	s3                 S3Options
+	s3_api             S3ApiOptions
 }
 
 fn parse_daemon_options(args []string) !DaemonOptions {
@@ -116,6 +117,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 			pg_port:     pg_port
 			trust_local: trust_local
 			s3:          s3
+			s3_api:      config.s3_api
 			http_addr:   if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
 		}
 	}
@@ -125,6 +127,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 			pg_port:            pg_port
 			trust_local:        trust_local
 			s3:                 s3
+			s3_api:             config.s3_api
 			http_addr:          if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
 		}
 	}
@@ -133,6 +136,9 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 	}
 	if http_addr != '' && (engine != .pollytree || positional.len > 2) {
 		return error('--http-addr requires a PollyTree HTTP service without a positional HTTP address')
+	}
+	if config.s3_api.addr != '' && engine != .pollytree {
+		return error('s3_api requires a PollyTree repository')
 	}
 	match engine {
 		.pollytree {
@@ -146,6 +152,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				} else {
 					os.getwd()
 				}
+				s3_api:      config.s3_api
 				branch:      if positional.len > 1 { positional[1] } else { '' }
 				http_addr:   if positional.len > 2 {
 					positional[2]
@@ -227,6 +234,9 @@ fn run_daemon(options DaemonOptions) ! {
 	}
 	state := registry.read_security()!
 	secured := state.users.len > 0
+	if !secured && options.s3_api.addr != '' {
+		return error('s3_api requires authenticated pollyd')
+	}
 	if !secured && !options.trust_local {
 		return error('initialize PollyHub first with pollyd auth-bootstrap USER')
 	}

@@ -4,6 +4,7 @@ pub const default_sql_schema = 'PUBLIC'
 
 struct CatalogMetadata {
 mut:
+	multipart_receipts    map[string]S3MultipartReceipt
 	retired_table_names   map[string]bool
 	sql_schemas           map[string]bool
 	sql_sequences         map[string]SQLSequence

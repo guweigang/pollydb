@@ -12,6 +12,8 @@ pub const maintenance_database = 'postgres'
 
 pub type ManagedDatabaseCreator = fn (string) !
 
+pub type ManagedBucketCreator = fn (string) !string
+
 fn (registry Registry) daemon_lock_path() string {
 	return os.join_path(registry.root, 'pollyd.lock')
 }
@@ -88,6 +90,17 @@ pub fn (registry Registry) create_managed_database(name string, engine string, i
 }
 
 pub fn (registry Registry) create_managed_database_owned(name string, engine string, owner_user_id string, initialize ManagedDatabaseCreator) !Database {
+	return registry.create_managed_entry(name, engine, owner_user_id, false, fn [initialize] (path string) !string {
+		initialize(path)!
+		return ''
+	})
+}
+
+pub fn (registry Registry) create_managed_bucket(name string, owner_user_id string, initialize ManagedBucketCreator) !Database {
+	return registry.create_managed_entry(name, 'pollytree', owner_user_id, true, initialize)
+}
+
+fn (registry Registry) create_managed_entry(name string, engine string, owner_user_id string, bucket bool, initialize ManagedBucketCreator) !Database {
 	if !valid_database_name(name) || internal_database_alias(name) {
 		return error('invalid database name: ${name}')
 	}
@@ -108,6 +121,9 @@ pub fn (registry Registry) create_managed_database_owned(name string, engine str
 	session := db.open_session(registry_branch)!
 	session.get_row(mut db, users_table, owner_user_id.bytes())!
 	for entry in read_registry_databases(mut db)! {
+		if entry.state == 'archived' {
+			continue
+		}
 		if (entry.name == name && (entry.engine != 'memory' || entry.state == 'open'))
 			|| (registry.is_durable(entry) && (preferred_database_name(entry) == name
 				|| stable_database_name(entry) == name)) {
@@ -117,20 +133,22 @@ pub fn (registry Registry) create_managed_database_owned(name string, engine str
 	mut directory := ''
 	mut location := ''
 	mut publication_attempted := false
+	mut remote := false
 	defer {
-		if !publication_attempted && directory != '' {
+		if (!publication_attempted || remote) && directory != '' {
 			os.rmdir_all(directory) or {}
 		}
 	}
 	if engine != 'memory' {
-		managed := os.join_path(registry.root, 'managed')
+		managed := os.join_path(registry.root, if bucket { 'managed-buckets' } else { 'managed' })
 		os.mkdir_all(managed)!
 		candidate := os.join_path(managed, rand.uuid_v4())
 		os.mkdir(candidate)!
 		directory = candidate
 		location = os.join_path(directory, if engine == 'file' { name + '.pollydb' } else { name })
-		initialize(location)!
-		location = os.real_path(location)
+		backend := initialize(location)!
+		remote = backend != ''
+		location = if remote { backend } else { os.real_path(location) }
 	}
 	id := if engine == 'memory' {
 		rand.uuid_v4()
@@ -160,7 +178,7 @@ pub fn (registry Registry) create_managed_database_owned(name string, engine str
 		id:          rand.uuid_v4()
 		database_id: entry.id
 		branch:      entry.default_branch
-		operation:   'create'
+		operation:   if bucket { 'create_bucket' } else { 'create' }
 		occurred_at: now
 		recorded_at: now
 	})

@@ -145,6 +145,12 @@ fn run_named_databases(options DaemonOptions, secured bool) ! {
 			none
 		} }, options.http_addr)!
 	}
+	start_s3_api(S3ApiHandler{
+		config: options.s3_api
+		registry: registry
+		entries: mounts.entries
+		mounts: mounts.s3_mounts
+	})!
 	if secured {
 		serve_hub_pg(mut listener, registry, fn [registry, mounts] (user_name string, database string) !pollypg.PgDatabaseSession {
 			user := registry.read_security()!.active_user(user_name) or { return hub_permission_error(err) }
@@ -210,6 +216,14 @@ fn run_meta_databases(options DaemonOptions, secured bool) ! {
 	} else {
 		none
 	} }, options.http_addr)!
+	start_s3_api(S3ApiHandler{
+		config: options.s3_api
+		registry: registry
+		discover: true
+		backend_config: options.s3
+		mounts: catalog.s3_mounts
+		gate: gate
+	})!
 	if restored {
 		consume_daemon_memory(registry)!
 	}
@@ -243,6 +257,11 @@ fn run_secure_single(options DaemonOptions, mut registry pollymeta.Registry, def
 			security:       registry
 		}, options.http_addr)!
 	}
+	start_s3_api(S3ApiHandler{
+		config: options.s3_api
+		registry: registry
+		entries: {entry.connection_name: entry}
+	})!
 	wanted_branch := if options.branch == '' { default_branch } else { options.branch }
 	serve_hub_pg(mut listener, registry, fn [registry, entry, factory, default_branch, wanted_branch] (user_name string, database string) !pollypg.PgDatabaseSession {
 		user := registry.read_security()!.active_user(user_name) or { return hub_permission_error(err) }

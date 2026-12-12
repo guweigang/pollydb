@@ -14,6 +14,8 @@ import tempfile
 import threading
 import uuid
 
+from pgwire_s3_api import ACCESS, SECRET, client, field
+from pgwire_s3_multipart import completion_body
 from pgwire_s3_seed import connect, open_session, port_number, run, start_node, traced_s3_proxy
 
 
@@ -102,6 +104,7 @@ def main():
         s3_proxies = {group: proxy(endpoint, before_request, observe)
                       for group, endpoint in endpoints.items()}
         http_ports = {group: port_number() for group in endpoints}
+        object_ports = {group: port_number() for group in endpoints}
         peer_urls = {group: proxy(f'http://127.0.0.1:{port}', None, record_peer)
                      for group, port in http_ports.items()}
         settings = root / 'sync.toml'
@@ -148,8 +151,12 @@ def main():
                 http_port = http_ports[group] if node == 0 else 0
                 cfg.write_text(f'pg_port={port}\nhttp_addr="127.0.0.1:{http_port}"\n'
                                + config + f'databases=["orders"]\ncache_dir="{name}-cache"\n'
-                               + (f'peer_config="{settings}"\npeer_name="{group}"\n' if node == 0 else ''))
-                daemon_env = dict(group_env, POLLYTREE_META_DIR=str(root / f'{name}-meta'))
+                               + (f'peer_config="{settings}"\npeer_name="{group}"\n'
+                                  f'[s3_api]\naddr="127.0.0.1:{object_ports[group]}"\n'
+                                  f'access_key_id="{ACCESS}"\nuser="admin"\ndatabases=["orders"]\n'
+                                  if node == 0 else ''))
+                daemon_env = dict(group_env, POLLYTREE_META_DIR=str(root / f'{name}-meta'),
+                                  POLLY_S3_API_SECRET=SECRET)
                 auth = subprocess.run([pollyd, 'auth-bootstrap', 'admin'], env=daemon_env,
                                       input=password + '\n', capture_output=True, text=True, timeout=20)
                 assert auth.returncode == 0, auth.stderr
@@ -278,6 +285,35 @@ def main():
         assert sql('b', "SELECT markdown_metric(body, 'headings') FROM notes WHERE id=1", node=1) == '1'
         assert sql('b', 'SWITCH BRANCH concurrent; SELECT balance FROM items WHERE id=55; SWITCH BRANCH main;', node=1) == '550'
         print('PULL retried after a concurrent write to another target branch and retained both changes.', flush=True)
+
+        a_objects, b_objects = (client(object_ports[group]) for group in ('a', 'b'))
+        object_path = '/orders/branches/main/synchronized.bin'
+        payload = b'PollyTree object\x00\xff'
+        put = a_objects('PUT', object_path, body=payload)[1]
+        b_objects('GET', object_path, 404)
+        assert sync('push')['status'] == 'applied'
+        assert b_objects('GET', object_path)[2] == payload
+        commit = put['x-polly-commit']
+        assert b_objects('GET', f'/orders/commits/{commit}/synchronized.bin')[2] == payload
+        print('Polly-Link transferred the object directory and its referenced payload.', flush=True)
+
+        multipart_path = '/orders/branches/main/multipart.bin'
+        upload_id, = field(a_objects('POST', multipart_path + '?uploads', body=b'')[2], 's3:UploadId')
+        first, last = b'X' * (5 * 1024 * 1024), b'last part'
+        suffix = f'uploadId={upload_id}'
+        _, part1, _ = a_objects('PUT', multipart_path + '?partNumber=1&' + suffix, body=first)
+        _, part2, _ = a_objects('PUT', multipart_path + '?partNumber=2&' + suffix, body=last)
+        complete = completion_body(part1['etag'], part2['etag'])
+        completed = a_objects('POST', multipart_path + '?' + suffix, body=complete)[1]
+        assert sync('push')['status'] == 'applied'
+        assert b_objects('GET', multipart_path)[2] == first + last
+        b_objects('GET', multipart_path + '?' + suffix, 404)
+        a_objects('DELETE', multipart_path, 204, headers=(f'If-Match: {completed["etag"]}',))
+        assert sync('push')['status'] == 'applied'
+        b_objects('HEAD', multipart_path, 404)
+        history_path = f'/orders/commits/{completed["x-polly-commit"]}/multipart.bin'
+        assert b_objects('GET', history_path)[2] == first + last
+        print('Polly-Link transferred multipart content and its deletion, preserving history.', flush=True)
 
         sql('a', 'INSERT INTO items VALUES (7, 700)')
         take_events()
