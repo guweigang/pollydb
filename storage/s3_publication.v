@@ -200,14 +200,25 @@ pub fn (publisher S3RepositoryPublisher) upload_object(mut store S3PublicationSt
 }
 
 pub fn (publisher S3RepositoryPublisher) read_object(mut store S3PublicationStore, digest string) ![]u8 {
+	data, found := publisher.find_object(mut store, digest)!
+	if !found {
+		return error('missing or corrupt S3 object ${digest}')
+	}
+	return data
+}
+
+fn (publisher S3RepositoryPublisher) find_object(mut store S3PublicationStore, digest string) !([]u8, bool) {
 	if !valid_s3_digest(digest) {
 		return error('invalid S3 object digest')
 	}
 	object := store.get('${publisher.root}/objects/${digest}', '')!
+	if object.status == .missing {
+		return []u8{}, false
+	}
 	if object.status != .found || sha256.sum(object.data).hex() != digest {
 		return error('missing or corrupt S3 object ${digest}')
 	}
-	return object.data
+	return object.data, true
 }
 
 // Publish after the objects referenced by update have been uploaded and validated.

@@ -128,6 +128,15 @@ pub fn (set SyncCidSet) has_cid(cid string) bool {
 	return set.known[cid] or { false }
 }
 
+// A complete inventory supplies the candidates up front, so presence can be
+// negotiated without fetching objects to discover their dependencies.
+fn sync_missing_from_inventory(commit_cids []string, node_cids []string, commit_presence SyncCidPresence, node_presence SyncCidPresence) SyncMissingSet {
+	return SyncMissingSet{
+		missing_commit_cids: commit_cids.filter(!commit_presence.has_cid(it))
+		missing_node_cids: node_cids.filter(!node_presence.has_cid(it))
+	}
+}
+
 pub fn recommend_sync_negotiation_policy(tree_depth int, simulated_rtt_ms int, regular_local_ms i64, manifest_depth1_local_ms i64, manifest_depth2_local_ms i64) SyncNegotiationDecision {
 	regular_rtts := if tree_depth < 1 { 1 } else { tree_depth }
 	depth1_rtts := if tree_depth - 1 > 1 { tree_depth - 1 } else { 1 }

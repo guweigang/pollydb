@@ -1,6 +1,9 @@
 module storage
 
 import crypto.sha256
+import json2
+import os
+import rand
 
 struct TestS3PublicationStore {
 mut:
@@ -135,4 +138,57 @@ fn test_s3_database_binding_publishes_only_initialized_repository_and_is_idempot
 		return
 	}
 	assert false, 'an existing name was rebound to a different repository'
+}
+
+fn test_s3_v1_repository_mounts_and_upgrades_on_checkout_publication() ! {
+	temp := os.join_path(os.vtmp_dir(), 'polly-s3-upgrade-${rand.uuid_v4()}')
+	defer { os.rmdir_all(temp) or {} }
+	source := os.join_path(temp, 'source')
+	cache := os.join_path(temp, 'cache')
+	first_tree := Tree.build([KVPair{ key: 'key'.bytes(), value: 'before'.bytes() }],
+		ChunkConfig.default())!
+	mut local := PersistentRepository.init(source, 'main')!
+	initial := local.commit_to_branch('main', first_tree, CommitMeta{ timestamp: 1 })!
+	local.close()!
+	replay_checkpoint_journal(source)!
+	index := index_s3_seed(source, 1)!
+	encoded := json2.encode(S3LegacySeedIndex{ format_version: 1, files: index.files }).bytes()
+	id := sha256.hexhash('orders\x00' + sha256.sum(encoded).hex())
+	publisher := S3RepositoryPublisher.new(id)!
+	mut store := TestS3PublicationStore{}
+	catalog, digest := upload_s3_seed(mut store, publisher, source, index, encoded,
+		map[string]bool{}, S3SeedIndex{})!
+	publisher.publish(mut store, none, S3RepositoryUpdate{
+		default_branch: 'main'
+		branches:       {
+			'main': initial.snapshot.commit.cid
+		}
+		catalog:        catalog
+		object_index:   digest
+	})!
+	publisher.bind_database(mut store, 'orders')!
+	assert import_s3_repository(mut store, 'orders', source)! == id
+
+	mut remote := S3MountedRepository.new(id, cache, store)!
+	before, root := remote.refresh(none)!
+	assert remote.read_seed_index(before)!.format_version == 1
+	checkout := remote.checkout(root)!
+	mut write := PersistentRepository.open_default(checkout, 'main')!
+	new_tree := Tree.build([KVPair{ key: 'key'.bytes(), value: 'after'.bytes() }],
+		ChunkConfig.default())!
+	update := write.commit_to_branch('main', new_tree, CommitMeta{ timestamp: 2 })!
+	write.close()!
+	remote.publish_checkout(checkout, before, map[string][]u8{})!
+	// The previous daemon only cached the v1 directory.
+	os.rm(os.join_path(cache, id, 'last-restored'))!
+	after, fresh := remote.refresh(before)!
+	current := remote.read_seed_index(after)!
+	assert current.format_version == s3_cid_index_version
+	assert initial.snapshot.commit.cid in current.commits
+	assert update.snapshot.commit.cid in current.commits
+	assert first_tree.root.cid in current.nodes
+	assert new_tree.root.cid in current.nodes
+	mut recovered := PersistentRepository.open_default(fresh, 'main')!
+	defer { recovered.close() or {} }
+	assert recovered.head()!.commit_cid == update.snapshot.commit.cid
 }

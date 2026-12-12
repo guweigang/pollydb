@@ -739,6 +739,8 @@ fn (cli PollyDbCli) usage() string {
 
   polly sync push <peer_root>
   polly sync pull <peer_root>
+  polly sync push --config <path> --route <name>
+  polly sync pull --config <path> --route <name>
   polly sync recommend <peer_root>
 
   polly remote repos <sidecar_url>
@@ -2992,6 +2994,9 @@ fn (mut cli PollyDbCli) run_refresh_index_snapshots() ! {
 }
 
 fn (mut cli PollyDbCli) run_sync_push() ! {
+	if cli.args[1..].any(it in ['--config', '--route']) {
+		return cli.run_s3_branch_sync('push')
+	}
 	ctx := cli.resolve_db_context(1, true)!
 	peer := cli.resolve_sync_peer_context(ctx.next_idx)!
 	policy := if cli.args.len > peer.next_idx {
@@ -3027,6 +3032,9 @@ fn (mut cli PollyDbCli) run_sync_push() ! {
 }
 
 fn (mut cli PollyDbCli) run_sync_pull() ! {
+	if cli.args[1..].any(it in ['--config', '--route']) {
+		return cli.run_s3_branch_sync('pull')
+	}
 	ctx := cli.resolve_db_context(1, true)!
 	peer := cli.resolve_sync_peer_context(ctx.next_idx)!
 	policy := if cli.args.len > peer.next_idx {

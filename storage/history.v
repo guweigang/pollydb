@@ -500,7 +500,7 @@ fn (mut reader CommitReader) read_u8() !u8 {
 
 fn (mut reader CommitReader) read_field() ![]u8 {
 	length := int(reader.read_u32()!)
-	if reader.cursor + length > reader.data.len {
+	if length < 0 || length > reader.data.len - reader.cursor {
 		return error('commit field truncated')
 	}
 	field := reader.data[reader.cursor..reader.cursor + length].clone()

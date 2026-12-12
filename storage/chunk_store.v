@@ -326,6 +326,33 @@ pub fn (store ChunkStore) should_defer_index_build() bool {
 	return store.maintain_index && store.defer_index_build
 }
 
+// Visit native payloads without loading or modifying the local index.
+fn visit_chunk_store_payloads(path string, visit fn (ChunkPayload) !) ! {
+	mut file := os.open(path)!
+	defer { file.close() }
+	size := os.file_size(path)
+	mut offset := u64(0)
+	for offset < size {
+		header := file.read_bytes_at(8, offset)
+		if header.len != 8 {
+			return error('truncated chunk header in ${path}')
+		}
+		cid_len := int(chunk_store_read_u32_le(header[..4]))
+		data_len := int(chunk_store_read_u32_le(header[4..]))
+		offset += 8
+		if cid_len <= 0 || data_len < 0 || data_len > max_int - cid_len
+			|| u64(cid_len + data_len) > size - offset {
+			return error('invalid chunk record in ${path} at offset ${offset - 8}')
+		}
+		record := file.read_bytes_at(cid_len + data_len, offset)
+		if record.len != cid_len + data_len {
+			return error('truncated chunk record in ${path}')
+		}
+		visit(ChunkPayload{cid: record[..cid_len], data: record[cid_len..]})!
+		offset += u64(record.len)
+	}
+}
+
 pub fn (store ChunkStore) has(cid []u8) bool {
 	if !store.maintain_index {
 		return false

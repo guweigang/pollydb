@@ -51,7 +51,7 @@ pub fn (mut remote S3MountedRepository) publish_checkout(path string, base S3Rep
 	}
 	replay_checkpoint_journal(path)!
 	repo := load_repository_heads(repository_metadata_path(path), base.manifest.default_branch)!
-	index := index_s3_seed(path)!
+	index := index_s3_seed(path, s3_cid_index_version)!
 	base_index := remote.read_seed_index(base)!
 	mut known := map[string]bool{}
 	known[base.manifest.catalog] = true
@@ -61,7 +61,7 @@ pub fn (mut remote S3MountedRepository) publish_checkout(path string, base S3Rep
 		}
 	}
 	cat_digest, index_digest := upload_s3_seed(mut remote.store, remote.publisher, path, index,
-		json2.encode(index).bytes(), known)!
+		json2.encode(index).bytes(), known, base_index)!
 	mut branches := repo.branches.clone()
 	if repo.default_branch !in branches {
 		branches[repo.default_branch] = ''
@@ -97,7 +97,11 @@ pub fn (mut remote S3MountedRepository) publish_checkout(path string, base S3Rep
 }
 
 fn (mut remote S3MountedRepository) read_seed_index(snapshot S3RepositorySnapshot) !S3SeedIndex {
-	data := remote.publisher.read_object(mut remote.store, snapshot.manifest.object_index)!
+	return read_s3_seed_index(mut remote.store, remote.publisher, snapshot)
+}
+
+fn read_s3_seed_index(mut store S3PublicationStore, publisher S3RepositoryPublisher, snapshot S3RepositorySnapshot) !S3SeedIndex {
+	data := publisher.read_object(mut store, snapshot.manifest.object_index)!
 	index := json2.decode[S3SeedIndex](data.bytestr())!
 	validate_s3_seed_index(index)!
 	return index

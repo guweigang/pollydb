@@ -149,7 +149,7 @@ make polly pollyd
 python3 scripts/pgwire_s3_seed.py
 ```
 
-测试 MinIO 时，先创建临时桶，再设置 `POLLY_SMOKE_S3_ENDPOINT`、`POLLY_SMOKE_S3_BUCKET` 和测试凭证 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`。每次运行会使用该桶内独立的随机前缀。
+测试 MinIO 时，先创建临时桶，再设置 `POLLY_SMOKE_S3_ENDPOINT`、`POLLY_SMOKE_S3_BUCKET` 和测试凭证 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`。每次运行会使用该桶内独立的随机前缀。脚本记录实际的 S3 GET，逐项比对空缓存启动和已有缓存刷新、重启时读取的节点和提交。
 
 已在 MinIO `RELEASE.2025-09-07T16-13-09Z` 验证同一行的并发更新。两个事务从相同分支版本开始，其中一个提交成功，另一个收到 `40001`。失败方重试后，两次更新均可读，第三个空缓存节点也恢复到了相同结果。
 
@@ -170,15 +170,17 @@ python3 scripts/pgwire_s3_seed.py
 <prefix>/repos/<repository-id>/objects/<digest>
 ```
 
-库名绑定保存仓库 ID。`HEAD` 指向一份不可变清单，清单记录格式版本、发布 ID、父清单、默认分支和分支头、catalog、sequence 状态，以及定位 CID 和 Markdown 对象所需的索引。对象包含现有格式的节点和提交、catalog、Markdown 原文等权威数据。节点和提交可批量打包。对象索引应支持从当前清单定位所需对象，冷启动无需逐个重放历史发布。FTS 等可重建索引和本地 checkpoint journal 属于本地缓存实现。
+库名绑定保存仓库 ID。`HEAD` 指向一份不可变清单，清单记录格式版本、发布 ID、父清单、默认分支和分支头、catalog、sequence 状态，以及定位 CID 和 Markdown 对象所需的索引。对象包含现有格式的节点和提交、catalog、Markdown 原文等权威数据。V2 索引记录节点和提交的 CID 到 S3 对象摘要的映射，载荷沿用 Polly-Sync 的编码，每个 CID 对应一个对象。索引覆盖完整的仓库历史和虚拟根，冷启动直接读取当前清单，无需重放历史发布。
 
-使用 `pollyd s3-import --config ./pollyd.toml --database orders --from /srv/polly/orders` 导入。命令在仓库锁下暂存数据文件，只在暂存副本上重放 journal，再以固定大小的内容寻址分片上传节点、提交、catalog、分支和 tag 引用、sequence 与 Markdown。相同快照可重复导入，同名不同快照报冲突。正式切换前暂停源库写入，在新节点恢复验证后关闭源库写入口。
+使用 `pollyd s3-import --config ./pollyd.toml --database orders --from /srv/polly/orders` 导入。命令在仓库锁下暂存数据文件，只在暂存副本上重放 journal，再按 CID 上传节点和提交，catalog、分支和 tag 引用、sequence 及 Markdown 沿用文件分片。相同快照可重复导入，同名不同快照报冲突。正式切换前暂停源库写入，在新节点恢复验证后关闭源库写入口。
 
 ## 新节点启动与追赶
 
 1. 解析库名绑定，取得稳定仓库 ID，读取并校验 `HEAD` 和清单。
-2. 按快照恢复分片到暂存目录，校验文件、分支头和 catalog，再发布缓存目录。命中已有快照目录时校验后复用。当前恢复包含历史提交数据。
+2. 对照 V2 清单的 CID 索引和本地已验证的缓存，用 Polly-Sync 写入缺失的节点和提交。空缓存会下载完整的 CID 集合。有缓存的节点刷新或重启时，只请求缺失的 CID 对象，并复用内容未变的元数据文件。恢复在暂存目录完成，校验通过后原子发布缓存目录。
 3. 每笔新 SQL 事务读取 `HEAD`。ETag 未变时沿用当前缓存，变化时恢复对应快照。已开始的事务继续使用固定的快照。写事务使用独立工作目录，回滚时丢弃本地变更。
+
+V1 文件分片仓库仍可挂载。升级所有共享该仓库的 pollyd 后，下一次通过工作副本发布的写事务会写入 V2 索引。旧版 pollyd 只支持 V1。
 
 后台可按库轮询预热缓存。S3 事件可在后续版本用于提前刷新，通知可能重复或延迟。跨节点可见性以新事务直接校验的 S3 `HEAD` 为准。[S3 条件读取](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-reads.html) · [S3 一致性](https://aws.amazon.com/s3/consistency/) · [S3 事件投递](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html)
 
@@ -198,7 +200,7 @@ python3 scripts/pgwire_s3_seed.py
 | 阶段 | 模块和交付 |
 | --- | --- |
 | 1. 统一配置和路由 | 在 [`cmd/pollyd`](../cmd/pollyd/main.v) 增加 TOML、CLI、合并和校验，将同一个库后端解析器接到 [`--db`](../cmd/pollyd/databases.v)、[Meta 打开与建库](../cmd/pollyd/catalog.v)。[`pollymeta`](../pollymeta/registry.v) 记录远端身份和位置，认证与授权使用对应的数据库 ID。 |
-| 2. 导入和启动 | 增加 S3 读取、条件写入、对象包和快照缓存。以现有 [`storage/sync.v`](../storage/sync.v) 的 CID 增量逻辑和编码为基础，补齐 [`Markdown`](../storage/markdown_store.v) 对象及其它权威元数据的导入和恢复。 |
+| 2. 导入和启动 | 增加 S3 读取、条件写入、CID 对象和快照缓存。以现有 [`storage/sync.v`](../storage/sync.v) 的 CID 增量逻辑和编码为基础，补齐 [`Markdown`](../storage/markdown_store.v) 对象及其它权威元数据的导入和恢复。 |
 | 3. 统一发布 | 在 [`storage/backend_interfaces.v`](../storage/backend_interfaces.v)、[`engine.v`](../storage/engine.v) 和 [`repository.v`](../storage/repository.v) 抽出快照读取与条件发布边界。本地使用现有 journal，S3 使用 `HEAD`。[`pollysql`](../pollysql/connection.v) 接入事务、catalog 读取与写入、分支操作和 sequence。 |
 | 4. 切断本地写入旁路 | 核对 [`HTTP 路由`](../cmd/pollyd/http.v)、[`仓库操作`](../storage/repository_sql_ops.v)、本地 CLI 和派生索引任务。S3 模式优先交付 PostgreSQL，尚未经远端发布入口的 Polly-Link、GitHub 写操作及 tag、remote 修改须明确拒绝。 |
 
@@ -215,6 +217,6 @@ python3 scripts/pgwire_s3_seed.py
 
 双节点验证记录冷启动耗时、缓存命中与未命中时的读写延迟，以及同库竞争下的 `40001` 比例。仓库级 `HEAD` 是首版的提交串行点，实测结果用于判断是否需要调整发布粒度。
 
-## TODO
+## 组间同步
 
-- [ ] **暂缓** 跨仓库 Polly-Link `PUSH` / `PULL`。用于在各自拥有仓库 ID 和 `HEAD` 的独立仓库之间传输分支。接入时需验证双方授权、目标仓库的条件发布和分支冲突处理。两台 `pollyd` 共用一个 S3 仓库时，节点通过共享 `HEAD` 获取更新。
+两个独立 S3 仓库可以通过 `polly sync push` / `pull` 单向快进。部署、TOML 路由和并发发布协议见[多组 S3 同步开发设计](pollytree_s3_group_sync.md)。
