@@ -85,9 +85,7 @@ pub fn (mut store MemoryNodeStore) get_bytes(cid []u8) ![]u8 {
 }
 
 pub fn (mut store MemoryNodeStore) put_tree(tree Tree) ! {
-	for _, node in tree.nodes {
-		store.put(node)!
-	}
+	tree.nodes.persist(mut store, false)!
 }
 
 pub fn (mut store PersistentNodeStore) close() {
@@ -191,9 +189,7 @@ pub fn (store PersistentNodeStore) has(cid string) bool {
 }
 
 pub fn (mut store PersistentNodeStore) put_tree(tree Tree) ! {
-	for _, node in tree.nodes {
-		store.put(node)!
-	}
+	tree.nodes.persist(mut store, false)!
 }
 
 pub fn (store PersistentNodeStore) pending_journal_records() []u8 {

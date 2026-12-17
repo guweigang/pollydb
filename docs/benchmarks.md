@@ -179,3 +179,68 @@ For workload-specific benchmarking, keep the layers separate:
 
 For the Codex import workload specifically, see
 [docs/codex_import_benchmarking.md](/Users/guweigang/Source/pollytree/docs/codex_import_benchmarking.md:1).
+
+## Incremental Tree updates
+
+[tree_update_bench.v](../scripts/tree_update_bench.v) measures repeated in-memory updates
+on a bulk-built tree. Its arguments are row count, rounds and keys per round.
+Width 1 repeatedly replaces the middle key with `Tree.put`. A larger width updates
+evenly spaced keys with `apply_mutations_no_duplicates`, including the default write
+diff. Each key is 10 bytes and each value is 80 bytes. The timer excludes initial
+construction and final reachability checks. The process peak RSS includes both.
+
+```sh
+v -o /tmp/tree-update scripts/tree_update_bench.v
+/tmp/tree-update 50000 2000 1
+/tmp/tree-update 50000 50 16
+```
+
+### Local comparison
+
+On macOS arm64, V 0.5.3 03f4255, each cell reports the median of five fresh
+processes per version. Both builds used the same workspace and default V flags.
+The baseline used the tree implementation at `f2c46fe`. The two versions produced
+identical final root CIDs for each workload. Both started with 958 nodes.
+
+| Updates | Time before | Time after | Peak RSS before | Peak RSS after | Indexed nodes before → after | Reachable |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 × 1 | 1,380 ms | 797 ms | 93.84 MiB | 45.72 MiB | 6,959 → 959 | 959 |
+| 50 × 16 | 1,730 ms | 513 ms | 95.53 MiB | 45.66 MiB | 3,358 → 958 | 958 |
+
+To repeat the comparison, compile the same driver in both source trees. Copy it
+into `scripts/` in the baseline checkout first. Alternate the two executables,
+reversing the order each round. On macOS, `os.wait4` reports peak RSS in bytes.
+The following example accepts two executable paths and checks the root CIDs.
+
+```python
+import os
+import statistics
+import subprocess
+import sys
+
+for args in [('50000', '2000', '1'), ('50000', '50', '16')]:
+    samples = {path: [] for path in sys.argv[1:]}
+    roots = set()
+    for trial in range(5):
+        for path in list(samples)[::(-1) ** trial]:
+            with subprocess.Popen([path, *args], stdout=subprocess.PIPE) as child:
+                _, status, usage = os.wait4(child.pid, 0)
+                child.returncode = os.waitstatus_to_exitcode(status)
+                assert child.returncode == 0
+                fields = dict(pair.split('=') for pair in child.stdout.read().decode().split())
+                roots.add(fields['root'])
+                samples[path].append((int(fields['us']) / 1000, usage.ru_maxrss / 2**20))
+    assert len(roots) == 1
+    for path, runs in samples.items():
+        print(args, path, 'ms, MiB', [statistics.median(values) for values in zip(*runs)])
+```
+
+### Snapshot retention
+
+`Tree.nodes` is now a read-only `TreeNodeIndex`. It keeps `.len` and `[cid]` lookups.
+Use `.get(cid) or { ... }` for a missing CID and `for node in tree.nodes.values()`
+for enumeration. The latter materializes a slice. Use `store.put_tree(tree)!` for
+streaming persistence. An older snapshot keeps its own reachable paths alive
+while referenced. These measurements keep only the latest tree and do not
+measure on-disk garbage collection. Bulk append still rebuilds internal levels,
+and the default write diff still walks the reachable trees.

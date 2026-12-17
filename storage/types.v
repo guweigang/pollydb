@@ -1209,20 +1209,12 @@ pub fn (tx TypedSplitTransaction) persist_split_roots(mut node_store NodeStore) 
 	table_names.sort()
 	for table_name in table_names {
 		split := tx.tables[table_name]
-		for _, node in split.rows_tree.nodes {
-			if !node_store.has(node.cid) {
-				node_store.put(node)!
-			}
-		}
+		split.rows_tree.nodes.persist(mut node_store, true)!
 		mut index_names := split.index_trees.keys()
 		index_names.sort()
 		for index_name in index_names {
 			index_tree := split.index_trees[index_name]
-			for _, node in index_tree.nodes {
-				if !node_store.has(node.cid) {
-					node_store.put(node)!
-				}
-			}
+			index_tree.nodes.persist(mut node_store, true)!
 		}
 	}
 }

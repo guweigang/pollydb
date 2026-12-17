@@ -70,7 +70,7 @@ pub fn (n Node) to_ref() NodeRef {
 pub struct Tree {
 pub:
 	root  NodeRef
-	nodes map[string]Node
+	nodes TreeNodeIndex
 }
 
 pub enum MutationOp {
@@ -258,13 +258,14 @@ pub struct TreeBuilder {
 pub:
 	cfg ChunkConfig
 mut:
-	nodes map[string]Node
+	nodes   TreeNodeIndex
+	shared  bool
+	sources []TreeNodeIndex
 }
 
 pub fn TreeBuilder.new(cfg ChunkConfig) TreeBuilder {
 	return TreeBuilder{
-		cfg:   cfg
-		nodes: map[string]Node{}
+		cfg: cfg
 	}
 }
 
@@ -993,7 +994,7 @@ pub fn serialize_internal_node(level int, children []NodeRef) ![]u8 {
 }
 
 fn (mut builder TreeBuilder) add_node(node Node) NodeRef {
-	builder.nodes[node.cid] = node
+	builder.index_node(node)
 	return node.to_ref()
 }
 
@@ -1095,7 +1096,7 @@ fn (mut builder TreeBuilder) build_internal_level(level int, children []NodeRef)
 		for child in chunk_children {
 			total_items += child.item_count
 		}
-		last := builder.nodes[chunk_children.last().cid] or { return error('missing rightmost child') }
+		last := builder.resolve_node(chunk_children.last().cid)!
 		node := Node.new_internal(level, data, total_items, chunk_children[0].key, last.max_key)
 		refs << builder.add_node(node)
 	}
@@ -1132,6 +1133,7 @@ fn (mut builder TreeBuilder) build_sorted_with_timings_mode(sorted []KVPair, bul
 	if sorted.len == 0 {
 		return error('tree requires at least one item')
 	}
+	builder.nodes = TreeNodeIndex{}
 	leaf_result := if bulk {
 		builder.build_leaf_level_bulk_with_timings(sorted)!
 	} else {
@@ -1202,12 +1204,15 @@ pub fn (tree Tree) append_sorted_bulk_with_timings(items []KVPair, cfg ChunkConf
 	if compare_key_bytes(rightmost.last().node.max_key, items[0].key) >= 0 {
 		return error('append items must be greater than the current tree max key')
 	}
-	mut builder := TreeBuilder{
-		cfg:   cfg
-		nodes: tree.nodes.clone()
+	// Append rebuilds the internal levels. Retain the existing leaf buckets.
+	mut builder := TreeBuilder{ cfg: cfg, nodes: tree.nodes, shared: true }
+	mut refs := []NodeRef{}
+	mut internal := []string{}
+	tree.collect_leaf_refs(tree.root_node()!, mut refs, mut internal)!
+	for cid in internal {
+		builder.nodes = builder.nodes.without(cid)
 	}
 	leaf_result := builder.build_leaf_level_bulk_with_timings(items)!
-	mut refs := tree.leaf_refs()!
 	refs << leaf_result.refs
 	leaf_ms := leaf_result.timings.chunk_ms + leaf_result.timings.node_ms
 	mut level := 1
@@ -1244,36 +1249,38 @@ pub fn build_tree(items []KVPair, cfg ChunkConfig) !Tree {
 }
 
 pub fn Tree.load(root_cid string, mut node_store NodeStore) !Tree {
-	mut nodes := map[string]Node{}
-	root := node_store.get(root_cid)!
-	Tree.load_reachable(root, mut node_store, mut nodes)!
+	mut builder := TreeBuilder.new(ChunkConfig{})
+	mut visiting := map[string]bool{}
+	root := builder.load_reachable(root_cid, mut node_store, mut visiting)!
 	return Tree{
 		root:  root.to_ref()
-		nodes: nodes
+		nodes: builder.nodes
 	}
 }
 
-fn Tree.load_reachable(node Node, mut node_store NodeStore, mut nodes map[string]Node) ! {
-	if node.cid in nodes {
-		return
+fn (mut builder TreeBuilder) load_reachable(cid string, mut store NodeStore, mut visiting map[string]bool) !Node {
+	if cached := builder.nodes.get(cid) {
+		return cached
 	}
-	nodes[node.cid] = node
-	if node.kind == .leaf {
-		return
+	if cid in visiting {
+		return error('cycle in tree at ${cid}')
 	}
-	children := node.child_refs()!
-	for child in children {
-		child_node := node_store.get(child.cid)!
-		Tree.load_reachable(child_node, mut node_store, mut nodes)!
+	mut node := store.get(cid)!
+	if node.kind == .internal {
+		visiting[cid] = true
+		mut last := Node{}
+		for child in node.child_refs()! {
+			last = builder.load_reachable(child.cid, mut store, mut visiting)!
+		}
+		visiting.delete(cid)
+		node = Node{ ...node, max_key: last.max_key.clone() }
 	}
-	nodes[node.cid] = Node{
-		...node
-		max_key: nodes[children.last().cid].max_key.clone()
-	}
+	builder.index_node(node)
+	return node
 }
 
 pub fn (tree Tree) root_node() !Node {
-	node := tree.nodes[tree.root.cid] or { return error('root node not found: ${tree.root.cid}') }
+	node := tree.nodes.get(tree.root.cid) or { return error('root node not found: ${tree.root.cid}') }
 	return node
 }
 
@@ -1294,8 +1301,10 @@ pub fn Mutation.delete(key []u8) Mutation {
 }
 
 pub fn (tree Tree) leaf_refs() ![]NodeRef {
-	root := tree.root_node()!
-	return tree.collect_leaf_refs(root)
+	mut refs := []NodeRef{}
+	mut internal := []string{}
+	tree.collect_leaf_refs(tree.root_node()!, mut refs, mut internal)!
+	return refs
 }
 
 pub fn (tree Tree) items() ![]KVPair {
@@ -2451,24 +2460,24 @@ pub fn (tree Tree) reachable_node_bytes() !int {
 pub fn (tree Tree) bytes_for_cids(cids []string) int {
 	mut total := 0
 	for cid in cids {
-		node := tree.nodes[cid] or { continue }
+		node := tree.nodes.get(cid) or { continue }
 		total += node.data.len
 	}
 	return total
 }
 
-fn (tree Tree) collect_leaf_refs(node Node) ![]NodeRef {
+fn (tree Tree) collect_leaf_refs(node Node, mut refs []NodeRef, mut internal []string) ! {
 	if node.kind == .leaf {
-		return [node.to_ref()]
+		refs << node.to_ref()
+		return
 	}
-	mut refs := []NodeRef{}
+	internal << node.cid
 	for child in node.child_refs()! {
-		child_node := tree.nodes[child.cid] or {
+		child_node := tree.nodes.get(child.cid) or {
 			return error('child node not found: ${child.cid}')
 		}
-		refs << tree.collect_leaf_refs(child_node)!
+		tree.collect_leaf_refs(child_node, mut refs, mut internal)!
 	}
-	return refs
 }
 
 fn (tree Tree) collect_items(node Node) ![]KVPair {
@@ -2477,7 +2486,7 @@ fn (tree Tree) collect_items(node Node) ![]KVPair {
 	}
 	mut items := []KVPair{}
 	for child in node.child_refs()! {
-		child_node := tree.nodes[child.cid] or {
+		child_node := tree.nodes.get(child.cid) or {
 			return error('child node not found: ${child.cid}')
 		}
 		items << tree.collect_items(child_node)!
@@ -2494,7 +2503,7 @@ fn (tree Tree) collect_reachable_cids(node Node, mut seen map[string]bool) ! {
 		return
 	}
 	for child in node.child_refs()! {
-		child_node := tree.nodes[child.cid] or {
+		child_node := tree.nodes.get(child.cid) or {
 			return error('child node not found: ${child.cid}')
 		}
 		tree.collect_reachable_cids(child_node, mut seen)!
@@ -2522,7 +2531,7 @@ fn (tree Tree) descend_leftmost(node Node, prefix []TreePathStep) ![]TreePathSte
 			selected_idx: 0
 		}
 		next_cid := children[0].cid
-		current = tree.nodes[next_cid] or { return error('child node not found: ${next_cid}') }
+		current = tree.nodes.get(next_cid) or { return error('child node not found: ${next_cid}') }
 	}
 	path << TreePathStep{
 		node:         current
@@ -2544,7 +2553,7 @@ fn (tree Tree) descend_rightmost(node Node, prefix []TreePathStep) ![]TreePathSt
 			selected_idx: last_idx
 		}
 		next_cid := children[last_idx].cid
-		current = tree.nodes[next_cid] or { return error('child node not found: ${next_cid}') }
+		current = tree.nodes.get(next_cid) or { return error('child node not found: ${next_cid}') }
 	}
 	path << TreePathStep{
 		node:         current
@@ -2568,7 +2577,7 @@ fn (tree Tree) next_leaf_path(path []TreePathStep) ![]TreePathStep {
 			selected_idx: next_idx
 		}
 		next_cid := step.child_refs[next_idx].cid
-		next_node := tree.nodes[next_cid] or { return error('child node not found: ${next_cid}') }
+		next_node := tree.nodes.get(next_cid) or { return error('child node not found: ${next_cid}') }
 		return tree.descend_leftmost(next_node, next_path)
 	}
 	return error('no next leaf')
@@ -2588,7 +2597,7 @@ fn (tree Tree) prev_leaf_path(path []TreePathStep) ![]TreePathStep {
 			selected_idx: prev_idx
 		}
 		prev_cid := step.child_refs[prev_idx].cid
-		prev_node := tree.nodes[prev_cid] or { return error('child node not found: ${prev_cid}') }
+		prev_node := tree.nodes.get(prev_cid) or { return error('child node not found: ${prev_cid}') }
 		return tree.descend_rightmost(prev_node, prev_path)
 	}
 	return error('no previous leaf')
@@ -2614,7 +2623,7 @@ fn (tree Tree) path_to_leaf(key []u8) ![]TreePathStep {
 			selected_idx: idx
 		}
 		next_cid := children[idx].cid
-		node = tree.nodes[next_cid] or { return error('path node not found: ${next_cid}') }
+		node = tree.nodes.get(next_cid) or { return error('path node not found: ${next_cid}') }
 	}
 	return error('unreachable tree path state')
 }
@@ -2835,6 +2844,25 @@ pub fn (tree Tree) apply_mutations(mutations []Mutation, cfg ChunkConfig) !TreeU
 	}
 }
 
+// The next sibling of the nearest ancestor with a right neighbor
+// supplies the exclusive upper bound. Jump directly to the next changed
+// leaf instead of decoding every intervening leaf or storing all groups.
+fn mutation_leaf_end(path []TreePathStep, sorted []Mutation, start int) int {
+	for depth := path.len - 2; depth >= 0; depth-- {
+		step := path[depth]
+		next := step.selected_idx + 1
+		if next < step.child_refs.len {
+			upper := step.child_refs[next].key
+			mut end := start + 1
+			for end < sorted.len && compare_key_bytes(sorted[end].key, upper) < 0 {
+				end++
+			}
+			return end
+		}
+	}
+	return sorted.len
+}
+
 pub fn (tree Tree) apply_mutations_no_duplicates(mutations []Mutation, cfg ChunkConfig) !TreeUpdate {
 	if mutations.len == 0 {
 		return TreeUpdate{
@@ -2871,48 +2899,15 @@ pub fn (tree Tree) apply_mutations_no_duplicates(mutations []Mutation, cfg Chunk
 	sorted.sort_with_compare(fn (a &Mutation, b &Mutation) int {
 		return compare_key_bytes(a.key, b.key)
 	})
-	mut groups := []MutationLeafGroup{}
-	mut mutation_idx := 0
-	mut path := tree.path_to_leaf(sorted[0].key)!
-	for mutation_idx < sorted.len {
-		next_path := tree.next_leaf_path(path) or { []TreePathStep{} }
-		has_upper := next_path.len > 0
-		mut upper_key := []u8{}
-		if has_upper {
-			next_leaf_items := next_path[next_path.len - 1].node.leaf_items()!
-			if next_leaf_items.len > 0 {
-				upper_key = next_leaf_items[0].key.clone()
-			}
-		}
-		mut group_mutations := []Mutation{}
-		for mutation_idx < sorted.len {
-			mutation := sorted[mutation_idx]
-			if has_upper && upper_key.len > 0 && compare_key_bytes(mutation.key, upper_key) >= 0 {
-				break
-			}
-			group_mutations << mutation
-			mutation_idx++
-		}
-		if group_mutations.len > 0 {
-			groups << MutationLeafGroup{
-				anchor_key: group_mutations[0].key.clone()
-				mutations:  group_mutations
-			}
-		}
-		if mutation_idx >= sorted.len {
-			break
-		}
-		if next_path.len > 0 {
-			path = next_path.clone()
-		} else {
-			path = tree.path_to_leaf(sorted[mutation_idx].key)!
-		}
-	}
 	mut current := tree
-	for group in groups {
-		group_path := current.path_to_leaf(group.anchor_key)!
+	mut offset := 0
+	for offset < sorted.len {
+		group_path := current.path_to_leaf(sorted[offset].key)!
+		end := mutation_leaf_end(group_path, sorted, offset)
+		group := sorted[offset..end]
+		offset = end
 		leaf := group_path[group_path.len - 1].node
-		leaf_items := apply_sorted_mutations_to_leaf_items(leaf.leaf_items()!, group.mutations)
+		leaf_items := apply_sorted_mutations_to_leaf_items(leaf.leaf_items()!, group)
 		current = if leaf_items.len == 0 {
 			current.remove_path_leaf(group_path, cfg)!
 		} else {
@@ -2958,50 +2953,17 @@ pub fn (tree Tree) apply_insert_mutations_no_existing(mutations []Mutation, cfg 
 			diff: tree.diff_for_write(next_tree, cfg)
 		}
 	}
-	mut groups := []MutationLeafGroup{}
-	mut mutation_idx := 0
-	mut path := tree.path_to_leaf(sorted[0].key) or { return none }
-	for mutation_idx < sorted.len {
-		next_path := tree.next_leaf_path(path) or { []TreePathStep{} }
-		has_upper := next_path.len > 0
-		mut upper_key := []u8{}
-		if has_upper {
-			next_leaf_items := next_path[next_path.len - 1].node.leaf_items() or { return none }
-			if next_leaf_items.len > 0 {
-				upper_key = next_leaf_items[0].key.clone()
-			}
-		}
-		mut group_mutations := []Mutation{}
-		for mutation_idx < sorted.len {
-			mutation := sorted[mutation_idx]
-			if has_upper && upper_key.len > 0 && compare_key_bytes(mutation.key, upper_key) >= 0 {
-				break
-			}
-			group_mutations << mutation
-			mutation_idx++
-		}
-		if group_mutations.len > 0 {
-			groups << MutationLeafGroup{
-				anchor_key: group_mutations[0].key.clone()
-				mutations:  group_mutations
-			}
-		}
-		if mutation_idx >= sorted.len {
-			break
-		}
-		if next_path.len > 0 {
-			path = next_path.clone()
-		} else {
-			path = tree.path_to_leaf(sorted[mutation_idx].key) or { return none }
-		}
-	}
 	mut current := tree
-	for group in groups {
-		group_path := current.path_to_leaf(group.anchor_key) or { return none }
+	mut offset := 0
+	for offset < sorted.len {
+		group_path := current.path_to_leaf(sorted[offset].key) or { return none }
+		end := mutation_leaf_end(group_path, sorted, offset)
+		group := sorted[offset..end]
+		offset = end
 		leaf := group_path[group_path.len - 1].node
 		leaf_items := apply_sorted_insert_mutations_to_leaf_items(leaf.leaf_items() or {
 			return none
-		}, group.mutations) or {
+		}, group) or {
 			return none
 		}
 		current = current.replace_leaf_path_items(group_path, leaf_items, cfg) or { return none }
@@ -3153,10 +3115,7 @@ fn apply_delete_to_items(items []KVPair, key []u8) []KVPair {
 }
 
 fn (tree Tree) rebuild_path(path []TreePathStep, leaf_items []KVPair, cfg ChunkConfig) !Tree {
-	mut builder := TreeBuilder{
-		cfg:   cfg
-		nodes: tree.nodes.clone()
-	}
+	mut builder := tree.path_builder(path, cfg)
 	mut refs := builder.build_leaf_level(leaf_items)!
 	if path.len == 1 {
 		mut level := 1
@@ -3192,10 +3151,7 @@ fn (tree Tree) remove_path_leaf(path []TreePathStep, cfg ChunkConfig) !Tree {
 	if path.len == 1 {
 		return error('deleting the last key would produce an empty tree')
 	}
-	mut builder := TreeBuilder{
-		cfg:   cfg
-		nodes: tree.nodes.clone()
-	}
+	mut builder := tree.path_builder(path, cfg)
 	mut refs := []NodeRef{}
 	for depth := path.len - 2; depth >= 0; depth-- {
 		step := path[depth]

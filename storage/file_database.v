@@ -208,7 +208,7 @@ fn (db &SqliteDatabase) publish_file_tree(previous Tree, current Tree) ! {
 		C.sqlite3_finalize(stmt)
 	}
 	for cid in delta.added_cids {
-		node := current.nodes[cid] or { return error('missing .pollydb tree node: ${cid}') }
+		node := current.nodes.get(cid) or { return error('missing .pollydb tree node: ${cid}') }
 		db.bind_text(stmt, 1, cid)!
 		db.bind_blob(stmt, 2, node.data)!
 		db.step_done(stmt)!

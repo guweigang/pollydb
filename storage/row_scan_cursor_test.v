@@ -25,9 +25,7 @@ fn test_byte_store_cursor_reads_only_the_active_leaf_path() ! {
 	}
 	tree := Tree.build(items, ChunkConfig{ min_size: 32, max_size: 64, mask: 0 })!
 	mut store := CountingScanStore{ store: MemoryNodeStore.new() }
-	for _, node in tree.nodes {
-		store.store.put(node)!
-	}
+	store.store.put_tree(tree)!
 
 	mut restricted := ByteStorePrefixCursor.new(tree.root.cid, 'rows:'.bytes(), 1, mut store)!
 	before := store.reads

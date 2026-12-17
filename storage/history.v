@@ -254,18 +254,12 @@ pub fn Snapshot.new_with_virtual_roots(tree Tree, parent_cids []string, meta Com
 }
 
 pub fn (snapshot Snapshot) persist(mut node_store NodeStore, mut commit_store CommitStore) ! {
-	for _, node in snapshot.tree.nodes {
-		node_store.put(node)!
-	}
+	snapshot.tree.nodes.persist(mut node_store, false)!
 	commit_store.put(snapshot.commit)!
 }
 
 pub fn (snapshot Snapshot) persist_to_persistent(mut node_store PersistentNodeStore, mut commit_store PersistentCommitStore) ! {
-	mut nodes := []Node{cap: snapshot.tree.nodes.len}
-	for _, node in snapshot.tree.nodes {
-		nodes << node
-	}
-	node_store.put_many(nodes)!
+	node_store.put_tree(snapshot.tree)!
 	commit_store.put(snapshot.commit)!
 }
 

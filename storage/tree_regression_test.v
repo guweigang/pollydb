@@ -110,7 +110,8 @@ fn test_subtree_counts_survive_serialization() ! {
 	assert loaded.root.item_count == 100
 	mut store := MemoryNodeStore.new()
 	store.put_tree(loaded)!
-	for cid, node in tree.nodes {
+	for node in tree.nodes.values() {
+		cid := node.cid
 		assert loaded.nodes[cid].item_count == node.item_count
 		assert Tree.total_count_in_byte_store(cid, mut store)! == node.item_count
 	}

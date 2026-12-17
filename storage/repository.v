@@ -2116,8 +2116,8 @@ fn three_way_merge(base_commit Commit, ours_commit Commit, theirs_commit Commit,
 	ours_root := ours_tree.root_node()!
 	theirs_root := theirs_tree.root_node()!
 	mut builder := TreeBuilder{
-		cfg:   cfg
-		nodes: merge_node_maps(base_tree.nodes, ours_tree.nodes, theirs_tree.nodes)
+		cfg:     cfg
+		sources: [base_tree.nodes, ours_tree.nodes, theirs_tree.nodes]
 	}
 	merged_result := merge_subtree_refs(mut builder, base_tree, ours_tree, theirs_tree, base_root,
 		ours_root, theirs_root)!
@@ -2138,9 +2138,11 @@ fn three_way_merge(base_commit Commit, ours_commit Commit, theirs_commit Commit,
 		refs = builder.build_internal_level(level, refs)!
 		level++
 	}
+	mut merged := TreeBuilder.new(cfg)
+	builder.copy_subtree(refs[0].cid, mut merged)!
 	tree := Tree{
 		root:  refs[0]
-		nodes: builder.nodes.clone()
+		nodes: merged.nodes
 	}
 	return MergeResult{
 		base_commit:      base_commit
@@ -2293,13 +2295,13 @@ fn merge_subtree_refs(mut builder TreeBuilder, base_tree Tree, ours_tree Tree, t
 				base_child_ref := base_children[base_mid_start + idx]
 				ours_child_ref := ours_children[prefix_len + idx]
 				theirs_child_ref := theirs_children[prefix_len + idx]
-				base_child := base_tree.nodes[base_child_ref.cid] or {
+				base_child := base_tree.nodes.get(base_child_ref.cid) or {
 					return error('subtree node not found: ${base_child_ref.cid}')
 				}
-				ours_child := ours_tree.nodes[ours_child_ref.cid] or {
+				ours_child := ours_tree.nodes.get(ours_child_ref.cid) or {
 					return error('subtree node not found: ${ours_child_ref.cid}')
 				}
-				theirs_child := theirs_tree.nodes[theirs_child_ref.cid] or {
+				theirs_child := theirs_tree.nodes.get(theirs_child_ref.cid) or {
 					return error('subtree node not found: ${theirs_child_ref.cid}')
 				}
 				child_result := merge_subtree_refs(mut builder, base_tree, ours_tree, theirs_tree,
@@ -2356,18 +2358,16 @@ fn merge_subtree_refs(mut builder TreeBuilder, base_tree Tree, ours_tree Tree, t
 	}
 }
 
-fn merge_node_maps(base map[string]Node, ours map[string]Node, theirs map[string]Node) map[string]Node {
-	mut nodes := map[string]Node{}
-	for cid, node in base {
-		nodes[cid] = node
+// A merge can reuse any input subtree. Only materialize nodes reachable
+// from the selected root, without retaining all three input snapshots.
+fn (builder TreeBuilder) copy_subtree(cid string, mut dest TreeBuilder) ! {
+	node := builder.resolve_node(cid)!
+	dest.index_node(node)
+	if node.kind == .internal {
+		for child in node.child_refs()! {
+			builder.copy_subtree(child.cid, mut dest)!
+		}
 	}
-	for cid, node in ours {
-		nodes[cid] = node
-	}
-	for cid, node in theirs {
-		nodes[cid] = node
-	}
-	return nodes
 }
 
 fn leaf_items_range(tree Tree, refs []NodeRef, start int, end int) ![]KVPair {
@@ -2376,7 +2376,7 @@ fn leaf_items_range(tree Tree, refs []NodeRef, start int, end int) ![]KVPair {
 	}
 	mut items := []KVPair{}
 	for idx in start .. end {
-		node := tree.nodes[refs[idx].cid] or {
+		node := tree.nodes.get(refs[idx].cid) or {
 			return error('leaf node not found: ${refs[idx].cid}')
 		}
 		items << node.leaf_items()!
@@ -2390,7 +2390,7 @@ fn subtree_items_range(tree Tree, refs []NodeRef, start int, end int) ![]KVPair 
 	}
 	mut items := []KVPair{}
 	for idx in start .. end {
-		node := tree.nodes[refs[idx].cid] or {
+		node := tree.nodes.get(refs[idx].cid) or {
 			return error('subtree node not found: ${refs[idx].cid}')
 		}
 		items << tree.collect_items(node)!
@@ -2426,10 +2426,10 @@ fn diff_subtree_keys(base_tree Tree, source_tree Tree, base_node Node, source_no
 			for idx in 0 .. base_mid_len {
 				base_child_ref := base_children[base_mid_start + idx]
 				source_child_ref := source_children[prefix_len + idx]
-				base_child := base_tree.nodes[base_child_ref.cid] or {
+				base_child := base_tree.nodes.get(base_child_ref.cid) or {
 					return error('subtree node not found: ${base_child_ref.cid}')
 				}
-				source_child := source_tree.nodes[source_child_ref.cid] or {
+				source_child := source_tree.nodes.get(source_child_ref.cid) or {
 					return error('subtree node not found: ${source_child_ref.cid}')
 				}
 				changed_keys << diff_subtree_keys(base_tree, source_tree, base_child, source_child)!
