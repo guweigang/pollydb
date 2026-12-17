@@ -128,9 +128,12 @@ fn test_tree_delete_reuses_unaffected_leaf_nodes() {
 		}
 	}
 
+	// The next record forces a stable cut after deleting key-04.
+	// An ordinary fixed-size stream would shift all later boundaries.
+	items[5] = KVPair{ key: items[5].key, value: 'wide'.repeat(40).bytes() }
 	tree := Tree.build(items, cfg) or { panic(err) }
 	before := tree.leaf_refs() or { panic(err) }
-	updated := tree.delete('key-05'.bytes(), cfg) or { panic(err) }
+	updated := tree.delete('key-04'.bytes(), cfg) or { panic(err) }
 	after := updated.leaf_refs() or { panic(err) }
 
 	assert after.len == before.len

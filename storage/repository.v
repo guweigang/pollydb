@@ -1762,9 +1762,9 @@ pub fn (repo Repository) merge_branch_into_working_set(mut set WorkingSet, their
 		(repo.branch(theirs_branch)!).commit_cid, mut commit_store)!
 	ours_commit := commit_store.get(set.base_commit_cid)!
 	theirs_commit := repo.checkout(theirs_branch, mut commit_store)!
-	base_tree := Tree.load(base_commit.root_cid, mut node_store)!
+	base_tree := Tree.load_with_config(base_commit.root_cid, cfg, mut node_store)!
 	ours_tree := set.transaction().current_tree()
-	theirs_tree := Tree.load(theirs_commit.root_cid, mut node_store)!
+	theirs_tree := Tree.load_with_config(theirs_commit.root_cid, cfg, mut node_store)!
 	merge_result := three_way_merge(base_commit, ours_commit, theirs_commit, base_tree, ours_tree,
 		theirs_tree, cfg)!
 	resolution := merge_result.resolve_conflicts(resolutions, cfg)!
@@ -1781,9 +1781,9 @@ pub fn (repo Repository) typed_merge_branch_into_working_set(mut set TypedWorkin
 		(repo.branch(theirs_branch)!).commit_cid, mut commit_store)!
 	ours_commit := commit_store.get(set.base_commit_cid)!
 	theirs_commit := repo.checkout(theirs_branch, mut commit_store)!
-	base_tree := Tree.load(base_commit.root_cid, mut node_store)!
+	base_tree := Tree.load_with_config(base_commit.root_cid, cfg, mut node_store)!
 	ours_tree := set.transaction().current_tree()
-	theirs_tree := Tree.load(theirs_commit.root_cid, mut node_store)!
+	theirs_tree := Tree.load_with_config(theirs_commit.root_cid, cfg, mut node_store)!
 	merge_progress_log('   -> merge stage: three_way_merge')
 	mut merge_sw := time.new_stopwatch()
 	merge_result := three_way_merge(base_commit, ours_commit, theirs_commit, base_tree, ours_tree,
@@ -2014,17 +2014,17 @@ pub fn (repo Repository) merge_branches(ours_branch string, theirs_branch string
 	base_commit := repo.merge_base_branch(ours_branch, theirs_branch, mut commit_store)!
 	ours_commit := repo.checkout(ours_branch, mut commit_store)!
 	theirs_commit := repo.checkout(theirs_branch, mut commit_store)!
-	base_tree := Tree.load(base_commit.root_cid, mut node_store)!
-	ours_tree := Tree.load(ours_commit.root_cid, mut node_store)!
-	theirs_tree := Tree.load(theirs_commit.root_cid, mut node_store)!
+	base_tree := Tree.load_with_config(base_commit.root_cid, cfg, mut node_store)!
+	ours_tree := Tree.load_with_config(ours_commit.root_cid, cfg, mut node_store)!
+	theirs_tree := Tree.load_with_config(theirs_commit.root_cid, cfg, mut node_store)!
 	return three_way_merge(base_commit, ours_commit, theirs_commit, base_tree, ours_tree,
 		theirs_tree, cfg)
 }
 
 pub fn auto_merge_by_roots(base_root_cid string, ours_root_cid string, theirs_root_cid string, cfg ChunkConfig, mut node_store NodeStore) !MergeResult {
-	base_tree := Tree.load(base_root_cid, mut node_store)!
-	ours_tree := Tree.load(ours_root_cid, mut node_store)!
-	theirs_tree := Tree.load(theirs_root_cid, mut node_store)!
+	base_tree := Tree.load_with_config(base_root_cid, cfg, mut node_store)!
+	ours_tree := Tree.load_with_config(ours_root_cid, cfg, mut node_store)!
+	theirs_tree := Tree.load_with_config(theirs_root_cid, cfg, mut node_store)!
 	return three_way_merge(Commit{
 		root_cid:      base_root_cid
 		parent_cids:   []string{}
@@ -2112,58 +2112,81 @@ fn bytes_equal(a []u8, b []u8) bool {
 }
 
 fn three_way_merge(base_commit Commit, ours_commit Commit, theirs_commit Commit, base_tree Tree, ours_tree Tree, theirs_tree Tree, cfg ChunkConfig) !MergeResult {
-	base_root := base_tree.root_node()!
-	ours_root := ours_tree.root_node()!
-	theirs_root := theirs_tree.root_node()!
-	mut builder := TreeBuilder{
-		cfg:     cfg
-		sources: [base_tree.nodes, ours_tree.nodes, theirs_tree.nodes]
+	// A CID present in all three indexes covers identical keys and values.
+	// Skip it regardless of its parent or ordinal in each version. Merge the
+	// remaining sorted records by key, then apply one canonical batch.
+	base := base_tree.merge_candidates(ours_tree, theirs_tree)!
+	ours := ours_tree.merge_candidates(base_tree, theirs_tree)!
+	theirs := theirs_tree.merge_candidates(base_tree, ours_tree)!
+	result := merge_item_slices(base, ours, theirs)!
+	changes := merge_edits(base, result.items)
+	tree := if changes.len == 0 || (result.items.len == 0 && base.len == base_tree.root.item_count
+		&& result.conflicts.len > 0) {
+		base_tree
+	} else if result.items.len == 0 && base.len == base_tree.root.item_count {
+		Tree{}
+	} else {
+		base_tree.edit_sorted(changes, cfg, false)!
 	}
-	merged_result := merge_subtree_refs(mut builder, base_tree, ours_tree, theirs_tree, base_root,
-		ours_root, theirs_root)!
-	mut refs := merged_result.refs.clone()
-	mut level := merged_result.level + 1
-	if refs.len == 0 {
-		return MergeResult{
-			base_commit:      base_commit
-			ours_commit:      ours_commit
-			theirs_commit:    theirs_commit
-			tree:             base_tree
-			conflicts:        merged_result.conflicts
-			changed_keys:     merged_result.changed_keys
-			changed_subtrees: merged_result.changed_subtrees
-		}
-	}
-	for refs.len > 1 {
-		refs = builder.build_internal_level(level, refs)!
-		level++
-	}
-	mut merged := TreeBuilder.new(cfg)
-	builder.copy_subtree(refs[0].cid, mut merged)!
-	tree := merged.normalize_root(refs[0])!
 	return MergeResult{
-		base_commit:      base_commit
-		ours_commit:      ours_commit
-		theirs_commit:    theirs_commit
-		tree:             tree
-		conflicts:        merged_result.conflicts
-		changed_keys:     merged_result.changed_keys
-		changed_subtrees: merged_result.changed_subtrees
+		base_commit:   base_commit
+		ours_commit:   ours_commit
+		theirs_commit: theirs_commit
+		tree:          tree
+		conflicts:     result.conflicts
+		changed_keys:  result.changed_keys
 	}
+}
+
+fn (tree Tree) merge_candidates(left Tree, right Tree) ![]KVPair {
+	mut out := []KVPair{}
+	if tree.root.cid.len > 0 {
+		tree.collect_merge_candidates(tree.root.cid, left.nodes, right.nodes, mut out)!
+	}
+	return out
+}
+
+fn (tree Tree) collect_merge_candidates(cid string, left TreeNodeIndex, right TreeNodeIndex, mut out []KVPair) ! {
+	if left.contains(cid) && right.contains(cid) {
+		return
+	}
+	node := tree.nodes.get(cid) or { return error('missing merge node: ${cid}') }
+	if node.kind == .leaf {
+		out << node.leaf_items()!
+		return
+	}
+	for child in node.child_refs()! {
+		tree.collect_merge_candidates(child.cid, left, right, mut out)!
+	}
+}
+
+fn merge_edits(base []KVPair, merged []KVPair) []Mutation {
+	mut edits := []Mutation{}
+	mut i := 0
+	for item in merged {
+		for i < base.len && compare_key_bytes(base[i].key, item.key) < 0 {
+			edits << Mutation.delete(base[i].key)
+			i++
+		}
+		if i < base.len && base[i].key == item.key {
+			i++
+			if base[i - 1].value == item.value {
+				continue
+			}
+		}
+		edits << Mutation.put(item.key, item.value)
+	}
+	for i < base.len {
+		edits << Mutation.delete(base[i].key)
+		i++
+	}
+	return edits
 }
 
 struct MergeSliceResult {
 	items        []KVPair
 	conflicts    []MergeConflict
 	changed_keys []string
-}
-
-struct MergeRefResult {
-	refs             []NodeRef
-	level            int
-	conflicts        []MergeConflict
-	changed_keys     []string
-	changed_subtrees []ChangedSubtree
 }
 
 enum MergeTreeSource {
@@ -2176,341 +2199,6 @@ pub:
 	source MergeTreeSource
 	base   Node
 	node   Node
-}
-
-fn common_leaf_prefix_len(base []NodeRef, ours []NodeRef, theirs []NodeRef) int {
-	limit := min3_int(base.len, ours.len, theirs.len)
-	mut count := 0
-	for count < limit {
-		if base[count].cid != ours[count].cid || base[count].cid != theirs[count].cid {
-			break
-		}
-		count++
-	}
-	return count
-}
-
-fn common_child_prefix_len(base []NodeRef, ours []NodeRef, theirs []NodeRef) int {
-	return common_leaf_prefix_len(base, ours, theirs)
-}
-
-fn common_leaf_suffix_len(base []NodeRef, ours []NodeRef, theirs []NodeRef, prefix_len int) int {
-	base_rem := base.len - prefix_len
-	ours_rem := ours.len - prefix_len
-	theirs_rem := theirs.len - prefix_len
-	limit := min3_int(base_rem, ours_rem, theirs_rem)
-	mut count := 0
-	for count < limit {
-		base_idx := base.len - 1 - count
-		ours_idx := ours.len - 1 - count
-		theirs_idx := theirs.len - 1 - count
-		if base_idx < prefix_len || ours_idx < prefix_len || theirs_idx < prefix_len {
-			break
-		}
-		if base[base_idx].cid != ours[ours_idx].cid || base[base_idx].cid != theirs[theirs_idx].cid {
-			break
-		}
-		count++
-	}
-	return count
-}
-
-fn common_child_suffix_len(base []NodeRef, ours []NodeRef, theirs []NodeRef, prefix_len int) int {
-	return common_leaf_suffix_len(base, ours, theirs, prefix_len)
-}
-
-fn merge_subtree_refs(mut builder TreeBuilder, base_tree Tree, ours_tree Tree, theirs_tree Tree, base_node Node, ours_node Node, theirs_node Node) !MergeRefResult {
-	if base_node.cid == ours_node.cid && base_node.cid == theirs_node.cid {
-		return MergeRefResult{
-			refs:             [base_node.to_ref()]
-			level:            base_node.level
-			conflicts:        []MergeConflict{}
-			changed_keys:     []string{}
-			changed_subtrees: []ChangedSubtree{}
-		}
-	}
-
-	if base_node.cid == ours_node.cid {
-		theirs_changed_keys := diff_subtree_keys(base_tree, theirs_tree, base_node, theirs_node)!
-		return MergeRefResult{
-			refs:             [theirs_node.to_ref()]
-			level:            theirs_node.level
-			conflicts:        []MergeConflict{}
-			changed_keys:     theirs_changed_keys
-			changed_subtrees: []ChangedSubtree{}
-		}
-	}
-
-	if base_node.cid == theirs_node.cid {
-		ours_changed_keys := diff_subtree_keys(base_tree, ours_tree, base_node, ours_node)!
-		return MergeRefResult{
-			refs:             [ours_node.to_ref()]
-			level:            ours_node.level
-			conflicts:        []MergeConflict{}
-			changed_keys:     ours_changed_keys
-			changed_subtrees: []ChangedSubtree{}
-		}
-	}
-
-	if ours_node.cid == theirs_node.cid {
-		shared_changed_keys := diff_subtree_keys(base_tree, ours_tree, base_node, ours_node)!
-		return MergeRefResult{
-			refs:             [ours_node.to_ref()]
-			level:            ours_node.level
-			conflicts:        []MergeConflict{}
-			changed_keys:     shared_changed_keys
-			changed_subtrees: []ChangedSubtree{}
-		}
-	}
-
-	// A contraction on one branch can leave the input roots at different
-	// heights. In that case merge the records instead of pairing child slots.
-	if base_node.kind == .internal && ours_node.kind == .internal && theirs_node.kind == .internal
-		&& base_node.level == ours_node.level && base_node.level == theirs_node.level {
-		base_children := base_node.child_refs()!
-		ours_children := ours_node.child_refs()!
-		theirs_children := theirs_node.child_refs()!
-		prefix_len := common_child_prefix_len(base_children, ours_children, theirs_children)
-		suffix_len := common_child_suffix_len(base_children, ours_children, theirs_children,
-			prefix_len)
-		mut merged_child_refs := []NodeRef{}
-		mut conflicts := []MergeConflict{}
-		mut changed_keys := []string{}
-		mut changed_subtrees := []ChangedSubtree{}
-
-		if prefix_len > 0 {
-			merged_child_refs << base_children[..prefix_len]
-		}
-
-		base_mid_start := prefix_len
-		base_mid_end := base_children.len - suffix_len
-		ours_mid_end := ours_children.len - suffix_len
-		theirs_mid_end := theirs_children.len - suffix_len
-		base_mid_len := base_mid_end - base_mid_start
-		ours_mid_len := ours_mid_end - prefix_len
-		theirs_mid_len := theirs_mid_end - prefix_len
-
-		if base_mid_len >= 0 && base_mid_len == ours_mid_len && base_mid_len == theirs_mid_len {
-			for idx in 0 .. base_mid_len {
-				base_child_ref := base_children[base_mid_start + idx]
-				ours_child_ref := ours_children[prefix_len + idx]
-				theirs_child_ref := theirs_children[prefix_len + idx]
-				base_child := base_tree.nodes.get(base_child_ref.cid) or {
-					return error('subtree node not found: ${base_child_ref.cid}')
-				}
-				ours_child := ours_tree.nodes.get(ours_child_ref.cid) or {
-					return error('subtree node not found: ${ours_child_ref.cid}')
-				}
-				theirs_child := theirs_tree.nodes.get(theirs_child_ref.cid) or {
-					return error('subtree node not found: ${theirs_child_ref.cid}')
-				}
-				child_result := merge_subtree_refs(mut builder, base_tree, ours_tree, theirs_tree,
-					base_child, ours_child, theirs_child)!
-				merged_child_refs << child_result.refs
-				conflicts << child_result.conflicts
-				changed_keys << child_result.changed_keys
-				changed_subtrees << child_result.changed_subtrees
-			}
-		} else {
-			base_mid := subtree_items_range(base_tree, base_children, prefix_len, base_mid_end)!
-			ours_mid := subtree_items_range(ours_tree, ours_children, prefix_len, ours_mid_end)!
-			theirs_mid := subtree_items_range(theirs_tree, theirs_children, prefix_len,
-				theirs_mid_end)!
-			middle := merge_item_slices(base_mid, ours_mid, theirs_mid)!
-			mut mid_refs := builder.build_leaf_level(middle.items)!
-			mut level := 1
-			for mid_refs.len > 0 && level < base_node.level {
-				mid_refs = builder.build_internal_level(level, mid_refs)!
-				level++
-			}
-			merged_child_refs << mid_refs
-			conflicts << middle.conflicts
-			changed_keys << middle.changed_keys
-		}
-
-		if suffix_len > 0 {
-			merged_child_refs << base_children[base_children.len - suffix_len..]
-		}
-
-		mut refs := merged_child_refs.clone()
-		if refs.len > 0 {
-			refs = builder.build_internal_level(base_node.level, refs)!
-		}
-		return MergeRefResult{
-			refs:             refs
-			level:            base_node.level
-			conflicts:        conflicts
-			changed_keys:     changed_keys
-			changed_subtrees: changed_subtrees
-		}
-	}
-
-	base_items := base_tree.collect_items(base_node)!
-	ours_items := ours_tree.collect_items(ours_node)!
-	theirs_items := theirs_tree.collect_items(theirs_node)!
-	slice_result := merge_item_slices(base_items, ours_items, theirs_items)!
-	return MergeRefResult{
-		refs:             builder.build_leaf_level(slice_result.items)!
-		level:            0
-		conflicts:        slice_result.conflicts
-		changed_keys:     slice_result.changed_keys
-		changed_subtrees: []ChangedSubtree{}
-	}
-}
-
-// A merge can reuse any input subtree. Only materialize nodes reachable
-// from the selected root, without retaining all three input snapshots.
-fn (builder TreeBuilder) copy_subtree(cid string, mut dest TreeBuilder) ! {
-	node := builder.resolve_node(cid)!
-	dest.index_node(node)
-	if node.kind == .internal {
-		for child in node.child_refs()! {
-			builder.copy_subtree(child.cid, mut dest)!
-		}
-	}
-}
-
-fn leaf_items_range(tree Tree, refs []NodeRef, start int, end int) ![]KVPair {
-	if start >= end {
-		return []KVPair{}
-	}
-	mut items := []KVPair{}
-	for idx in start .. end {
-		node := tree.nodes.get(refs[idx].cid) or {
-			return error('leaf node not found: ${refs[idx].cid}')
-		}
-		items << node.leaf_items()!
-	}
-	return items
-}
-
-fn subtree_items_range(tree Tree, refs []NodeRef, start int, end int) ![]KVPair {
-	if start >= end {
-		return []KVPair{}
-	}
-	mut items := []KVPair{}
-	for idx in start .. end {
-		node := tree.nodes.get(refs[idx].cid) or {
-			return error('subtree node not found: ${refs[idx].cid}')
-		}
-		items << tree.collect_items(node)!
-	}
-	return items
-}
-
-fn subtree_keys(tree Tree, node Node) ![]string {
-	items := tree.collect_items(node)!
-	mut keys := []string{cap: items.len}
-	for item in items {
-		keys << item.key.bytestr()
-	}
-	return keys
-}
-
-fn diff_subtree_keys(base_tree Tree, source_tree Tree, base_node Node, source_node Node) ![]string {
-	if base_node.cid == source_node.cid {
-		return []string{}
-	}
-	if base_node.kind == .internal && source_node.kind == .internal {
-		base_children := base_node.child_refs()!
-		source_children := source_node.child_refs()!
-		prefix_len := common_pair_prefix_len(base_children, source_children)
-		suffix_len := common_pair_suffix_len(base_children, source_children, prefix_len)
-		base_mid_start := prefix_len
-		base_mid_end := base_children.len - suffix_len
-		source_mid_end := source_children.len - suffix_len
-		base_mid_len := base_mid_end - base_mid_start
-		source_mid_len := source_mid_end - prefix_len
-		if base_mid_len >= 0 && base_mid_len == source_mid_len {
-			mut changed_keys := []string{}
-			for idx in 0 .. base_mid_len {
-				base_child_ref := base_children[base_mid_start + idx]
-				source_child_ref := source_children[prefix_len + idx]
-				base_child := base_tree.nodes.get(base_child_ref.cid) or {
-					return error('subtree node not found: ${base_child_ref.cid}')
-				}
-				source_child := source_tree.nodes.get(source_child_ref.cid) or {
-					return error('subtree node not found: ${source_child_ref.cid}')
-				}
-				changed_keys << diff_subtree_keys(base_tree, source_tree, base_child, source_child)!
-			}
-			return changed_keys
-		}
-	}
-	base_items := base_tree.collect_items(base_node)!
-	source_items := source_tree.collect_items(source_node)!
-	return diff_item_keys(base_items, source_items)
-}
-
-fn diff_item_keys(base_items []KVPair, source_items []KVPair) []string {
-	mut changed_keys := []string{}
-	mut base_idx := 0
-	mut source_idx := 0
-	for {
-		base_has := base_idx < base_items.len
-		source_has := source_idx < source_items.len
-		if !base_has && !source_has {
-			break
-		}
-		key := if base_has && (!source_has
-			|| compare_key_bytes(base_items[base_idx].key, source_items[source_idx].key) <= 0) {
-			base_items[base_idx].key
-		} else {
-			source_items[source_idx].key
-		}
-		base_val, base_present := merge_item_value_for_key(if base_has {
-			base_items[base_idx]
-		} else {
-			KVPair{}
-		}, base_has, key)
-		source_val, source_present := merge_item_value_for_key(if source_has {
-			source_items[source_idx]
-		} else {
-			KVPair{}
-		}, source_has, key)
-		if base_present {
-			base_idx++
-		}
-		if source_present {
-			source_idx++
-		}
-		if base_present == source_present && bytes_equal(base_val, source_val) {
-			continue
-		}
-		changed_keys << key.bytestr()
-	}
-	return changed_keys
-}
-
-fn common_pair_prefix_len(left []NodeRef, right []NodeRef) int {
-	limit := if left.len < right.len { left.len } else { right.len }
-	mut count := 0
-	for count < limit {
-		if left[count].cid != right[count].cid {
-			break
-		}
-		count++
-	}
-	return count
-}
-
-fn common_pair_suffix_len(left []NodeRef, right []NodeRef, prefix_len int) int {
-	left_rem := left.len - prefix_len
-	right_rem := right.len - prefix_len
-	limit := if left_rem < right_rem { left_rem } else { right_rem }
-	mut count := 0
-	for count < limit {
-		left_idx := left.len - 1 - count
-		right_idx := right.len - 1 - count
-		if left_idx < prefix_len || right_idx < prefix_len {
-			break
-		}
-		if left[left_idx].cid != right[right_idx].cid {
-			break
-		}
-		count++
-	}
-	return count
 }
 
 fn merge_item_slices(base_items []KVPair, ours_items []KVPair, theirs_items []KVPair) !MergeSliceResult {
@@ -2638,17 +2326,6 @@ fn merge_item_value_for_key(item KVPair, has_item bool, key []u8) ([]u8, bool) {
 		return []u8{}, false
 	}
 	return item.value.clone(), true
-}
-
-fn min3_int(a int, b int, c int) int {
-	mut out := a
-	if b < out {
-		out = b
-	}
-	if c < out {
-		out = c
-	}
-	return out
 }
 
 // merge_commit_parent_cids builds the parent_cids list for a merge commit.

@@ -344,6 +344,41 @@ Current default ingest policy:
 - high-throughput ingest keeps append throughput high by deferring in-memory index construction until after the write path completes
 - multi-worker ingest remains available, but should be treated as workload-dependent rather than assumed faster
 
+## Tree boundaries and snapshot differences
+
+For the same keys, values and `ChunkConfig` boundary settings (`min_size`,
+`max_size`, `mask`), new full builds, bulk builds, edits and sorted appends
+use the same content-defined cuts. Sorted APIs require strictly increasing
+binary keys. Records remain indivisible. A closed internal chunk contains at
+least two children, with a possible singleton at the tail. An internal root
+always has at least two children.
+
+A sorted append reopens the final leaf and each parent on its right edge.
+For general updates, records are grouped by the original key ranges and
+parents are rebuilt once per affected range. An unfinished group carries over
+to the next node until the old and new cut points coincide. An insertion or
+deletion in a fixed-size stream can move every later cut. Work in that case
+can extend to the end of the tree.
+
+Stored node bytes and existing commit IDs remain valid. Loading a tree checks
+its cuts while traversing it and preserves its root. Use
+`Tree.load_with_config(root, cfg, mut store)` for custom settings. `Tree.load`
+uses the defaults. If the existing shape or requested policy is incompatible,
+the first edit rebuilds from sorted records. A new root can therefore differ
+from one produced by a legacy writer. No historical snapshot is rewritten.
+
+| API | Added and removed CIDs | Reused CIDs |
+| --- | --- | --- |
+| `before.diff(after)` | Complete | All shared nodes |
+| `before.delta(after)` and enabled write diffs | Complete | Roots of maximal shared subtrees |
+| Writes with `cfg.with_write_diff(false)` | Omitted | Omitted |
+
+`TreeDiff.reused_subtrees_only` identifies the compact representation. A
+matching CID in the other snapshot proves that its descendants are shared,
+regardless of splits, merges or changes in tree height. Call `diff` to count
+individual reused nodes or sum their serialized sizes. An explicit full list
+requires work proportional to the number of nodes returned.
+
 ## Recommended Integration Surface For `vsql`
 
 The recommended storage-layer entrypoints are:

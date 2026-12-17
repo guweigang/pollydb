@@ -242,5 +242,50 @@ Use `.get(cid) or { ... }` for a missing CID and `for node in tree.nodes.values(
 for enumeration. The latter materializes a slice. Use `store.put_tree(tree)!` for
 streaming persistence. An older snapshot keeps its own reachable paths alive
 while referenced. These measurements keep only the latest tree and do not
-measure on-disk garbage collection. Bulk append still rebuilds internal levels,
-and the default write diff still walks the reachable trees.
+measure on-disk garbage collection. At that revision bulk append rebuilt the internal levels,
+and the default write diff walked both reachable trees.
+
+## Merkle differences and right-edge append
+
+The incremental update benchmark above records the earlier node-index change.
+The current write path uses compact Merkle differences and reopens only the
+last chunk at each level for a sorted append.
+
+[tree_review_bench.v](../scripts/tree_review_bench.v) builds sorted rows with
+10-byte keys and 80-byte values. It times repeated comparisons after changing
+one middle value, then appends consecutive keys in separate calls. Construction,
+row checks and the final canonical rebuild check are outside the timers.
+
+| Initial rows | Operation, 100 calls | 7d41a52 | Current |
+| ---: | --- | ---: | ---: |
+| 10,000 | Difference | 45.28 ms | 10.15 ms |
+| 10,000 | Append one record | 62.71 ms | 36.17 ms |
+| 50,000 | Difference | 228.59 ms | 20.83 ms |
+| 50,000 | Append one record | 222.83 ms | 45.89 ms |
+
+These are medians of five fresh processes per version on macOS arm64 with
+V 0.5.3 03f4255 and default compiler settings. Alternate which executable
+runs first. The old write path requested a full difference. The new path
+requests the same added and removed CIDs and reports shared subtree roots
+instead of every descendant. The base and edited roots matched across both
+versions, with three added and three removed nodes per comparison. The old
+append path started a fresh leaf on every call, so its final root differs.
+
+Copy the same driver to `scripts/` under the baseline checkout. Compile there
+without the define, then compile in the updated checkout with the define.
+
+```sh
+v -o /tmp/tree-before scripts/tree_review_bench.v
+v -d merkle_delta -o /tmp/tree-after scripts/tree_review_bench.v
+for n in 10000 50000; do
+    for run in 1 2 3 4 5; do
+        if [ $((run % 2)) -eq 1 ]; then
+            /tmp/tree-before "$n" 100
+            /tmp/tree-after "$n" 100
+        else
+            /tmp/tree-after "$n" 100
+            /tmp/tree-before "$n" 100
+        fi
+    done
+done
+```

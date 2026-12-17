@@ -202,7 +202,7 @@ fn (db &SqliteDatabase) publish_file_tree(previous Tree, current Tree) ! {
 	if previous.root.cid == current.root.cid {
 		return
 	}
-	delta := previous.diff(current)
+	delta := previous.delta(current)
 	stmt := db.prepare('INSERT INTO file_nodes VALUES (?, ?)')!
 	defer {
 		C.sqlite3_finalize(stmt)

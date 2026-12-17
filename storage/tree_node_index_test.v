@@ -51,7 +51,7 @@ fn test_repeated_updates_release_old_paths_and_preserve_snapshots() ! {
 
 fn test_incremental_updates_share_unaffected_index_buckets() ! {
 	base, cfg := index_fixture()!
-	next := base.put(KVPair{ key: 'k040'.bytes(), value: 'changed'.bytes() }, cfg)!
+	next := base.put(KVPair{ key: 'k040'.bytes(), value: 'changed!'.bytes() }, cfg)!
 	mut shared := 0
 	for i, bucket in base.nodes.root.branches {
 		if bucket.entries.len > 0 && bucket.entries.data == next.nodes.root.branches[i].entries.data {

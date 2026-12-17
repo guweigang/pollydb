@@ -68,6 +68,8 @@ pub fn (n Node) to_ref() NodeRef {
 }
 
 pub struct Tree {
+	// In-memory proof of the chunking policy. Never serialized into a CID.
+	policy TreeChunkPolicy
 pub:
 	root  NodeRef
 	nodes TreeNodeIndex
@@ -87,11 +89,12 @@ pub:
 
 pub struct TreeDiff {
 pub:
-	old_root_cid string
-	new_root_cid string
-	added_cids   []string
-	removed_cids []string
-	reused_cids  []string
+	old_root_cid         string
+	new_root_cid         string
+	added_cids           []string
+	removed_cids         []string
+	reused_cids          []string
+	reused_subtrees_only bool
 }
 
 pub struct TreeUpdate {
@@ -218,12 +221,6 @@ struct TreePathStep {
 	selected_idx int
 }
 
-struct MutationLeafGroup {
-mut:
-	anchor_key []u8
-	mutations  []Mutation
-}
-
 struct TreeBoundMatch {
 	item KVPair
 }
@@ -258,9 +255,8 @@ pub struct TreeBuilder {
 pub:
 	cfg ChunkConfig
 mut:
-	nodes   TreeNodeIndex
-	shared  bool
-	sources []TreeNodeIndex
+	nodes  TreeNodeIndex
+	shared bool
 }
 
 pub fn TreeBuilder.new(cfg ChunkConfig) TreeBuilder {
@@ -328,8 +324,9 @@ fn rolling_hash_u32(hash u64, v u32) u64 {
 }
 
 struct ChunkGroup {
-	start int
-	end   int
+	closed bool
+	start  int
+	end    int
 }
 
 struct NodeHeader {
@@ -717,164 +714,6 @@ pub fn NodeRef.from_record(data []u8) !NodeRef {
 	}
 }
 
-fn (cfg ChunkConfig) chunk_record_stream(records [][]u8) ![]ChunkGroup {
-	cfg.validate()!
-	if records.len == 0 {
-		return []ChunkGroup{}
-	}
-
-	mut groups := []ChunkGroup{}
-	mut hash := u64(0)
-	mut bytes_since_cut := 0
-	mut group_start := 0
-
-	for record_idx, record in records {
-		mut should_split := false
-		for b in record {
-			hash = rolling_hash(hash, b)
-			bytes_since_cut++
-			if bytes_since_cut < cfg.min_size {
-				continue
-			}
-			if bytes_since_cut >= cfg.max_size || (hash & cfg.mask) == 0 {
-				should_split = true
-			}
-		}
-		if should_split {
-			groups << ChunkGroup{
-				start: group_start
-				end:   record_idx + 1
-			}
-			group_start = record_idx + 1
-			hash = 0
-			bytes_since_cut = 0
-		}
-	}
-
-	if group_start < records.len {
-		groups << ChunkGroup{
-			start: group_start
-			end:   records.len
-		}
-	}
-
-	return groups
-}
-
-fn (cfg ChunkConfig) chunk_kvpair_stream(items []KVPair) ![]ChunkGroup {
-	cfg.validate()!
-	if items.len == 0 {
-		return []ChunkGroup{}
-	}
-	mut groups := []ChunkGroup{}
-	mut hash := u64(0)
-	mut bytes_since_cut := 0
-	mut group_start := 0
-	for item_idx, item in items {
-		mut should_split := false
-		hash = rolling_hash_u32(hash, u32(item.key.len))
-		bytes_since_cut += 4
-		if bytes_since_cut >= cfg.min_size
-			&& (bytes_since_cut >= cfg.max_size || (hash & cfg.mask) == 0) {
-			should_split = true
-		}
-		hash = rolling_hash_u32(hash, u32(item.value.len))
-		bytes_since_cut += 4
-		if bytes_since_cut >= cfg.min_size
-			&& (bytes_since_cut >= cfg.max_size || (hash & cfg.mask) == 0) {
-			should_split = true
-		}
-		if !should_split {
-			for b in item.key {
-				hash = rolling_hash(hash, b)
-				bytes_since_cut++
-				if bytes_since_cut < cfg.min_size {
-					continue
-				}
-				if bytes_since_cut >= cfg.max_size || (hash & cfg.mask) == 0 {
-					should_split = true
-				}
-			}
-		}
-		if !should_split {
-			for b in item.value {
-				hash = rolling_hash(hash, b)
-				bytes_since_cut++
-				if bytes_since_cut < cfg.min_size {
-					continue
-				}
-				if bytes_since_cut >= cfg.max_size || (hash & cfg.mask) == 0 {
-					should_split = true
-				}
-			}
-		}
-		if should_split {
-			groups << ChunkGroup{
-				start: group_start
-				end:   item_idx + 1
-			}
-			group_start = item_idx + 1
-			hash = 0
-			bytes_since_cut = 0
-		}
-	}
-	if group_start < items.len {
-		groups << ChunkGroup{
-			start: group_start
-			end:   items.len
-		}
-	}
-	return groups
-}
-
-fn (cfg ChunkConfig) chunk_kvpair_stream_bulk(items []KVPair) ![]ChunkGroup {
-	cfg.validate()!
-	if items.len == 0 {
-		return []ChunkGroup{}
-	}
-	target_size := if cfg.max_size > cfg.min_size {
-		(cfg.min_size + cfg.max_size) / 2
-	} else {
-		cfg.max_size
-	}
-	mut groups := []ChunkGroup{}
-	mut group_start := 0
-	mut bytes_since_cut := 0
-	for item_idx, item in items {
-		bytes_since_cut += 8 + item.key.len + item.value.len
-		if bytes_since_cut < target_size && item_idx + 1 < items.len {
-			continue
-		}
-		groups << ChunkGroup{
-			start: group_start
-			end:   item_idx + 1
-		}
-		group_start = item_idx + 1
-		bytes_since_cut = 0
-	}
-	if group_start < items.len {
-		groups << ChunkGroup{
-			start: group_start
-			end:   items.len
-		}
-	}
-	return groups
-}
-
-fn pairwise_groups(count int) []ChunkGroup {
-	mut groups := []ChunkGroup{}
-	mut start := 0
-	for start < count {
-		end := if start + 2 < count { start + 2 } else { count }
-		groups << ChunkGroup{
-			start: start
-			end:   end
-		}
-		start = end
-	}
-	return groups
-}
-
 fn cid_for_bytes(data []u8) string {
 	return chunk_cid_hex(data)
 }
@@ -1004,30 +843,14 @@ fn (mut builder TreeBuilder) build_leaf_level(items []KVPair) ![]NodeRef {
 }
 
 fn (mut builder TreeBuilder) build_leaf_level_with_timings(items []KVPair) !TreeLeafBuildResult {
-	return builder.build_leaf_level_with_chunker(items, false)
+	mut sw := time.new_stopwatch()
+	groups := builder.cfg.chunk_kvpair_stream(items)!
+	chunk_ms := if builder.cfg.detailed_timings { sw.elapsed().milliseconds() } else { i64(0) }
+	return builder.build_leaf_groups(items, groups, chunk_ms)
 }
 
-fn (mut builder TreeBuilder) build_leaf_level_bulk_with_timings(items []KVPair) !TreeLeafBuildResult {
-	return builder.build_leaf_level_with_chunker(items, true)
-}
-
-fn (mut builder TreeBuilder) build_leaf_level_with_chunker(items []KVPair, bulk bool) !TreeLeafBuildResult {
+fn (mut builder TreeBuilder) build_leaf_groups(items []KVPair, groups []ChunkGroup, chunk_ms i64) !TreeLeafBuildResult {
 	detailed := builder.cfg.detailed_timings
-	mut groups := if bulk {
-		builder.cfg.chunk_kvpair_stream_bulk(items)!
-	} else {
-		builder.cfg.chunk_kvpair_stream(items)!
-	}
-	mut chunk_ms := i64(0)
-	if detailed {
-		mut chunk_sw := time.new_stopwatch()
-		groups = if bulk {
-			builder.cfg.chunk_kvpair_stream_bulk(items)!
-		} else {
-			builder.cfg.chunk_kvpair_stream(items)!
-		}
-		chunk_ms = chunk_sw.elapsed().milliseconds()
-	}
 	mut node_serialize_ms := i64(0)
 	mut node_cid_ms := i64(0)
 	mut node_add_ms := i64(0)
@@ -1080,14 +903,10 @@ fn (mut builder TreeBuilder) build_leaf_level_with_chunker(items []KVPair, bulk 
 }
 
 fn (mut builder TreeBuilder) build_internal_level(level int, children []NodeRef) ![]NodeRef {
-	mut records := [][]u8{cap: children.len}
-	for child in children {
-		records << child.record_bytes()
-	}
-	mut groups := builder.cfg.chunk_record_stream(records)!
-	if groups.len == children.len && children.len > 1 {
-		groups = pairwise_groups(children.len)
-	}
+	return builder.build_internal_groups(level, children, builder.cfg.chunk_children(children)!)
+}
+
+fn (mut builder TreeBuilder) build_internal_groups(level int, children []NodeRef, groups []ChunkGroup) ![]NodeRef {
 	mut refs := []NodeRef{cap: groups.len}
 	for group in groups {
 		chunk_children := children[group.start..group.end]
@@ -1116,29 +935,13 @@ fn (mut builder TreeBuilder) build_sorted(sorted []KVPair) !Tree {
 	return result.tree
 }
 
-fn (mut builder TreeBuilder) build_sorted_bulk(sorted []KVPair) !Tree {
-	result := builder.build_sorted_bulk_with_timings(sorted)!
-	return result.tree
-}
-
 fn (mut builder TreeBuilder) build_sorted_with_timings(sorted []KVPair) !TreeBuildResult {
-	return builder.build_sorted_with_timings_mode(sorted, false)
-}
-
-fn (mut builder TreeBuilder) build_sorted_bulk_with_timings(sorted []KVPair) !TreeBuildResult {
-	return builder.build_sorted_with_timings_mode(sorted, true)
-}
-
-fn (mut builder TreeBuilder) build_sorted_with_timings_mode(sorted []KVPair, bulk bool) !TreeBuildResult {
 	if sorted.len == 0 {
 		return error('tree requires at least one item')
 	}
+	check_sorted_keys(sorted)!
 	builder.nodes = TreeNodeIndex{}
-	leaf_result := if bulk {
-		builder.build_leaf_level_bulk_with_timings(sorted)!
-	} else {
-		builder.build_leaf_level_with_timings(sorted)!
-	}
+	leaf_result := builder.build_leaf_level_with_timings(sorted)!
 	mut refs := leaf_result.refs.clone()
 	leaf_ms := leaf_result.timings.chunk_ms + leaf_result.timings.node_ms
 	mut level := 1
@@ -1155,8 +958,9 @@ fn (mut builder TreeBuilder) build_sorted_with_timings_mode(sorted []KVPair, bul
 	}
 	return TreeBuildResult{
 		tree:    Tree{
-			root:  refs[0]
-			nodes: builder.nodes
+			root:   refs[0]
+			nodes:  builder.nodes
+			policy: builder.cfg.tree_policy()
 		}
 		timings: TreeBuildStageTimings{
 			leaf_ms:                leaf_ms
@@ -1176,8 +980,7 @@ pub fn Tree.build_sorted(items []KVPair, cfg ChunkConfig) !Tree {
 }
 
 pub fn Tree.build_sorted_bulk(items []KVPair, cfg ChunkConfig) !Tree {
-	mut builder := TreeBuilder.new(cfg)
-	return builder.build_sorted_bulk(items)
+	return Tree.build_sorted(items, cfg)
 }
 
 pub fn Tree.build_sorted_with_timings(items []KVPair, cfg ChunkConfig) !TreeBuildResult {
@@ -1186,8 +989,7 @@ pub fn Tree.build_sorted_with_timings(items []KVPair, cfg ChunkConfig) !TreeBuil
 }
 
 pub fn Tree.build_sorted_bulk_with_timings(items []KVPair, cfg ChunkConfig) !TreeBuildResult {
-	mut builder := TreeBuilder.new(cfg)
-	return builder.build_sorted_bulk_with_timings(items)
+	return Tree.build_sorted_with_timings(items, cfg)
 }
 
 pub fn (tree Tree) append_sorted_bulk_with_timings(items []KVPair, cfg ChunkConfig) !TreeBuildResult {
@@ -1200,38 +1002,39 @@ pub fn (tree Tree) append_sorted_bulk_with_timings(items []KVPair, cfg ChunkConf
 	if tree.root.cid.len == 0 {
 		return Tree.build_sorted_bulk_with_timings(items, cfg)
 	}
-	rightmost := tree.rightmost_leaf_path()!
-	if compare_key_bytes(rightmost.last().node.max_key, items[0].key) >= 0 {
+	check_sorted_keys(items)!
+	if !tree.matches_policy(cfg) {
+		mut all := tree.items()!
+		if compare_key_bytes(all.last().key, items[0].key) >= 0 {
+			return error('append items must be greater than the current tree max key')
+		}
+		all << items
+		return Tree.build_sorted_with_timings(all, cfg)
+	}
+	path := tree.rightmost_leaf_path()!
+	last := path.last().node
+	if compare_key_bytes(last.max_key, items[0].key) >= 0 {
 		return error('append items must be greater than the current tree max key')
 	}
-	// Append rebuilds the internal levels. Retain the existing leaf buckets.
-	mut builder := TreeBuilder{ cfg: cfg, nodes: tree.nodes, shared: true }
-	mut refs := []NodeRef{}
-	mut internal := []string{}
-	tree.collect_leaf_refs(tree.root_node()!, mut refs, mut internal)!
-	for cid in internal {
-		builder.nodes = builder.nodes.without(cid)
-	}
-	leaf_result := builder.build_leaf_level_bulk_with_timings(items)!
-	refs << leaf_result.refs
+	// The last group at each level may be unfinished. Rechunk just that
+	// right spine with the incoming suffix; all preceding cuts are final.
+	mut builder := tree.path_builder(path, cfg)
+	mut tail := last.leaf_items()!
+	tail << items
+	leaf_result := builder.build_leaf_level_with_timings(tail)!
 	leaf_ms := leaf_result.timings.chunk_ms + leaf_result.timings.node_ms
-	mut level := 1
-	mut internal_ms := i64(0)
-	for refs.len > 1 {
-		if builder.cfg.detailed_timings {
-			mut internal_sw := time.new_stopwatch()
-			refs = builder.build_internal_level(level, refs)!
-			internal_ms += internal_sw.elapsed().milliseconds()
-		} else {
-			refs = builder.build_internal_level(level, refs)!
-		}
-		level++
+	mut sw := time.new_stopwatch()
+	mut refs := leaf_result.refs.clone()
+	for depth := path.len - 2; depth >= 0; depth-- {
+		step := path[depth]
+		mut children := step.child_refs[..step.selected_idx].clone()
+		children << refs
+		refs = builder.build_internal_level(step.node.level, children)!
 	}
+	next := builder.finish_levels(refs, path[0].node.level + 1)!
+	internal_ms := if cfg.detailed_timings { sw.elapsed().milliseconds() } else { i64(0) }
 	return TreeBuildResult{
-		tree:    Tree{
-			root:  refs[0]
-			nodes: builder.nodes
-		}
+		tree:    next
 		timings: TreeBuildStageTimings{
 			leaf_ms:                leaf_ms
 			leaf_chunk_ms:          leaf_result.timings.chunk_ms
@@ -1249,30 +1052,54 @@ pub fn build_tree(items []KVPair, cfg ChunkConfig) !Tree {
 }
 
 pub fn Tree.load(root_cid string, mut node_store NodeStore) !Tree {
-	mut builder := TreeBuilder.new(ChunkConfig{})
-	mut visiting := map[string]bool{}
-	root := builder.load_reachable(root_cid, mut node_store, mut visiting)!
+	return Tree.load_with_config(root_cid, ChunkConfig{}, mut node_store)
+}
+
+// Loading never changes a stored root. Check the boundaries while loading so
+// a compatible snapshot can use incremental edits immediately.
+pub fn Tree.load_with_config(root_cid string, cfg ChunkConfig, mut node_store NodeStore) !Tree {
+	cfg.validate()!
+	mut builder := TreeBuilder.new(cfg)
+	mut state := TreeLoadState{}
+	root := builder.load_reachable(root_cid, true, mut node_store, mut state)!
 	return Tree{
-		root:  root.to_ref()
-		nodes: builder.nodes
+		root:   root.to_ref()
+		nodes:  builder.nodes
+		policy: if state.canonical { cfg.tree_policy() } else { TreeChunkPolicy{} }
 	}
 }
 
-fn (mut builder TreeBuilder) load_reachable(cid string, mut store NodeStore, mut visiting map[string]bool) !Node {
+struct TreeLoadState {
+mut:
+	visiting  map[string]bool
+	canonical bool = true
+}
+
+fn (mut builder TreeBuilder) load_reachable(cid string, rightmost bool, mut store NodeStore, mut state TreeLoadState) !Node {
 	if cached := builder.nodes.get(cid) {
 		return cached
 	}
-	if cid in visiting {
+	if cid in state.visiting {
 		return error('cycle in tree at ${cid}')
 	}
 	mut node := store.get(cid)!
+	if state.canonical && !builder.cfg.matches_chunk(node, rightmost)! {
+		state.canonical = false
+	}
 	if node.kind == .internal {
-		visiting[cid] = true
-		mut last := Node{}
-		for child in node.child_refs()! {
-			last = builder.load_reachable(child.cid, mut store, mut visiting)!
+		children := node.child_refs()!
+		if state.visiting.len == 0 && children.len == 1 {
+			state.canonical = false
 		}
-		visiting.delete(cid)
+		state.visiting[cid] = true
+		mut last := Node{}
+		for idx, child in children {
+			last = builder.load_reachable(child.cid, rightmost && idx + 1 == children.len, mut store, mut state)!
+			if last.level + 1 != node.level {
+				state.canonical = false
+			}
+		}
+		state.visiting.delete(cid)
 		node = Node{ ...node, max_key: last.max_key.clone() }
 	}
 	builder.index_node(node)
@@ -1302,8 +1129,7 @@ pub fn Mutation.delete(key []u8) Mutation {
 
 pub fn (tree Tree) leaf_refs() ![]NodeRef {
 	mut refs := []NodeRef{}
-	mut internal := []string{}
-	tree.collect_leaf_refs(tree.root_node()!, mut refs, mut internal)!
+	tree.collect_leaf_refs(tree.root_node()!, mut refs)!
 	return refs
 }
 
@@ -2466,17 +2292,16 @@ pub fn (tree Tree) bytes_for_cids(cids []string) int {
 	return total
 }
 
-fn (tree Tree) collect_leaf_refs(node Node, mut refs []NodeRef, mut internal []string) ! {
+fn (tree Tree) collect_leaf_refs(node Node, mut refs []NodeRef) ! {
 	if node.kind == .leaf {
 		refs << node.to_ref()
 		return
 	}
-	internal << node.cid
 	for child in node.child_refs()! {
 		child_node := tree.nodes.get(child.cid) or {
 			return error('child node not found: ${child.cid}')
 		}
-		tree.collect_leaf_refs(child_node, mut refs, mut internal)!
+		tree.collect_leaf_refs(child_node, mut refs)!
 	}
 }
 
@@ -2656,70 +2481,12 @@ fn (tree Tree) bound_match(path []TreePathStep, key []u8, inclusive bool) !TreeB
 }
 
 pub fn (tree Tree) put(item KVPair, cfg ChunkConfig) !Tree {
-	path := tree.path_to_leaf(item.key)!
-	leaf_step := path[path.len - 1]
-	mut items := leaf_step.node.leaf_items()!
-	mut inserted := false
-	for idx, existing in items {
-		cmp := compare_key_bytes(item.key, existing.key)
-		if cmp == 0 {
-			items[idx] = item
-			inserted = true
-			break
-		}
-		if cmp < 0 {
-			items.insert(idx, item)
-			inserted = true
-			break
-		}
-	}
-	if !inserted {
-		items << item
-	}
-	return tree.rebuild_path(path, items, cfg)
-}
-
-pub fn (tree Tree) diff(next Tree) TreeDiff {
-	mut added := []string{}
-	mut removed := []string{}
-	mut reused := []string{}
-	old_cids := tree.reachable_cids() or { []string{} }
-	new_cids := next.reachable_cids() or { []string{} }
-	mut old_set := map[string]bool{}
-	mut new_set := map[string]bool{}
-	for cid in old_cids {
-		old_set[cid] = true
-	}
-	for cid in new_cids {
-		new_set[cid] = true
-		if cid in old_set {
-			reused << cid
-		} else {
-			added << cid
-		}
-	}
-	for cid in old_cids {
-		if cid !in new_set {
-			removed << cid
-		}
-	}
-
-	added.sort()
-	removed.sort()
-	reused.sort()
-
-	return TreeDiff{
-		old_root_cid: tree.root.cid
-		new_root_cid: next.root.cid
-		added_cids:   added
-		removed_cids: removed
-		reused_cids:  reused
-	}
+	return tree.edit_sorted([Mutation.put(item.key, item.value)], cfg, false)
 }
 
 fn (tree Tree) diff_for_write(next Tree, cfg ChunkConfig) TreeDiff {
 	if cfg.enable_write_diff {
-		return tree.diff(next)
+		return tree.delta(next)
 	}
 	return TreeDiff{
 		old_root_cid: tree.root.cid
@@ -2728,239 +2495,37 @@ fn (tree Tree) diff_for_write(next Tree, cfg ChunkConfig) TreeDiff {
 }
 
 pub fn (tree Tree) delete(key []u8, cfg ChunkConfig) !Tree {
-	path := tree.path_to_leaf(key)!
-	leaf_step := path[path.len - 1]
-	mut items := leaf_step.node.leaf_items()!
-	mut target_idx := -1
-	for idx, item in items {
-		if compare_key_bytes(key, item.key) == 0 {
-			target_idx = idx
-			break
-		}
-	}
-	if target_idx < 0 {
-		return tree
-	}
-	items.delete(target_idx)
-	return tree.rebuild_path(path, items, cfg)
+	return tree.edit_sorted([Mutation.delete(key)], cfg, false)
 }
 
 pub fn (tree Tree) apply_mutations(mutations []Mutation, cfg ChunkConfig) !TreeUpdate {
-	if mutations.len == 0 {
-		return TreeUpdate{
-			tree: tree
-			diff: tree.diff(tree)
-		}
-	}
-	if tree.root.cid.len == 0 {
-		mut item_map := map[string][]u8{}
-		for mutation in mutations {
-			match mutation.op {
-				.put {
-					item_map[mutation.key.bytestr()] = mutation.value.clone()
-				}
-				.delete {
-					return error('cannot delete from an empty tree')
-				}
-			}
-		}
-		if item_map.len == 0 {
-			return error('empty-tree mutation batch produced no items')
-		}
-		mut keys := item_map.keys()
-		keys.sort()
-		mut items := []KVPair{cap: keys.len}
-		for key in keys {
-			items << KVPair{
-				key:   key.bytes()
-				value: item_map[key].clone()
-			}
-		}
-		next_tree := Tree.build(items, cfg)!
-		return TreeUpdate{
-			tree: next_tree
-			diff: tree.diff_for_write(next_tree, cfg)
-		}
-	}
-	mut groups := map[string]MutationLeafGroup{}
-	mut group_order := []string{}
+	// Preserve last-write-wins when sorting a batch with duplicate keys.
+	mut latest := map[string]Mutation{}
 	for mutation in mutations {
-		path := tree.path_to_leaf(mutation.key)!
-		leaf := path[path.len - 1].node
-		group_id := leaf.cid
-		if group_id !in groups {
-			groups[group_id] = MutationLeafGroup{
-				anchor_key: mutation.key.clone()
-				mutations:  []Mutation{}
-			}
-			group_order << group_id
+		if tree.root.cid == '' && mutation.op == .delete {
+			return error('cannot delete from an empty tree')
 		}
-		mut group := groups[group_id]
-		group.mutations << mutation
-		groups[group_id] = group
+		latest[mutation.key.bytestr()] = mutation
 	}
-	group_order.sort_with_compare(fn [groups] (a &string, b &string) int {
-		return compare_key_bytes(groups[*a].anchor_key, groups[*b].anchor_key)
-	})
-
-	mut current := tree
-	for group_id in group_order {
-		group := groups[group_id]
-		mut op_map := map[string]Mutation{}
-		for mutation in group.mutations {
-			op_map[mutation.key.hex()] = mutation
-		}
-		path := current.path_to_leaf(group.anchor_key)!
-		leaf := path[path.len - 1].node
-		mut leaf_items := leaf.leaf_items()!
-		mut keys := op_map.keys()
-		keys.sort()
-		for key_id in keys {
-			mutation := op_map[key_id]
-			match mutation.op {
-				.put {
-					apply_put_to_items_mut(mut leaf_items, KVPair{
-						key:   mutation.key.clone()
-						value: mutation.value.clone()
-					})
-				}
-				.delete {
-					apply_delete_to_items_mut(mut leaf_items, mutation.key)
-				}
-			}
-		}
-		current = current.rebuild_path(path, leaf_items, cfg)!
-	}
-	return TreeUpdate{
-		tree: current
-		diff: tree.diff_for_write(current, cfg)
-	}
-}
-
-// The next sibling of the nearest ancestor with a right neighbor
-// supplies the exclusive upper bound. Jump directly to the next changed
-// leaf instead of decoding every intervening leaf or storing all groups.
-fn mutation_leaf_end(path []TreePathStep, sorted []Mutation, start int) int {
-	for depth := path.len - 2; depth >= 0; depth-- {
-		step := path[depth]
-		next := step.selected_idx + 1
-		if next < step.child_refs.len {
-			upper := step.child_refs[next].key
-			mut end := start + 1
-			for end < sorted.len && compare_key_bytes(sorted[end].key, upper) < 0 {
-				end++
-			}
-			return end
-		}
-	}
-	return sorted.len
+	return tree.apply_mutations_no_duplicates(latest.values(), cfg)
 }
 
 pub fn (tree Tree) apply_mutations_no_duplicates(mutations []Mutation, cfg ChunkConfig) !TreeUpdate {
-	if mutations.len == 0 {
-		return TreeUpdate{
-			tree: tree
-			diff: tree.diff(tree)
-		}
-	}
-	if tree.root.cid.len == 0 {
-		mut sorted := mutations.clone()
-		sorted.sort_with_compare(fn (a &Mutation, b &Mutation) int {
-			return compare_key_bytes(a.key, b.key)
-		})
-		mut items := []KVPair{cap: sorted.len}
-		for mutation in sorted {
-			match mutation.op {
-				.put {
-					items << KVPair{
-						key:   mutation.key.clone()
-						value: mutation.value.clone()
-					}
-				}
-				.delete {
-					return error('cannot delete from an empty tree')
-				}
-			}
-		}
-		next_tree := Tree.build(items, cfg)!
-		return TreeUpdate{
-			tree: next_tree
-			diff: tree.diff_for_write(next_tree, cfg)
-		}
-	}
 	mut sorted := mutations.clone()
 	sorted.sort_with_compare(fn (a &Mutation, b &Mutation) int {
 		return compare_key_bytes(a.key, b.key)
 	})
-	mut current := tree
-	mut offset := 0
-	for offset < sorted.len {
-		group_path := current.path_to_leaf(sorted[offset].key)!
-		end := mutation_leaf_end(group_path, sorted, offset)
-		group := sorted[offset..end]
-		offset = end
-		leaf := group_path[group_path.len - 1].node
-		leaf_items := apply_sorted_mutations_to_leaf_items(leaf.leaf_items()!, group)
-		current = current.rebuild_path(group_path, leaf_items, cfg)!
-	}
-	return TreeUpdate{
-		tree: current
-		diff: tree.diff_for_write(current, cfg)
-	}
+	next := tree.edit_sorted(sorted, cfg, false)!
+	return TreeUpdate{ tree: next, diff: tree.diff_for_write(next, cfg) }
 }
 
 pub fn (tree Tree) apply_insert_mutations_no_existing(mutations []Mutation, cfg ChunkConfig) ?TreeUpdate {
-	if mutations.len == 0 {
-		return TreeUpdate{
-			tree: tree
-			diff: tree.diff(tree)
-		}
-	}
 	mut sorted := mutations.clone()
 	sorted.sort_with_compare(fn (a &Mutation, b &Mutation) int {
 		return compare_key_bytes(a.key, b.key)
 	})
-	for idx, mutation in sorted {
-		if mutation.op != .put {
-			return none
-		}
-		if idx > 0 && compare_key_bytes(sorted[idx - 1].key, mutation.key) == 0 {
-			return none
-		}
-	}
-	if tree.root.cid.len == 0 {
-		mut items := []KVPair{cap: sorted.len}
-		for mutation in sorted {
-			items << KVPair{
-				key:   mutation.key.clone()
-				value: mutation.value.clone()
-			}
-		}
-		next_tree := Tree.build(items, cfg) or { return none }
-		return TreeUpdate{
-			tree: next_tree
-			diff: tree.diff_for_write(next_tree, cfg)
-		}
-	}
-	mut current := tree
-	mut offset := 0
-	for offset < sorted.len {
-		group_path := current.path_to_leaf(sorted[offset].key) or { return none }
-		end := mutation_leaf_end(group_path, sorted, offset)
-		group := sorted[offset..end]
-		offset = end
-		leaf := group_path[group_path.len - 1].node
-		leaf_items := apply_sorted_insert_mutations_to_leaf_items(leaf.leaf_items() or {
-			return none
-		}, group) or {
-			return none
-		}
-		current = current.rebuild_path(group_path, leaf_items, cfg) or { return none }
-	}
-	return TreeUpdate{
-		tree: current
-		diff: tree.diff_for_write(current, cfg)
-	}
+	next := tree.edit_sorted(sorted, cfg, true) or { return none }
+	return TreeUpdate{ tree: next, diff: tree.diff_for_write(next, cfg) }
 }
 
 fn apply_sorted_mutations_to_leaf_items(items []KVPair, mutations []Mutation) []KVPair {
@@ -3062,47 +2627,6 @@ fn apply_sorted_insert_mutations_to_leaf_items(items []KVPair, mutations []Mutat
 	return out
 }
 
-fn apply_put_to_items_mut(mut items []KVPair, item KVPair) {
-	mut inserted := false
-	for idx, existing in items {
-		cmp := compare_key_bytes(item.key, existing.key)
-		if cmp == 0 {
-			items[idx] = item
-			inserted = true
-			break
-		}
-		if cmp < 0 {
-			items.insert(idx, item)
-			inserted = true
-			break
-		}
-	}
-	if !inserted {
-		items << item
-	}
-}
-
-fn apply_put_to_items(items []KVPair, item KVPair) []KVPair {
-	mut next := items.clone()
-	apply_put_to_items_mut(mut next, item)
-	return next
-}
-
-fn apply_delete_to_items_mut(mut items []KVPair, key []u8) {
-	for idx, item in items {
-		if compare_key_bytes(key, item.key) == 0 {
-			items.delete(idx)
-			break
-		}
-	}
-}
-
-fn apply_delete_to_items(items []KVPair, key []u8) []KVPair {
-	mut next := items.clone()
-	apply_delete_to_items_mut(mut next, key)
-	return next
-}
-
 // Only the root can lose a level without changing the depth of sibling
 // subtrees. A surviving child may itself head a chain of unary nodes.
 fn (mut builder TreeBuilder) normalize_root(root NodeRef) !Tree {
@@ -3117,40 +2641,8 @@ fn (mut builder TreeBuilder) normalize_root(root NodeRef) !Tree {
 		current = child
 	}
 	return Tree{
-		root:  current
-		nodes: builder.nodes
+		root:   current
+		nodes:  builder.nodes
+		policy: builder.cfg.tree_policy()
 	}
-}
-
-fn (tree Tree) rebuild_path(path []TreePathStep, leaf_items []KVPair, cfg ChunkConfig) !Tree {
-	mut builder := tree.path_builder(path, cfg)
-	mut refs := builder.build_leaf_level(leaf_items)!
-	for depth := path.len - 2; depth >= 0; depth-- {
-		step := path[depth]
-		mut children := []NodeRef{}
-		children << step.child_refs[..step.selected_idx]
-		children << refs
-		children << step.child_refs[step.selected_idx + 1..]
-		// An empty subtree disappears. Preserve every other non-root level,
-		// even when only one child remains.
-		if children.len == 0 || (depth == 0 && children.len == 1) {
-			refs = children.clone()
-			continue
-		}
-		refs = builder.build_internal_level(step.node.level, children)!
-	}
-	if refs.len == 0 {
-		return error('deleting the last key would produce an empty tree')
-	}
-	mut level := path[0].node.level + 1
-	for refs.len > 1 {
-		refs = builder.build_internal_level(level, refs)!
-		level++
-	}
-	return builder.normalize_root(refs[0])
-}
-
-fn (tree Tree) replace_leaf_items(anchor_key []u8, leaf_items []KVPair, cfg ChunkConfig) !Tree {
-	path := tree.path_to_leaf(anchor_key)!
-	return tree.rebuild_path(path, leaf_items, cfg)
 }

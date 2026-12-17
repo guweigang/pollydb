@@ -988,14 +988,14 @@ pub fn (view IndexedSchemaView) apply_mutations(mutations []SchemaMutation, cfg 
 	if next_tree.root.cid == view.schema.table.tree.root.cid {
 		return IndexedSchemaUpdate{
 			view: view
-			diff: view.schema.table.tree.diff(view.schema.table.tree)
+			diff: view.schema.table.tree.diff_for_write(view.schema.table.tree, cfg)
 		}
 	}
 	next_view := view.with_schema(SchemaView.new(TableView.new(next_tree, table_name),
 		codec))
 	return IndexedSchemaUpdate{
 		view: next_view
-		diff: view.schema.table.tree.diff(next_tree)
+		diff: view.schema.table.tree.diff_for_write(next_tree, cfg)
 	}
 }
 

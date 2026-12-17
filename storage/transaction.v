@@ -153,7 +153,7 @@ pub fn (tx Transaction) apply_write_set(write_set WriteSet, cfg ChunkConfig) !Tr
 	if write_set.len() == 0 {
 		return TransactionResult{
 			tx: tx
-			diff: tx.tree.diff(tx.tree)
+			diff: tx.tree.diff_for_write(tx.tree, cfg)
 		}
 	}
 	mut next_tx := Transaction{
@@ -179,7 +179,7 @@ pub fn (tx Transaction) apply_write_set(write_set WriteSet, cfg ChunkConfig) !Tr
 	}
 	return TransactionResult{
 		tx: next_tx
-		diff: tx.tree.diff(next_tx.tree)
+		diff: tx.tree.diff_for_write(next_tx.tree, cfg)
 	}
 }
 

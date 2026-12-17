@@ -204,12 +204,6 @@ mut:
 	specs           []TypedTableSpec
 }
 
-struct FastLeafUpdateGroup {
-mut:
-	anchor_key []u8
-	row_keys   []string
-}
-
 struct FastWriteOpResult {
 	view          TypedIndexedSchemaView
 	remaining_ops []TypedWriteOp
@@ -1657,102 +1651,49 @@ fn (view TypedIndexedSchemaView) can_fast_update(primary_key []u8, row TypedRowD
 }
 
 fn (view TypedIndexedSchemaView) apply_fast_write_ops(ops []TypedWriteOp, cfg ChunkConfig) !FastWriteOpResult {
-	mut groups := map[string]FastLeafUpdateGroup{}
-	mut group_order := []string{}
+	// Encoding a row can move a CDC boundary even when its length stays
+	// constant. Submit all changed keys together instead of saving leaf anchors.
+	mut repeated := map[string]int{}
+	for op in ops {
+		repeated[op.primary_key.bytestr()]++
+	}
+	mut changes := []Mutation{cap: ops.len}
 	mut fallback_ops := []TypedWriteOp{}
-	mut op_by_key := map[string]TypedWriteOp{}
 	mut can_ms := i64(0)
-	mut path_ms := i64(0)
 	mut encode_ms := i64(0)
-	mut replace_ms := i64(0)
-	mut sampled := 0
-	mut sampled_fast := 0
 	for idx, op in ops {
-		if sampled >= 16 && sampled_fast == 0 && group_order.len == 0 {
+		if idx >= 16 && changes.len == 0 {
 			fallback_ops << ops[idx..]
 			break
 		}
 		mut can_sw := time.new_stopwatch()
-		can_fast := !op.delete && view.can_fast_update(op.primary_key, op.row)!
+		can_fast := !op.delete && repeated[op.primary_key.bytestr()] == 1
+			&& view.can_fast_update(op.primary_key, op.row)!
 		can_ms += can_sw.elapsed().milliseconds()
-		if !op.delete {
-			sampled++
-			if can_fast {
-				sampled_fast++
-			}
-		}
 		if !can_fast {
 			fallback_ops << op
 			continue
 		}
-		op_by_key[op.primary_key.hex()] = op
-		table_key := view.schema.table.key_for(op.primary_key)
-		mut path_sw := time.new_stopwatch()
-		path := view.schema.table.tree.path_to_leaf(table_key)!
-		path_ms += path_sw.elapsed().milliseconds()
-		leaf := path[path.len - 1].node
-		group_id := leaf.cid
-		if group_id !in groups {
-			groups[group_id] = FastLeafUpdateGroup{
-				anchor_key: table_key.clone()
-				row_keys:   []string{}
-			}
-			group_order << group_id
-		}
-		mut group := groups[group_id]
-		group.row_keys << op.primary_key.hex()
-		groups[group_id] = group
-	}
-	if group_order.len == 0 {
-		return FastWriteOpResult{
-			view:          view
-			remaining_ops: fallback_ops
-			timings:       FastWriteOpTimings{
-				can_ms:     can_ms
-				path_ms:    path_ms
-				encode_ms:  encode_ms
-				replace_ms: replace_ms
-			}
-		}
-	}
-
-	mut current_view := view
-	for group_id in group_order {
-		group := groups[group_id]
-		path := current_view.schema.table.tree.path_to_leaf(group.anchor_key)!
-		leaf := path[path.len - 1].node
-		mut leaf_items := leaf.leaf_items()!
-		row_prefix := current_view.schema.table.row_prefix()
 		mut encode_sw := time.new_stopwatch()
-		for idx, item in leaf_items {
-			if !bytes_has_prefix(item.key, row_prefix) {
-				continue
-			}
-			key_id := item.key[row_prefix.len..].hex()
-			if key_id !in op_by_key {
-				continue
-			}
-			leaf_items[idx] = KVPair{
-				key:   item.key.clone()
-				value: current_view.schema.codec.encode(op_by_key[key_id].row)!
-			}
-		}
+		changes << Mutation.put(view.schema.table.key_for(op.primary_key),
+			view.schema.codec.encode(op.row)!)
 		encode_ms += encode_sw.elapsed().milliseconds()
-		mut replace_sw := time.new_stopwatch()
-		next_tree := current_view.schema.table.tree.replace_leaf_items(group.anchor_key,
-			leaf_items, cfg)!
-		replace_ms += replace_sw.elapsed().milliseconds()
-		current_view = current_view.with_schema(TypedSchemaView.new(TableView.new(next_tree,
-			current_view.schema.table.name), current_view.schema.codec))
+	}
+	mut current_view := view
+	mut replace_sw := time.new_stopwatch()
+	if changes.len > 0 {
+		update := view.schema.table.tree.apply_mutations_no_duplicates(changes,
+			cfg.with_write_diff(false))!
+		current_view = view.with_schema(TypedSchemaView.new(TableView.new(update.tree,
+			view.schema.table.name), view.schema.codec))
 	}
 	return FastWriteOpResult{
 		view:          current_view
 		remaining_ops: fallback_ops
 		timings:       FastWriteOpTimings{
 			can_ms:     can_ms
-			path_ms:    path_ms
 			encode_ms:  encode_ms
-			replace_ms: replace_ms
+			replace_ms: replace_sw.elapsed().milliseconds()
 		}
 	}
 }
@@ -1760,17 +1701,23 @@ fn (view TypedIndexedSchemaView) apply_fast_write_ops(ops []TypedWriteOp, cfg Ch
 pub fn (view TypedIndexedSchemaView) apply_write_ops(ops []TypedWriteOp, cfg ChunkConfig) !TypedIndexedSchemaUpdate {
 	bulk_cutover := 32
 	if ops.len >= bulk_cutover && !view.is_split_backed() {
+		// Keep sparse writes on the batched tree path even when the batch
+		// exceeds the bulk cutoff. Dense overwrites can still rebuild once.
+		if ops.len < view.schema.table.tree.root.item_count / 8 && !cfg.force_partitioned_rebuild {
+			if patch := view.apply_small_write_ops_patch(ops, cfg) {
+				return patch
+			}
+		}
 		if view.should_try_existing_put_overlay_rebuild(ops) {
 			if overlay := view.apply_existing_put_overlay_rebuild(ops, cfg) {
 				return overlay
 			}
+		} else if insert_only := view.apply_insert_only_rebuild_ops(ops, cfg) {
+			return insert_only
 		}
 		items_sw := if cfg.detailed_timings { time.new_stopwatch() } else { time.StopWatch{} }
 		items := view.schema.table.tree.items()!
 		items_ms := if cfg.detailed_timings { items_sw.elapsed().milliseconds() } else { i64(0) }
-		if insert_only := view.apply_insert_only_rebuild_ops(ops, items, items_ms, cfg) {
-			return insert_only
-		}
 		return view.apply_write_ops_with_map(ops, items, items_ms, cfg)
 	}
 	if sparse := view.apply_sparse_insert_ops(ops, cfg) {
@@ -1785,7 +1732,7 @@ pub fn (view TypedIndexedSchemaView) apply_write_ops(ops []TypedWriteOp, cfg Chu
 	items_ms := if detailed { items_sw.elapsed().milliseconds() } else { i64(0) }
 	use_map_strategy := ops.len >= 128 || (items.len >= 4096 && ops.len >= 16)
 	if use_map_strategy {
-		if insert_only := view.apply_insert_only_rebuild_ops(ops, items, items_ms, cfg) {
+		if insert_only := view.apply_insert_only_rebuild_ops(ops, cfg) {
 			return insert_only
 		}
 		return view.apply_write_ops_with_map(ops, items, items_ms, cfg)
@@ -2701,7 +2648,7 @@ fn merge_sorted_insert_only_items(row_items []KVPair, index_items [][]KVPair) []
 	return merged
 }
 
-fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteOp, items []KVPair, items_ms i64, cfg ChunkConfig) ?TypedIndexedSchemaUpdate {
+fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteOp, cfg ChunkConfig) ?TypedIndexedSchemaUpdate {
 	if ops.len == 0 || view.is_split_backed() {
 		return none
 	}
@@ -2817,7 +2764,7 @@ fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteO
 			new_index_items[idx] = bucket
 		}
 	}
-	mut new_items := merge_sorted_insert_only_items(new_row_items, new_index_items)
+	new_items := merge_sorted_insert_only_items(new_row_items, new_index_items)
 	for idx in 1 .. new_items.len {
 		if compare_key_bytes(new_items[idx - 1].key, new_items[idx].key) == 0 {
 			return none
@@ -2825,71 +2772,27 @@ fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteO
 	}
 	build_prepare_keys_sort_ms := if detailed { sort_sw.elapsed().milliseconds() } else { i64(0) }
 	mut rows_sw := if detailed { time.new_stopwatch() } else { time.StopWatch{} }
-	append_only_rebuild := items.len > 0 && new_items.len > 0
-		&& compare_key_bytes(items[items.len - 1].key, new_items[0].key) < 0
-	mut merged := if append_only_rebuild {
-		new_items
-	} else {
-		mut out := []KVPair{cap: items.len + new_items.len}
-		mut item_idx := 0
-		mut new_idx := 0
-		for item_idx < items.len && new_idx < new_items.len {
-			cmp := compare_key_bytes(items[item_idx].key, new_items[new_idx].key)
-			if cmp == 0 {
-				return none
-			}
-			if cmp < 0 {
-				out << items[item_idx]
-				item_idx++
-			} else {
-				out << new_items[new_idx]
-				new_idx++
-			}
+	// The input is already sorted. The node index and the rightmost
+	// leaf provide the bounds without materializing all existing rows.
+	tree := view.schema.table.tree
+	append_only := tree.root.cid == '' || compare_key_bytes((tree.root_node() or {
+		return none
+	}).max_key, new_items[0].key) < 0
+	mut inserts := []Mutation{}
+	if !append_only {
+		inserts = []Mutation{cap: new_items.len}
+		for item in new_items {
+			inserts << Mutation{ op: .put, key: item.key, value: item.value }
 		}
-		for item_idx < items.len {
-			out << items[item_idx]
-			item_idx++
-		}
-		for new_idx < new_items.len {
-			out << new_items[new_idx]
-			new_idx++
-		}
-		out
 	}
 	build_prepare_rows_ms := if detailed { rows_sw.elapsed().milliseconds() } else { i64(0) }
 	build_prepare_ms := if detailed { prepare_sw.elapsed().milliseconds() } else { i64(0) }
-	if !append_only_rebuild {
-		mut insert_mutations := []Mutation{cap: new_items.len}
-		for item in new_items {
-			insert_mutations << Mutation.put(item.key, item.value)
-		}
-		if patch_update := view.schema.table.tree.apply_insert_mutations_no_existing(insert_mutations,
-			cfg) {
-			next_view := view.with_schema(TypedSchemaView.new(TableView.new(patch_update.tree,
-				view.schema.table.name), codec))
-			build_ms := if detailed { build_sw.elapsed().milliseconds() } else { i64(0) }
-			return TypedIndexedSchemaUpdate{
-				view:    next_view
-				diff:    patch_update.diff
-				timings: TypedIndexedWriteTimings{
-					items_ms:                  items_ms
-					ops_ms:                    ops_ms
-					ops_key_ms:                micros_to_millis(ops_key_us)
-					ops_encode_ms:             micros_to_millis(ops_encode_us)
-					ops_index_ms:              micros_to_millis(ops_index_us)
-					build_ms:                  build_ms
-					build_prepare_ms:          build_prepare_ms
-					build_prepare_keys_ms:     build_prepare_keys_sort_ms
-					build_prepare_keys_sort_ms: build_prepare_keys_sort_ms
-					build_prepare_rows_ms:     build_prepare_rows_ms
-				}
-			}
-		}
-	}
-	build_result := if append_only_rebuild {
-		view.schema.table.tree.append_sorted_bulk_with_timings(merged, cfg) or { return none }
+	build_result := if append_only {
+		tree.append_sorted_bulk_with_timings(new_items, cfg) or { return none }
 	} else {
-		Tree.build_sorted_bulk_with_timings(merged, cfg) or { return none }
+		TreeBuildResult{
+			tree: tree.edit_sorted(inserts, cfg, true) or { return none }
+		}
 	}
 	next_tree := build_result.tree
 	build_ms := if detailed { build_sw.elapsed().milliseconds() } else { i64(0) }
@@ -2899,7 +2802,6 @@ fn (view TypedIndexedSchemaView) apply_insert_only_rebuild_ops(ops []TypedWriteO
 		view:    next_view
 		diff:    view.schema.table.tree.diff_for_write(next_tree, cfg)
 		timings: TypedIndexedWriteTimings{
-			items_ms:                     items_ms
 			ops_ms:                       ops_ms
 			ops_key_ms:                   micros_to_millis(ops_key_us)
 			ops_encode_ms:                micros_to_millis(ops_encode_us)

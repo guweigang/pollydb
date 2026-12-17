@@ -142,15 +142,7 @@ fn (tree Tree) path_builder(path []TreePathStep, cfg ChunkConfig) TreeBuilder {
 }
 
 fn (builder TreeBuilder) resolve_node(cid string) !Node {
-	if node := builder.nodes.get(cid) {
-		return node
-	}
-	for source in builder.sources {
-		if node := source.get(cid) {
-			return node
-		}
-	}
-	return error('missing tree node: ${cid}')
+	return builder.nodes.get(cid) or { return error('missing tree node: ${cid}') }
 }
 
 fn (index TreeNodeIndex) persist(mut store NodeStore, skip_existing bool) ! {
