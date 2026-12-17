@@ -2742,9 +2742,6 @@ pub fn (tree Tree) delete(key []u8, cfg ChunkConfig) !Tree {
 		return tree
 	}
 	items.delete(target_idx)
-	if items.len == 0 {
-		return tree.remove_path_leaf(path, cfg)
-	}
 	return tree.rebuild_path(path, items, cfg)
 }
 
@@ -2832,11 +2829,7 @@ pub fn (tree Tree) apply_mutations(mutations []Mutation, cfg ChunkConfig) !TreeU
 				}
 			}
 		}
-		current = if leaf_items.len == 0 {
-			current.remove_path_leaf(path, cfg)!
-		} else {
-			current.replace_leaf_path_items(path, leaf_items, cfg)!
-		}
+		current = current.rebuild_path(path, leaf_items, cfg)!
 	}
 	return TreeUpdate{
 		tree: current
@@ -2908,11 +2901,7 @@ pub fn (tree Tree) apply_mutations_no_duplicates(mutations []Mutation, cfg Chunk
 		offset = end
 		leaf := group_path[group_path.len - 1].node
 		leaf_items := apply_sorted_mutations_to_leaf_items(leaf.leaf_items()!, group)
-		current = if leaf_items.len == 0 {
-			current.remove_path_leaf(group_path, cfg)!
-		} else {
-			current.replace_leaf_path_items(group_path, leaf_items, cfg)!
-		}
+		current = current.rebuild_path(group_path, leaf_items, cfg)!
 	}
 	return TreeUpdate{
 		tree: current
@@ -2966,7 +2955,7 @@ pub fn (tree Tree) apply_insert_mutations_no_existing(mutations []Mutation, cfg 
 		}, group) or {
 			return none
 		}
-		current = current.replace_leaf_path_items(group_path, leaf_items, cfg) or { return none }
+		current = current.rebuild_path(group_path, leaf_items, cfg) or { return none }
 	}
 	return TreeUpdate{
 		tree: current
@@ -3114,59 +3103,37 @@ fn apply_delete_to_items(items []KVPair, key []u8) []KVPair {
 	return next
 }
 
-fn (tree Tree) rebuild_path(path []TreePathStep, leaf_items []KVPair, cfg ChunkConfig) !Tree {
-	mut builder := tree.path_builder(path, cfg)
-	mut refs := builder.build_leaf_level(leaf_items)!
-	if path.len == 1 {
-		mut level := 1
-		for refs.len > 1 {
-			refs = builder.build_internal_level(level, refs)!
-			level++
+// Only the root can lose a level without changing the depth of sibling
+// subtrees. A surviving child may itself head a chain of unary nodes.
+fn (mut builder TreeBuilder) normalize_root(root NodeRef) !Tree {
+	mut current := root
+	for {
+		node := builder.resolve_node(current.cid)!
+		if node.kind == .leaf || NodeLayout.from_bytes(node.data)!.item_count != 1 {
+			break
 		}
-		return Tree{
-			root:  refs[0]
-			nodes: builder.nodes
-		}
-	}
-	for depth := path.len - 2; depth >= 0; depth-- {
-		step := path[depth]
-		mut children := []NodeRef{}
-		children << step.child_refs[..step.selected_idx]
-		children << refs
-		children << step.child_refs[step.selected_idx + 1..]
-		refs = builder.build_internal_level(step.node.level, children)!
-	}
-	mut level := path[0].node.level + 1
-	for refs.len > 1 {
-		refs = builder.build_internal_level(level, refs)!
-		level++
+		child := node.child_refs()![0]
+		builder.nodes = builder.nodes.without(current.cid)
+		current = child
 	}
 	return Tree{
-		root:  refs[0]
+		root:  current
 		nodes: builder.nodes
 	}
 }
 
-fn (tree Tree) remove_path_leaf(path []TreePathStep, cfg ChunkConfig) !Tree {
-	if path.len == 1 {
-		return error('deleting the last key would produce an empty tree')
-	}
+fn (tree Tree) rebuild_path(path []TreePathStep, leaf_items []KVPair, cfg ChunkConfig) !Tree {
 	mut builder := tree.path_builder(path, cfg)
-	mut refs := []NodeRef{}
+	mut refs := builder.build_leaf_level(leaf_items)!
 	for depth := path.len - 2; depth >= 0; depth-- {
 		step := path[depth]
 		mut children := []NodeRef{}
 		children << step.child_refs[..step.selected_idx]
 		children << refs
 		children << step.child_refs[step.selected_idx + 1..]
-		if children.len == 0 {
-			if depth == 0 {
-				return error('deleting the last key would produce an empty tree')
-			}
-			refs = []NodeRef{}
-			continue
-		}
-		if children.len == 1 {
+		// An empty subtree disappears. Preserve every other non-root level,
+		// even when only one child remains.
+		if children.len == 0 || (depth == 0 && children.len == 1) {
 			refs = children.clone()
 			continue
 		}
@@ -3180,17 +3147,10 @@ fn (tree Tree) remove_path_leaf(path []TreePathStep, cfg ChunkConfig) !Tree {
 		refs = builder.build_internal_level(level, refs)!
 		level++
 	}
-	return Tree{
-		root:  refs[0]
-		nodes: builder.nodes
-	}
+	return builder.normalize_root(refs[0])
 }
 
 fn (tree Tree) replace_leaf_items(anchor_key []u8, leaf_items []KVPair, cfg ChunkConfig) !Tree {
 	path := tree.path_to_leaf(anchor_key)!
-	return tree.replace_leaf_path_items(path, leaf_items, cfg)
-}
-
-fn (tree Tree) replace_leaf_path_items(path []TreePathStep, leaf_items []KVPair, cfg ChunkConfig) !Tree {
 	return tree.rebuild_path(path, leaf_items, cfg)
 }

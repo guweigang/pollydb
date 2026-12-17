@@ -2140,10 +2140,7 @@ fn three_way_merge(base_commit Commit, ours_commit Commit, theirs_commit Commit,
 	}
 	mut merged := TreeBuilder.new(cfg)
 	builder.copy_subtree(refs[0].cid, mut merged)!
-	tree := Tree{
-		root:  refs[0]
-		nodes: merged.nodes
-	}
+	tree := merged.normalize_root(refs[0])!
 	return MergeResult{
 		base_commit:      base_commit
 		ours_commit:      ours_commit
@@ -2266,7 +2263,10 @@ fn merge_subtree_refs(mut builder TreeBuilder, base_tree Tree, ours_tree Tree, t
 		}
 	}
 
-	if base_node.kind == .internal && ours_node.kind == .internal && theirs_node.kind == .internal {
+	// A contraction on one branch can leave the input roots at different
+	// heights. In that case merge the records instead of pairing child slots.
+	if base_node.kind == .internal && ours_node.kind == .internal && theirs_node.kind == .internal
+		&& base_node.level == ours_node.level && base_node.level == theirs_node.level {
 		base_children := base_node.child_refs()!
 		ours_children := ours_node.child_refs()!
 		theirs_children := theirs_node.child_refs()!
@@ -2319,7 +2319,7 @@ fn merge_subtree_refs(mut builder TreeBuilder, base_tree Tree, ours_tree Tree, t
 			middle := merge_item_slices(base_mid, ours_mid, theirs_mid)!
 			mut mid_refs := builder.build_leaf_level(middle.items)!
 			mut level := 1
-			for mid_refs.len > 1 && level < base_node.level {
+			for mid_refs.len > 0 && level < base_node.level {
 				mid_refs = builder.build_internal_level(level, mid_refs)!
 				level++
 			}
@@ -2333,7 +2333,7 @@ fn merge_subtree_refs(mut builder TreeBuilder, base_tree Tree, ours_tree Tree, t
 		}
 
 		mut refs := merged_child_refs.clone()
-		if refs.len > 1 {
+		if refs.len > 0 {
 			refs = builder.build_internal_level(base_node.level, refs)!
 		}
 		return MergeRefResult{

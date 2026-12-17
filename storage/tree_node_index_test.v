@@ -132,3 +132,97 @@ fn test_node_index_shared_prefix_split_does_not_change_original() {
 		assert next.nodes['aaaa${i}'].cid == before['aaaa${i}'].cid
 	}
 }
+
+fn assert_tree_levels(tree Tree) ! {
+	assert_exact_index(tree)!
+	for node in tree.nodes.values() {
+		if node.kind == .leaf {
+			assert node.level == 0
+			continue
+		}
+		children := node.child_refs()!
+		assert children.len > 0
+		if node.cid == tree.root.cid {
+			assert children.len >= 2
+		}
+		for child in children {
+			assert tree.nodes[child.cid].level == node.level - 1
+		}
+	}
+}
+
+fn test_deleting_one_leaf_preserves_non_root_levels() ! {
+	base, cfg := index_fixture()!
+	mut deletes := []Mutation{}
+	for i in 0 .. 4 {
+		deletes << Mutation.delete('k${i * 2:03}'.bytes())
+	}
+	for updated in [base.apply_mutations(deletes, cfg)!.tree,
+		base.apply_mutations_no_duplicates(deletes, cfg)!.tree] {
+		assert_tree_levels(updated)!
+		assert updated.items()! == base.items()![4..]
+		assert updated.root.item_count == 96
+	}
+	assert_tree_levels(base)!
+}
+
+fn test_deleting_to_one_record_contracts_all_root_levels() ! {
+	base, cfg := index_fixture()!
+	mut current := base
+	for i in 0 .. 99 {
+		current = current.delete('k${i * 2:03}'.bytes(), cfg)!
+	}
+	expected := Tree.build([base.get('k198'.bytes())!], cfg)!
+	assert current.root == expected.root
+	assert current.nodes.len == 1
+	assert_tree_levels(current)!
+	assert base.items()!.len == 100
+	assert_tree_levels(base)!
+}
+
+fn test_rewrite_contracts_legacy_root_chain_without_changing_snapshot() ! {
+	_, cfg := index_fixture()!
+	mut builder := TreeBuilder.new(cfg)
+	mut refs := builder.build_leaf_level([KVPair{ key: 'key'.bytes(), value: 'old'.bytes() }])!
+	for level in 1 .. 4 {
+		refs = builder.build_internal_level(level, refs)!
+	}
+	legacy := Tree{ root: refs[0], nodes: builder.nodes }
+	mut store := MemoryNodeStore.new()
+	store.put_tree(legacy)!
+	loaded := Tree.load(legacy.root.cid, mut store)!
+	assert loaded.root == legacy.root
+	item := KVPair{ key: 'key'.bytes(), value: 'new'.bytes() }
+	next := loaded.put(item, cfg)!
+	assert next.root == Tree.build([item], cfg)!.root
+	assert_tree_levels(next)!
+	assert loaded.nodes.len == 4
+	assert loaded.get(item.key)!.value == 'old'.bytes()
+}
+
+fn test_merge_preserves_single_child_below_root() ! {
+	base, cfg := index_fixture()!
+	mut ours := base
+	for i in 0 .. 4 {
+		ours = ours.delete('k${i * 2:03}'.bytes(), cfg)!
+	}
+	theirs := base.put(KVPair{ key: 'k008'.bytes(), value: 'modified'.bytes() }, cfg)!
+	merged := three_way_merge(Commit{}, Commit{}, Commit{}, base, ours, theirs, cfg)!.tree
+	assert_tree_levels(merged)!
+	assert merged.items()! == theirs.items()![4..]
+}
+
+fn test_merge_after_one_branch_contracts_to_a_shorter_internal_root() ! {
+	base, cfg := index_fixture()!
+	mut ours := base
+	for i in 0 .. 64 {
+		ours = ours.delete('k${i * 2:03}'.bytes(), cfg)!
+		assert_tree_levels(ours)!
+	}
+	assert ours.root_node()!.level > 0
+	assert ours.root_node()!.level < base.root_node()!.level
+	theirs := base.put(KVPair{ key: 'k198'.bytes(), value: 'modified'.bytes() }, cfg)!
+	merged := three_way_merge(Commit{}, Commit{}, Commit{}, base, ours, theirs, cfg)!.tree
+	assert_tree_levels(merged)!
+	assert merged.items()! == theirs.items()![64..]
+}
