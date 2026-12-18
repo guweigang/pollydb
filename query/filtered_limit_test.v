@@ -40,6 +40,14 @@ fn test_filtered_limit_batches_resume_and_transaction() ! {
 	first := query_page_profiled(s, mut db, req)!
 	assert first.page.rows.map(it.primary_key.bytestr()) == ['0063', '0063a']
 	assert first.timings.fetched_rows == 3
+	stats := first.timings.index_scan
+	assert stats.measured && stats.stopped_at_limit
+	assert stats.batches == 4 && stats.candidate_rows == 320
+	assert stats.base_rows == 320 && stats.anchor_skips == 0
+	assert stats.evaluated_rows == 221 && stats.matched_rows == 3
+	assert (stats.selectivity() or { -1.0 }) == f64(3) / 221
+	assert first.timings.returned_rows == 2
+	assert query_page_profiled_in_transaction(tx, req)!.timings.index_scan == stats
 	assert first.timings.fetch_scan_items > 200 && first.timings.fetch_scan_items < 900
 	assert first.page.cursor.has_more
 	assert !first.page.rows[0].data.has('flag')
@@ -50,6 +58,22 @@ fn test_filtered_limit_batches_resume_and_transaction() ! {
 	last := query_page(s, mut db, Request{ ...req, continuation_token: second.cursor.next_continuation_token })!
 	assert last.rows.map(it.primary_key.bytestr()) == ['0310']
 	assert !last.cursor.has_more
+	empty := query_page_profiled(s, mut db, Request{
+		...req
+		filters: [Filter.eq('bucket', QueryValue.string_value('absent'))]
+	})!
+	assert empty.timings.index_scan.measured
+	assert empty.timings.index_scan.candidate_rows == 0
+	assert !empty.timings.index_scan.stopped_at_limit
+	assert empty.timings.index_scan.selectivity() == none
+	rejected := query_page_profiled(s, mut db, Request{
+		...req
+		filters: [req.filters[0], Filter.eq('flag', QueryValue.string_value('missing'))]
+	})!
+	assert rejected.timings.index_scan.evaluated_rows == 900
+	assert rejected.timings.index_scan.matched_rows == 0
+	assert (rejected.timings.index_scan.selectivity() or { -1.0 }) == 0.0
+	assert !rejected.timings.index_scan.stopped_at_limit
 	assert query_page_in_transaction(tx, second_req)!.rows == second.rows
 	for filter in [Filter.prefix('bucket', QueryValue.string_value('b')),
 		Filter.after('bucket', QueryValue.string_value('a')),
@@ -62,6 +86,31 @@ fn test_filtered_limit_batches_resume_and_transaction() ! {
 	reverse := Request{ table_name: 'events', filters: [Filter.prefix('bucket', QueryValue.string_value('b'))], order_by: Order{ column_name: 'bucket', direction: .desc }, limit: 2 }
 	head := query_page(s, mut db, reverse)!
 	assert head.rows.map(it.primary_key.bytestr()) == ['0899', '0898']
+	direct := query_page_profiled(s, mut db, reverse)!.timings.index_scan
+	assert direct.measured && direct.batches == 1
+	assert direct.candidate_rows == 3 && direct.base_rows == 3
+	assert direct.evaluated_rows == 3 && direct.stopped_at_limit
+	ordered := Request{ ...reverse, filters: []Filter{} }
+	ordered_head := query_page_profiled(s, mut db, ordered)!
+	assert ordered_head.page.rows == head.rows
+	assert ordered_head.timings.index_scan == direct
+	for direction in [OrderDirection.asc, OrderDirection.desc] {
+		inclusive := Request{
+			...ordered
+			order_by: Order{ column_name: 'bucket', direction: direction }
+			has_start_index_value: true
+			start_index_value: QueryValue.string_value('b')
+		}
+		anchored := query_page_profiled(s, mut db, inclusive)!
+		assert anchored.timings.index_scan.candidate_rows == 3
+		assert anchored.page.rows[0].primary_key.bytestr() == (if direction == .asc { '0000' } else { '0899' })
+		assert anchored.page.rows == query_page_in_transaction(tx, inclusive)!.rows
+	}
+	ordered_next := Request{ ...ordered, continuation_token: ordered_head.page.cursor.next_continuation_token }
+	ordered_tail := query_page_profiled_in_transaction(tx, ordered_next)!
+	assert ordered_tail.page.rows.map(it.primary_key.bytestr()) == ['0897', '0896']
+	assert ordered_tail.timings.index_scan.candidate_rows == 3
+	assert ordered_tail.page.rows == query_page(s, mut db, ordered_next)!.rows
 	tail := Request{ ...reverse, continuation_token: head.cursor.next_continuation_token }
 	assert query_page(s, mut db, tail)!.rows.map(it.primary_key.bytestr()) == ['0897', '0896']
 	assert query_page_in_transaction(tx, tail)!.rows.map(it.primary_key.bytestr()) == [
@@ -100,4 +149,56 @@ fn test_filtered_plan_chooses_index_covering_predicates_and_selection() ! {
 		select_columns: ['body']
 	})!
 	assert !plan_uses_projection_pushdown(fallback)
+}
+
+fn test_execution_profile_counts_covering_and_base_reads() ! {
+	dir := os.join_path(os.vtmp_dir(), 'profile-covering-${os.getpid()}')
+	defer { os.rmdir_all(dir) or {} }
+	mut native := storage.PersistentDatabase.init(dir, 'main')!
+	table := storage.TableDef.new('events', [
+		storage.ColumnDef.new('id', .string_, false)!,
+		storage.ColumnDef.new('bucket', .string_, false)!,
+		storage.ColumnDef.new('flag', .string_, false)!,
+		storage.ColumnDef.new('body', .string_, false)!,
+	], ['id'])!
+	index := storage.SchemaIndexDef.covering_projected('by_bucket', 'bucket', ['id', 'flag'])!
+	native.register_table(storage.TypedTableSpec.new(table, [index])!)!
+	session := native.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for i in 0 .. 20 {
+		key := '${i:02}'
+		mut row := storage.TypedRowData.new()
+		row.set('id', key)
+		row.set('bucket', 'b')
+		row.set('flag', if i % 4 == 0 { 'yes' } else { 'no' })
+		row.set('body', 'body')
+		writes.put('events', key.bytes(), row)
+	}
+	session.apply_write_set(mut native, writes, storage.ChunkConfig.default(), storage.CommitMeta{ message: 'seed' })!
+	native.close()!
+	mut db := open_database(dir, 'main')!
+	defer { db.close() or {} }
+	s := db.begin_session('main')!
+	tx := s.begin_working_set(mut db)!
+	for column in ['id', 'body'] {
+		req := Request{ table_name: 'events', filters: [
+			Filter.eq('bucket', QueryValue.string_value('b')),
+			Filter.eq('flag', QueryValue.string_value('yes')),
+		], select_columns: [column], limit: 2 }
+		page := query_page_profiled(s, mut db, req)!
+		stats := page.timings.index_scan
+		assert stats.measured && stats.batches == 1
+		assert stats.candidate_rows == 20
+		assert stats.evaluated_rows == 9 && stats.matched_rows == 3
+		assert stats.base_rows == (if column == 'id' { 0 } else { 20 })
+		assert query_page_profiled_in_transaction(tx, req)!.timings.index_scan == stats
+		assert page.page.rows.map(it.primary_key.bytestr()) == ['00', '04']
+		assert page.page.cursor.has_more
+		anchored := query_page_profiled(s, mut db, Request{ ...req, start_primary_key: '11'.bytes() })!
+		assert anchored.timings.index_scan.anchor_skips == 12
+		assert anchored.timings.index_scan.evaluated_rows == 8
+		assert anchored.timings.index_scan.matched_rows == 2
+		assert !anchored.timings.index_scan.stopped_at_limit
+		assert !anchored.page.cursor.has_more
+	}
 }

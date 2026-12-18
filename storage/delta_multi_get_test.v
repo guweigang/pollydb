@@ -116,8 +116,14 @@ fn test_snapshot_batches_survive_disabled_write_diff_and_compat_limit() ! {
 	assert page.page.rows[0].primary_key.bytestr() == '000'
 	assert page.page.cursor.has_more
 	assert page.timings.fetched_rows == 2
+	stats := page.timings.index_scan
+	assert stats.measured && stats.batches == 1
+	assert stats.candidate_rows == 64 && stats.base_rows == 64
+	assert stats.evaluated_rows == 2 && stats.matched_rows == 2
+	assert stats.stopped_at_limit && stats.anchor_skips == 0
 	current := session.query_page(mut db, request)!
 	assert current.rows[0].primary_key.bytestr() == '001'
 	tx := session.begin_working_set(mut db)!
 	assert tx.query_page(request)!.rows == current.rows
+	assert tx.query_page_profiled(request)!.timings.index_scan == stats
 }

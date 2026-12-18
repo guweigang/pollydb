@@ -71,6 +71,11 @@ fn read_primary_rows(root string, prefix []u8, codec TypedRowCodec, primary_keys
 }
 
 fn (mut reader BranchIndexReader) rows_from_index_items(items []KVPair, columns []string, exact_len int) ![]TypedSchemaRow {
+	rows, _ := reader.rows_from_index_items_counted(items, columns, exact_len)!
+	return rows
+}
+
+fn (mut reader BranchIndexReader) rows_from_index_items_counted(items []KVPair, columns []string, exact_len int) !([]TypedSchemaRow, int) {
 	can_cover := if columns.len == 0 {
 		reader.index.stores_full_row()
 	} else {
@@ -94,5 +99,5 @@ fn (mut reader BranchIndexReader) rows_from_index_items(items []KVPair, columns 
 		base := read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, keys, columns, mut reader.node_store)!
 		for i, row in base { rows[positions[i]] = row }
 	}
-	return rows
+	return rows, keys.len
 }

@@ -14,6 +14,26 @@ pub:
 	primary_key []u8
 }
 
+// IndexScanProfile counts logical rows, including the extra match used
+// to decide has_more. The final batch can materialize more rows than needed.
+pub struct IndexScanProfile {
+pub:
+	measured         bool
+	batches          int
+	candidate_rows   int
+	base_rows        int
+	anchor_skips     int
+	evaluated_rows   int
+	matched_rows     int
+	stopped_at_limit bool
+}
+
+// Selectivity is measured over candidates that reached the predicates.
+pub fn (profile IndexScanProfile) selectivity() ?f64 {
+	if !profile.measured || profile.evaluated_rows == 0 { return none }
+	return f64(profile.matched_rows) / f64(profile.evaluated_rows)
+}
+
 pub struct IndexBatchCursor {
 	columns   []string
 	prefix    []u8
@@ -28,6 +48,9 @@ mut:
 	start  []u8
 	end    []u8
 	done   bool
+	batches int
+	candidates int
+	base_rows int
 pub mut:
 	nodes  int
 	leaves int
@@ -41,7 +64,7 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 	if req.op == 'prefix' {
 		start << TypedValueEncoder.encode_index_prefix(req.value, column)!
 		end = prefix_upper_bound(start)!
-	} else {
+	} else if req.op != 'ordered' {
 		encoded := TypedValueEncoder.encode_index_value(req.value, column)!
 		entry := build_index_entry_key(prefix, encoded, [])
 		match req.op {
@@ -60,14 +83,15 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 			else { return error('unsupported index batch operator: ${req.op}') }
 		}
 	}
-	if req.has_anchor && req.primary_key.len > 0 {
+	if req.has_anchor {
 		encoded := TypedValueEncoder.encode_index_value(req.anchor, column)!
 		mut anchor := build_index_entry_key(prefix, encoded, req.primary_key)
 		if req.reverse {
+			if req.primary_key.len == 0 { anchor = prefix_upper_bound(anchor)! }
 			if compare_key_bytes(anchor, end) < 0 { end = anchor.clone() }
 		} else {
 			// The immediate successor of K is K || 0, not the end of its prefix.
-			anchor << u8(0)
+			if req.primary_key.len > 0 { anchor << u8(0) }
 			if compare_key_bytes(anchor, start) > 0 { start = anchor.clone() }
 		}
 	}
@@ -114,10 +138,24 @@ fn index_separator(suffix []u8, column ColumnDef, exact_len int) !int {
 	return pos
 }
 
+pub fn (scan IndexBatchCursor) profile(evaluated int, skipped int, matches int, limit int) IndexScanProfile {
+	return IndexScanProfile{
+		measured: true
+		batches: scan.batches
+		candidate_rows: scan.candidates
+		base_rows: scan.base_rows
+		anchor_skips: skipped
+		evaluated_rows: evaluated
+		matched_rows: matches
+		stopped_at_limit: limit > 0 && matches > limit
+	}
+}
+
 pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 	if size <= 0 { return error('batch size must be positive') }
 	if scan.done { return []TypedSchemaRow{} }
 	if view := scan.view {
+		can_cover := if scan.columns.len == 0 { !scan.index.stores_projected_row() } else { scan.index.can_cover_columns(scan.columns) }
 		mut rows := []TypedSchemaRow{cap: size}
 		for rows.len < size {
 			item := scan.cursor.next() or {
@@ -130,7 +168,10 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 			pos := index_separator(suffix, scan.column, scan.exact_len)!
 			entry := IndexEntry{ index_key: suffix[..pos], primary_key: suffix[pos + 1..], value: item.value }
 			rows << typed_schema_row_from_index_entry(view, scan.index, entry, scan.columns)!
+			if !can_cover || item.value.len == 0 { scan.base_rows++ }
 		}
+		if rows.len > 0 { scan.batches++ }
+		scan.candidates += rows.len
 		return rows
 	}
 	items, stats := Tree.ordered_scan_in_byte_store_with_stats(scan.reader.index_root_cid, scan.start, scan.end, size, scan.reverse, mut scan.reader.node_store)!
@@ -145,5 +186,9 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 		scan.start = items.last().key.clone()
 		scan.start << u8(0)
 	}
-	return scan.reader.rows_from_index_items(items, scan.columns, scan.exact_len)
+	rows, base_rows := scan.reader.rows_from_index_items_counted(items, scan.columns, scan.exact_len)!
+	if rows.len > 0 { scan.batches++ }
+	scan.candidates += rows.len
+	scan.base_rows += base_rows
+	return rows
 }

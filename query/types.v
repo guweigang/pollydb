@@ -724,6 +724,7 @@ pub:
 	fetch_scan_nodes         int
 	fetch_scan_leaves        int
 	fetch_scan_items         int
+	index_scan               storage.IndexScanProfile
 	filter_ms                i64
 	project_ms               i64
 	continuation_ms          i64

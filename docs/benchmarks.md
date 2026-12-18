@@ -476,3 +476,51 @@ The targeted path uses the original and final row for each changed primary
 key. It skips entries already updated by typed writes. Batches above 1,024
 changed rows, untrusted working sets, missing required SQL index proofs,
 and unreadable old external documents retain scan-based cleanup.
+
+## Index execution profiles
+
+For a limited ordinary index scan, read `timings.index_scan` from
+`query_page_profiled` or `query_page_profiled_in_transaction`. Check
+`measured` before interpreting zero counts. Unbounded queries, full table
+scans and specialized selector, JSON and FTS paths do not provide this
+batch profile.
+
+| Field | Meaning |
+|---|---|
+| `batches` | Nonempty batches returned by the cursor |
+| `candidate_rows` | Index entries materialized, including final batch read-ahead |
+| `base_rows` | Logical primary row lookups, including those grouped by MultiGet |
+| `anchor_skips` | Materialized candidates discarded by the pagination anchor |
+| `evaluated_rows` | Candidates checked after the anchor, stopping at the extra match |
+| `matched_rows` | Matches including the lookahead row used for pagination |
+| `stopped_at_limit` | An extra match established that another page exists |
+
+`selectivity()` returns matched rows divided by evaluated rows, or `none`
+when no rows were evaluated. This sample describes only the scanned prefix.
+Subtract evaluated rows and anchor skips from candidates to measure unused
+read-ahead. A physical range seek can exclude rows before materialization.
+`fetch_scan_items` can include a boundary check. The existing `fetched_rows`
+counts the rows retained for final pagination on this path. Filter time now
+includes predicate evaluation inside the batch loop and the page reuses
+those matches.
+
+On the 10,000-row filtered LIMIT 10 fixture, two batches materialized 128
+covering entries with zero primary lookups. The executor checked 101 rows
+and found 11 matches. It returned ten rows and left 27 candidates unchecked.
+
+| Revision | P50 (µs) | P95 (µs) |
+|---|---:|---:|
+| `81e2dea` | 1,010 | 1,404 |
+| Batch profile and single-pass filtering | 964 | 1,265 |
+
+These are medians of three process percentiles on macOS arm64 with default
+V builds, one warm-up and 51 timed pages per process. P95 varied across
+runs. The comparison includes both the counters and removal of repeated
+filtering. Build the baseline at `81e2dea` and the candidate here.
+
+```sh
+v -d batch_io -o /tmp/io-before scripts/index_io_bench.v
+v -d batch_io -d profile_io -o /tmp/io-profile scripts/index_io_bench.v
+/tmp/io-before 10000 51
+/tmp/io-profile 10000 51
+```

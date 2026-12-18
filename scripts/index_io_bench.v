@@ -109,6 +109,7 @@ fn main() {
 	], limit: 10 }
 	mut pages := []i64{}
 	mut fetched := 0
+	mut detail := ''
 	for i in 0 .. rounds + 1 {
 		sw := time.new_stopwatch()
 		page := query.query_page_profiled(s, mut database, req)!
@@ -119,6 +120,13 @@ fn main() {
 			assert row.primary_key.bytestr() == '${j * 10:010}'
 		}
 		fetched = page.timings.fetched_rows
+		$if profile_io ? {
+			stats := page.timings.index_scan
+			assert stats.measured && stats.batches == 2 && stats.candidate_rows == 128
+			assert stats.base_rows == 0 && stats.evaluated_rows == 101 && stats.matched_rows == 11
+			assert stats.stopped_at_limit
+			detail = ' candidates=${stats.candidate_rows} evaluated=${stats.evaluated_rows} base_rows=${stats.base_rows}'
+		}
 	}
-	report('limit', mut pages, 'fetched=${fetched}')
+	report('limit', mut pages, 'fetched=${fetched}${detail}')
 }

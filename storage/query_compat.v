@@ -207,6 +207,7 @@ pub:
 	fetch_scan_nodes         int
 	fetch_scan_leaves        int
 	fetch_scan_items         int
+	index_scan               IndexScanProfile
 	filter_ms                i64
 	project_ms               i64
 	continuation_ms          i64
@@ -538,20 +539,24 @@ fn profiled_query_page_from_general_fts(result GeneralFtsQueryResult, plan_ms i6
 }
 
 fn finalize_profiled_query_page(total_ms i64, root_dir string, table TableDef, plan QueryPlan, request QueryRequest, plan_ms i64, normalize_ms i64, fetch_ms i64, profiled_rows ProfiledQueryRows) !ProfiledQueryCursorPage {
-	mut rows := profiled_rows.rows.clone()
-	fetched_rows := rows.len
-
-	mut filter_sw := time.new_stopwatch()
-	filtered := filter_query_rows(root_dir, table, rows, request.filters,
-		request.start_primary_key, request.start_index_value, request.has_start_index_value,
-		plan.index_filter, plan.order_by, request.limit)!
-	filter_ms := filter_sw.elapsed().milliseconds()
-
-	rows = filtered.rows.clone()
-	filtered_rows := rows.len
+	mut finish_sw := time.new_stopwatch()
+	fetched_rows := profiled_rows.rows.len
+	mut matched := []TypedSchemaRow{}
+	if !profiled_rows.index_scan.measured {
+		filter_query_rows(root_dir, table, profiled_rows.rows, request.filters,
+			request.start_primary_key, request.start_index_value, request.has_start_index_value,
+			plan.index_filter, plan.order_by, request.limit, mut matched)!
+	}
+	filtered := page_from_matches(root_dir, table, if profiled_rows.index_scan.measured {
+		profiled_rows.rows
+	} else {
+		matched
+	}, request.start_index_value, plan.index_filter, plan.order_by, request.limit)
+	filter_ms := (profiled_rows.filter_us + finish_sw.elapsed().microseconds()) / 1000
+	filtered_rows := filtered.rows.len
 
 	mut project_sw := time.new_stopwatch()
-	rows = project_query_rows(rows, request.select_columns)!
+	rows := project_query_rows(filtered.rows, request.select_columns)!
 	project_ms := project_sw.elapsed().milliseconds()
 
 	mut continuation_sw := time.new_stopwatch()
@@ -566,14 +571,14 @@ fn finalize_profiled_query_page(total_ms i64, root_dir string, table TableDef, p
 
 	return ProfiledQueryCursorPage{
 		page:    QueryCursorPage{
-			rows:   rows.clone()
+			rows:   rows
 			plan:   plan
 			cursor: cursor
 		}
 		timings: QueryExecutionTimings{
 			plan_ms:                  plan_ms
 			normalize_ms:             normalize_ms
-			fetch_ms:                 fetch_ms
+			fetch_ms:                 fetch_ms - profiled_rows.filter_us / 1000
 			fetch_begin_tx_ms:        profiled_rows.begin_tx_ms
 			fetch_begin_checkout_ms:  profiled_rows.begin_checkout_ms
 			fetch_begin_tree_load_ms: profiled_rows.begin_tree_load_ms
@@ -583,10 +588,11 @@ fn finalize_profiled_query_page(total_ms i64, root_dir string, table TableDef, p
 			fetch_scan_nodes:         profiled_rows.scan_nodes
 			fetch_scan_leaves:        profiled_rows.scan_leaves
 			fetch_scan_items:         profiled_rows.scan_items
+			index_scan:               profiled_rows.index_scan
 			filter_ms:                filter_ms
 			project_ms:               project_ms
 			continuation_ms:          continuation_ms
-			total_ms:                 total_ms
+			total_ms:                 total_ms + finish_sw.elapsed().milliseconds()
 			fetched_rows:             fetched_rows
 			filtered_rows:            filtered_rows
 			returned_rows:            rows.len
@@ -2159,6 +2165,8 @@ pub:
 }
 
 struct ProfiledQueryRows {
+	index_scan         IndexScanProfile
+	filter_us          i64
 	rows               []TypedSchemaRow
 	begin_tx_ms        i64
 	begin_checkout_ms  i64
@@ -3038,8 +3046,9 @@ fn project_query_rows(rows []TypedSchemaRow, select_columns []string) ![]TypedSc
 	return projected
 }
 
-fn filter_query_rows(root_dir string, table TableDef, rows []TypedSchemaRow, filters []QueryFilter, start_primary_key []u8, start_index_value ColumnValue, has_start_index_value bool, index_filter QueryFilter, order_by QueryOrder, limit int) !QueryFilterResult {
-	mut matched := []TypedSchemaRow{}
+fn filter_query_rows(root_dir string, table TableDef, rows []TypedSchemaRow, filters []QueryFilter, start_primary_key []u8, start_index_value ColumnValue, has_start_index_value bool, index_filter QueryFilter, order_by QueryOrder, limit int, mut matched []TypedSchemaRow) !(int, int) {
+	mut evaluated := 0
+	mut skipped := 0
 	for row in rows {
 		anchor_filter := if index_filter.column_name.len > 0 {
 			index_filter
@@ -3059,44 +3068,29 @@ fn filter_query_rows(root_dir string, table TableDef, rows []TypedSchemaRow, fil
 			if query_should_skip_from_anchor(row.primary_key, row_index_value, start_primary_key,
 				start_index_value, has_start_index_value, order_by.direction == .desc)
 			{
+				skipped++
 				continue
 			}
 		} else if start_primary_key.len > 0 && order_by.column_name.len == 0
 			&& compare_key_bytes(row.primary_key, start_primary_key) <= 0 {
+			skipped++
 			continue
 		}
+		evaluated++
 		if query_row_matches_all_filters(root_dir, table, row, filters)! {
-			if limit > 0 && matched.len >= limit {
-				last_anchor_filter := if index_filter.column_name.len > 0 {
-					index_filter
-				} else if order_by.column_name.len > 0 {
-					QueryFilter{
-						column_name: order_by.column_name
-						op:          .eq
-						value:       clone_column_value(start_index_value)
-					}
-				} else {
-					QueryFilter{}
-				}
-				last_anchor := if matched.len > 0 && last_anchor_filter.column_name.len > 0 {
-					query_row_anchor_value(root_dir, table, matched[matched.len - 1],
-						last_anchor_filter) or { NullValue{} }
-				} else {
-					NullValue{}
-				}
-				return QueryFilterResult{
-					rows:             matched
-					has_more:         true
-					next_primary_key: matched[matched.len - 1].primary_key.clone()
-					next_index_value: last_anchor
-				}
-			}
 			matched << row
+			if limit > 0 && matched.len > limit { break }
 		}
 	}
+	return evaluated, skipped
+}
+
+fn page_from_matches(root_dir string, table TableDef, rows []TypedSchemaRow, start_index_value ColumnValue, index_filter QueryFilter, order_by QueryOrder, limit int) QueryFilterResult {
+	has_more := limit > 0 && rows.len > limit
+	matched := if has_more { rows[..limit] } else { rows }
 	return QueryFilterResult{
 		rows:             matched
-		has_more:         false
+		has_more:         has_more
 		next_primary_key: if matched.len > 0 {
 			matched[matched.len - 1].primary_key.clone()
 		} else {
