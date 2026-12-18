@@ -417,7 +417,7 @@ fn build_plan_preview_from_spec(spec QuerySpec, request Request, plan Plan) Plan
 	mut warnings := preview_warnings(plan.strategy == 'table_scan')
 	notes := preview_notes(plan.post_filter_count, plan_uses_projection_pushdown(plan), requires_base_row_fetch(plan.index_name.len > 0,
 		request.select_columns, spec_index_covers_selection(schema, plan.index_name,
-		request.select_columns)), plan_supports_reverse_scan(plan), plan_supports_top_n(plan),
+		query_projected_fetch_columns_query(plan, request.select_columns))), plan_supports_reverse_scan(plan), plan_supports_top_n(plan),
 		plan.order_by.column_name.len > 0)
 	for filter in request.filters {
 		if !filter.is_field_selector() {
@@ -828,12 +828,12 @@ fn compare_key_bytes_query(a []u8, b []u8) int {
 }
 
 fn query_can_push_projection_query(schema TableSchemaDef, plan Plan, select_columns []string) bool {
-	if select_columns.len == 0 || plan.post_filter_count > 0 || plan.index_name.len == 0 {
+	if select_columns.len == 0 || plan.index_name == '' {
 		return false
 	}
 	index := plan_index_by_name_query(schema, plan.index_name) or { return false }
-	return projection_pushdown_eligible(index.can_cover_columns(select_columns),
-		index.is_field_selector(), index.is_fts(), select_columns, plan.post_filter_count)
+	return !index.is_field_selector() && !index.is_fts()
+		&& index.can_cover_columns(query_projected_fetch_columns_query(plan, select_columns))
 }
 
 fn plan_index_by_name_query(schema TableSchemaDef, index_name string) ?IndexSchemaDef {
@@ -846,19 +846,12 @@ fn plan_index_by_name_query(schema TableSchemaDef, index_name string) ?IndexSche
 }
 
 fn query_projected_fetch_columns_query(plan Plan, select_columns []string) []string {
-	if select_columns.len == 0 {
-		return []string{}
-	}
-	mut columns := select_columns.clone()
-	anchor_column := if plan.index_filter.column_name.len > 0 {
+	anchor := if plan.index_filter.column_name != '' {
 		plan.index_filter.column_name
 	} else {
 		plan.order_by.column_name
 	}
-	if anchor_column.len > 0 && anchor_column !in columns {
-		columns << anchor_column
-	}
-	return columns
+	return core.query_fetch_columns(select_columns, plan.post_filters.map(it.column_name), anchor)
 }
 
 fn query_plan_uses_ordered_index_scan_query(fetch QueryIndexFetchSpec) bool {
@@ -1089,13 +1082,14 @@ fn best_index_for_filter_for_projection(schema TableSchemaDef, filter Filter, se
 }
 
 fn best_filter_index_match(schema TableSchemaDef, filters []Filter, select_columns []string) QueryBestFilterIndexMatch {
+	needed := core.query_fetch_columns(select_columns, filters.map(it.column_name), '')
 	mut best := QueryBestFilterIndexMatch{}
 	for filter in filters {
-		index := best_index_for_filter_for_projection(schema, filter, select_columns) or {
+		index := best_index_for_filter_for_projection(schema, filter, needed) or {
 			continue
 		}
 		score := core.query_index_score(query_filter_op_name(filter.op),
-			index.can_cover_columns(select_columns), filter.is_field_selector(), select_columns.len)
+			index.can_cover_columns(needed), filter.is_field_selector(), needed.len)
 		if score > best.score {
 			best = QueryBestFilterIndexMatch{
 				index:  index
@@ -1136,9 +1130,10 @@ fn plan_for_order_only_request(schema TableSchemaDef, request Request) !Plan {
 
 fn plan_for_indexed_filter_request(request Request, best_match QueryBestFilterIndexMatch) Plan {
 	post_filters := post_filters_for_request(request.filters, best_match.filter)
-	projected := projection_pushdown_eligible(best_match.index.can_cover_columns(request.select_columns),
-		best_match.index.is_field_selector(), best_match.index.is_fts(), request.select_columns,
-		post_filters.len)
+	needed := core.query_fetch_columns(request.select_columns, post_filters.map(it.column_name),
+		best_match.filter.column_name)
+	projected := needed.len > 0 && !best_match.index.is_field_selector()
+		&& !best_match.index.is_fts() && best_match.index.can_cover_columns(needed)
 	return Plan{
 		table_name:        request.table_name
 		strategy:          core.query_plan_filter_order_strategy_name(query_filter_op_name(best_match.filter.op),

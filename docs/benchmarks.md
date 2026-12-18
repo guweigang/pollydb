@@ -369,3 +369,31 @@ for version in before after after before before after after before before after;
     /tmp/ps-"$version"
 done
 ```
+
+## Projected index reads with residual filters
+
+The baseline is `7f78593`. The fixture has 2,000 messages with 4 KiB bodies.
+All share a topic, and one in four is live. A narrow index on topic stores
+only id and status. Both queries return 100 ids and check the continuation
+flag. The filtered query also requires live status. The updated path decodes
+topic from the index key, uses status for filtering, and removes both before
+returning the page.
+
+| Query | Baseline P50 / P95 (µs) | Updated P50 / P95 (µs) |
+|---|---:|---:|
+| Topic equality | 1,420 / 1,585 | 759 / 819 |
+| Topic equality and status filter | 7,628 / 10,478 | 4,165 / 5,759 |
+
+Values are medians of the per-process percentiles over three processes
+per build, with one warm-up and 21 timed calls each. Both builds used V
+0.5.3 03f4255 on macOS arm64 with default compiler settings. Copy the driver
+to the baseline checkout and compile the first binary there. Compile the
+second binary in the updated checkout.
+
+```sh
+v -o /tmp/pc-before scripts/covering_bench.v
+v -o /tmp/pc-after scripts/covering_bench.v
+for version in before after after before before after; do
+    /tmp/pc-"$version"
+done
+```

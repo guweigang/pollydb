@@ -84,7 +84,7 @@ fn (mut reader BranchIndexReader) rows_from_index_items(items []KVPair, columns 
 		separator := index_separator(suffix, reader.index_column, exact_len)!
 		key := suffix[separator + 1..]
 		if can_cover && item.value.len > 0 {
-			rows[i] = TypedSchemaRow{ primary_key: key.clone(), data: reader.codec.decode_projected(item.value, columns)! }
+			rows[i] = TypedSchemaRow{ primary_key: key.clone(), data: reader.codec.decode_index_projection(reader.index, suffix[..separator], item.value, columns)! }
 		} else {
 			keys << key
 			positions << i

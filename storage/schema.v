@@ -1,5 +1,6 @@
 module storage
 
+import core
 import memory
 
 pub struct RowData {
@@ -733,22 +734,8 @@ pub fn (index SchemaIndexDef) stores_projected_row() bool {
 }
 
 pub fn (index SchemaIndexDef) can_cover_columns(columns []string) bool {
-	if !index.stores_row {
-		return false
-	}
-	if index.stored_columns.len == 0 || columns.len == 0 {
-		return true
-	}
-	mut stored := map[string]bool{}
-	for name in index.stored_columns {
-		stored[name] = true
-	}
-	for name in columns {
-		if name !in stored {
-			return false
-		}
-	}
-	return true
+	return core.query_columns_covered(index.stores_row, index.stored_columns,
+		index.readable_key_column(), columns)
 }
 
 pub fn (index SchemaIndexDef) with_stored_columns(columns []string) !SchemaIndexDef {

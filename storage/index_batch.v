@@ -4,6 +4,7 @@ module storage
 // view). It resumes on the physical entry key, even when a batch has no hits.
 pub struct IndexBatchRequest {
 pub:
+	columns     []string
 	op          string
 	value       ColumnValue
 	second      ColumnValue
@@ -14,6 +15,7 @@ pub:
 }
 
 pub struct IndexBatchCursor {
+	columns   []string
 	prefix    []u8
 	index     SchemaIndexDef
 	column    ColumnDef
@@ -69,7 +71,7 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 			if compare_key_bytes(anchor, start) > 0 { start = anchor.clone() }
 		}
 	}
-	return IndexBatchCursor{ prefix: prefix, index: index, column: column, start: start, end: end, reverse: req.reverse, exact_len: exact_len, done: compare_key_bytes(start, end) >= 0 }
+	return IndexBatchCursor{ columns: req.columns, prefix: prefix, index: index, column: column, start: start, end: end, reverse: req.reverse, exact_len: exact_len, done: compare_key_bytes(start, end) >= 0 }
 }
 
 pub fn (reader BranchIndexReader) batch_cursor(req IndexBatchRequest) !IndexBatchCursor {
@@ -127,7 +129,7 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 			suffix := item.key[scan.prefix.len..]
 			pos := index_separator(suffix, scan.column, scan.exact_len)!
 			entry := IndexEntry{ index_key: suffix[..pos], primary_key: suffix[pos + 1..], value: item.value }
-			rows << typed_schema_row_from_index_entry(view, scan.index, entry, [])!
+			rows << typed_schema_row_from_index_entry(view, scan.index, entry, scan.columns)!
 		}
 		return rows
 	}
@@ -143,5 +145,5 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 		scan.start = items.last().key.clone()
 		scan.start << u8(0)
 	}
-	return scan.reader.rows_from_index_items(items, [], scan.exact_len)
+	return scan.reader.rows_from_index_items(items, scan.columns, scan.exact_len)
 }

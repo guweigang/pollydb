@@ -642,7 +642,7 @@ fn query_plan_requires_base_row_fetch(spec TypedTableSpec, request QueryRequest,
 	}
 	index := query_index_by_name(spec, plan.index_name) or { return false }
 	return core.query_requires_base_row_fetch(true, request.select_columns.len, query_index_covers_selection(index,
-		request.select_columns))
+		query_projected_fetch_columns(plan, request.select_columns)))
 }
 
 fn query_field_selector_planning_warning(spec TypedTableSpec, projectors map[string]AggregateProjectionDef, table_name string, filter QueryFilter) ?string {
@@ -980,12 +980,12 @@ fn query_rows_from_transaction_scan(session TransactionSession, spec TypedTableS
 }
 
 fn query_can_push_projection(spec TypedTableSpec, plan QueryPlan, select_columns []string) bool {
-	if select_columns.len == 0 || plan.post_filter_count > 0 || plan.index_name.len == 0 {
+	if select_columns.len == 0 || plan.index_name == '' {
 		return false
 	}
 	index := query_index_by_name(spec, plan.index_name) or { return false }
-	return core.query_projection_pushdown_eligible(select_columns.len, query_index_covers_selection(index,
-		select_columns), index.is_field_selector(), index.is_fts(), plan.post_filter_count)
+	return !index.is_field_selector() && !index.is_fts()
+		&& index.can_cover_columns(query_projected_fetch_columns(plan, select_columns))
 }
 
 fn query_index_covers_selection(index SchemaIndexDef, select_columns []string) bool {
@@ -996,19 +996,12 @@ fn query_index_covers_selection(index SchemaIndexDef, select_columns []string) b
 }
 
 fn query_projected_fetch_columns(plan QueryPlan, select_columns []string) []string {
-	if select_columns.len == 0 {
-		return []string{}
-	}
-	mut columns := select_columns.clone()
-	anchor_column := if plan.index_filter.column_name.len > 0 {
+	anchor := if plan.index_filter.column_name != '' {
 		plan.index_filter.column_name
 	} else {
 		plan.order_by.column_name
 	}
-	if anchor_column.len > 0 && anchor_column !in columns {
-		columns << anchor_column
-	}
-	return columns
+	return core.query_fetch_columns(select_columns, plan.post_filters.map(it.column_name), anchor)
 }
 
 fn query_index_fetch_spec(spec TypedTableSpec, plan QueryPlan, request QueryRequest) QueryIndexFetchSpec {
@@ -2757,10 +2750,11 @@ fn best_index_for_filter(spec TypedTableSpec, filter QueryFilter) ?SchemaIndexDe
 }
 
 fn query_best_filter_index_match(spec TypedTableSpec, filters []QueryFilter, select_columns []string) QueryBestFilterIndexMatch {
+	needed := core.query_fetch_columns(select_columns, filters.map(it.column_name), '')
 	mut best := QueryBestFilterIndexMatch{}
 	for filter in filters {
-		index := best_index_for_filter_for_projection(spec, filter, select_columns) or { continue }
-		score := query_index_score(spec, index, filter, select_columns)
+		index := best_index_for_filter_for_projection(spec, filter, needed) or { continue }
+		score := query_index_score(spec, index, filter, needed)
 		if score > best.score {
 			best = QueryBestFilterIndexMatch{
 				index:  index
@@ -2868,8 +2862,10 @@ fn query_plan_for_order_only_request(spec TypedTableSpec, request QueryRequest) 
 
 fn query_plan_for_indexed_filter_request(request QueryRequest, best_match QueryBestFilterIndexMatch) QueryPlan {
 	post_filters := query_post_filters(request.filters, best_match.filter)
-	projected := query_index_supports_projection_pushdown(best_match.index, request.select_columns,
-		post_filters)
+	needed := core.query_fetch_columns(request.select_columns, post_filters.map(it.column_name),
+		best_match.filter.column_name)
+	projected := needed.len > 0 && !best_match.index.is_field_selector()
+		&& !best_match.index.is_fts() && best_match.index.can_cover_columns(needed)
 	return QueryPlan{
 		table_name:        request.table_name
 		strategy:          query_plan_filter_order_strategy_name(best_match.filter,

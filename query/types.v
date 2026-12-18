@@ -1,5 +1,6 @@
 module query
 
+import core
 import storage
 
 pub enum ColumnType {
@@ -1563,22 +1564,12 @@ pub fn (index IndexSchemaDef) stores_full_row() bool {
 }
 
 pub fn (index IndexSchemaDef) can_cover_columns(columns []string) bool {
-	if !index.stores_row {
-		return false
+	key := if index.is_json_path() || index.is_fts() || index.is_field_selector() {
+		''
+	} else {
+		index.column
 	}
-	if index.stored_columns.len == 0 || columns.len == 0 {
-		return true
-	}
-	mut stored := map[string]bool{}
-	for name in index.stored_columns {
-		stored[name] = true
-	}
-	for name in columns {
-		if name !in stored {
-			return false
-		}
-	}
-	return true
+	return core.query_columns_covered(index.stores_row, index.stored_columns, key, columns)
 }
 
 pub fn (index IndexSchemaDef) field_selector_plugin() string {

@@ -6420,7 +6420,7 @@ fn typed_schema_row_from_index_entry(view TypedIndexedSchemaView, index SchemaIn
 	if entry.value.len > 0 && index.can_cover_columns(columns) {
 		return TypedSchemaRow{
 			primary_key: entry.primary_key
-			data:        view.schema.codec.decode_projected(entry.value, columns)!
+			data:        view.schema.codec.decode_index_projection(index, entry.index_key, entry.value, columns)!
 		}
 	}
 	full_row := view.get(entry.primary_key)!
@@ -6971,37 +6971,7 @@ pub fn (mut reader BranchIndexReader) find_rows_covering_projected(value ColumnV
 	prefix << [u8(`|`)]
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: items.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	for item in items {
-		primary_key := item.key[prefix.len..].clone()
-		if item.value.len > 0 && reader.index.can_cover_columns(columns) {
-			rows << TypedSchemaRow{
-				primary_key: primary_key
-				data:        reader.codec.decode_projected(item.value, columns)!
-			}
-			continue
-		}
-		full_row := table_reader.get_row(primary_key)!
-		mut projected := TypedRowData.new()
-		for name in columns {
-			if full_row.data.has(name) {
-				projected.set(name, full_row.data.get(name)!)
-			}
-		}
-		rows << TypedSchemaRow{
-			primary_key: full_row.primary_key
-			data:        projected
-		}
-	}
-	return rows
+	return reader.rows_from_index_items(items, columns, encoded.len)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_covering_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
@@ -7043,41 +7013,7 @@ pub fn (mut reader BranchIndexReader) find_rows_covering_prefix_projected(value 
 	prefix << encoded
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: items.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	for item in items {
-		suffix := item.key[prefix.len..]
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
-		if item.value.len > 0 {
-			rows << TypedSchemaRow{
-				primary_key: primary_key
-				data:        reader.codec.decode_projected(item.value, columns)!
-			}
-			continue
-		}
-		full_row := table_reader.get_row(primary_key)!
-		mut projected := TypedRowData.new()
-		for name in columns {
-			if full_row.data.has(name) {
-				projected.set(name, full_row.data.get(name)!)
-			}
-		}
-		rows << TypedSchemaRow{
-			primary_key: full_row.primary_key
-			data:        projected
-		}
-	}
-	return rows
+	return reader.rows_from_index_items(items, columns, 0)
 }
 
 fn branch_index_scan_bounds(mut reader BranchIndexReader, start_value ColumnValue, has_start_value bool, start_primary_key []u8, reverse bool) !([]u8, []u8) {

@@ -9,6 +9,7 @@ fn filtered_batch_request(spec TypedTableSpec, plan QueryPlan, request QueryRequ
 	index := query_index_by_name(spec, plan.index_name) or { return none }
 	if index.is_field_selector() || index.is_fts() || index.is_json_path() { return none }
 	return IndexBatchRequest{
+		columns:     query_projected_fetch_columns(plan, request.select_columns)
 		op:          query_filter_op_name(plan.index_filter.op)
 		value:       plan.index_filter.value
 		second:      plan.index_filter.second_value

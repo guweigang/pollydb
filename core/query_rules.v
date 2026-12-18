@@ -416,3 +416,36 @@ pub fn query_field_selector_projection_only_warning(field_ref string) string {
 pub fn query_field_selector_unindexed_warning(field_ref string) string {
 	return 'Field selector `${field_ref}` has no matching derived index and will not benefit from indexed planning.'
 }
+
+// Empty selection requests a complete row. Otherwise the executor must
+// retain predicate and continuation columns until the page is finalized.
+pub fn query_fetch_columns(selection []string, predicates []string, anchor string) []string {
+	if selection.len == 0 {
+		return []string{}
+	}
+	mut columns := selection.clone()
+	for name in predicates {
+		if name != '' && name !in columns {
+			columns << name
+		}
+	}
+	if anchor != '' && anchor !in columns {
+		columns << anchor
+	}
+	return columns
+}
+
+pub fn query_columns_covered(stores_row bool, stored []string, key_column string, columns []string) bool {
+	if !stores_row || stored.len == 0 {
+		return stores_row
+	}
+	if columns.len == 0 {
+		return false
+	}
+	for column in columns {
+		if column != key_column && column !in stored {
+			return false
+		}
+	}
+	return true
+}

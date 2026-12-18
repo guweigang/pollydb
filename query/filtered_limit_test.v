@@ -69,3 +69,35 @@ fn test_filtered_limit_batches_resume_and_transaction() ! {
 		'0896',
 	]
 }
+
+fn test_filtered_plan_chooses_index_covering_predicates_and_selection() ! {
+	table := storage.TableDef.new('documents', [
+		storage.ColumnDef.new('id', .string_, false)!,
+		storage.ColumnDef.new('category', .string_, false)!,
+		storage.ColumnDef.new('status', .string_, false)!,
+		storage.ColumnDef.new('body', .string_, false)!,
+	], ['id'])!
+	spec := storage.TypedTableSpec.new(table, [
+		storage.SchemaIndexDef.covering_projected('id_only', 'category', ['id'])!,
+		storage.SchemaIndexDef.covering_projected('with_status', 'category', ['id', 'status'])!,
+	])!
+	compiled := query_spec(spec, map[string]ProjectionDef{})
+	request := Request{
+		table_name:     'documents'
+		select_columns: ['id']
+		filters:        [
+			Filter.eq('category', QueryValue.string_value('news')),
+			Filter.eq('status', QueryValue.string_value('published')),
+		]
+		limit:          3
+	}
+	plan := preview_plan_from_spec(compiled, request)!
+	assert plan.index_name == 'with_status'
+	assert plan_uses_projection_pushdown(plan)
+	assert query_projected_fetch_columns_query(plan, request.select_columns) == ['id', 'status', 'category']
+	fallback := preview_plan_from_spec(compiled, Request{
+		...request
+		select_columns: ['body']
+	})!
+	assert !plan_uses_projection_pushdown(fallback)
+}
