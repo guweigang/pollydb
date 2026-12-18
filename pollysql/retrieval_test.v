@@ -224,3 +224,50 @@ fn test_sql_vector_search_and_hybrid_candidate_fusion() ! {
 	}
 	assert ids.sorted() == [1, 2, 3]
 }
+
+fn test_composite_prefix_range_and_residual_fetch() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-range-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut sql := create_database(root, CreateOptions{})!
+	defer {
+		sql.close()
+	}
+	sql.query_script('
+		CREATE TABLE parts (id BIGINT PRIMARY KEY, area BIGINT, number BIGINT, flag BIGINT);
+		INSERT INTO parts VALUES (1,3,4,0),(2,3,5,0),(3,3,5,1),(4,3,6,1),(5,3,NULL,0),(6,4,5,1);
+		CREATE INDEX pair_idx ON parts(area,number);
+	')!
+	base := 'SELECT id FROM parts WHERE '
+	for predicate, expected in {
+		'area=3': [1,2,3,4,5]
+		'area=3 AND number>=5 AND number<6': [2,3]
+		'4<number AND area=3 AND 6>=number': [2,3,4]
+		'area=3 AND number<=4': [1]
+		'area=3 AND number>4 AND number>5': [4]
+		'area=3 AND number>5 AND number<=5': []int{}
+		'area=3 AND area=4': []int{}
+	} {
+		assert explain_has(mut sql, base + predicate, 'COMPOSITE INDEX PAIR_IDX')!, predicate
+		mut rows := sql.query(base + predicate + ' ORDER BY id')!
+		mut ids := []int{}
+		for row in rows {
+			ids << row.get_int('ID')!
+		}
+		assert ids == expected, predicate
+	}
+	for predicate in ['number=5', 'area=3 OR number=5', 'area>3'] {
+		assert !explain_has(mut sql, base + predicate, 'COMPOSITE INDEX')!
+	}
+	mut rows := sql.query(base + 'area=3 AND flag=1 OFFSET 1 ROW FETCH FIRST 1 ROW ONLY')!
+	assert (rows.next() or { panic('residual stopped too early') }).get_int('ID')! in [3,4]
+	assert rows.next() == none
+	sql.query_script('BEGIN; UPDATE parts SET number=7 WHERE id=1;')!
+	rows = sql.query(base + 'area=3 AND number>=7')!
+	assert (rows.next() or { panic('missing staged row') }).get_int('ID')! == 1
+	assert rows.next() == none
+	sql.query('ROLLBACK')!
+	rows = sql.query(base + 'area=3 AND number>=7')!
+	assert rows.next() == none
+}

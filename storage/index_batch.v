@@ -4,6 +4,7 @@ module storage
 // view). It resumes on the physical entry key, even when a batch has no hits.
 pub struct IndexBatchRequest {
 pub:
+	composite   CompositeRange
 	recheck     bool
 	columns     []string
 	op          string
@@ -75,7 +76,14 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 	mut start := prefix.clone()
 	mut end := prefix_upper_bound(prefix)!
 	mut exact_len := 0
-	if req.op == 'prefix' {
+	if req.op == 'composite' {
+		if !index.is_composite() || index.name != req.composite.index || index.key_columns != req.composite.keys || req.has_anchor {
+			return error('invalid composite scan bounds')
+		}
+		start << req.composite.start
+		end = prefix.clone()
+		end << req.composite.end
+	} else if req.op == 'prefix' {
 		start << TypedValueEncoder.encode_index_prefix(req.value, column)!
 		end = prefix_upper_bound(start)!
 	} else if req.op != 'ordered' {

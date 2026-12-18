@@ -70,10 +70,16 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 			return &SelectorRowScan{ rows: unique }
 		}
 	}
-	if chosen := backend.composite_sql_index(spec, request.equalities) {
-		mut reader := backend.db.snapshot_index_reader_for_commit(backend.read_head,
-			spec.name(), chosen.index.name)!
-		return &SelectorRowScan{ rows: reader.find_rows(chosen.value, 0)! }
+	if chosen := backend.composite_sql_index(spec, request) {
+		req := storage.IndexBatchRequest{ op: 'composite', composite: chosen.bounds }
+		cursor := if backend.read_only {
+			session := backend.db.begin_session(storage.SessionOptions.for_commit(backend.read_session.branch_name, backend.read_head))!
+			reader := session.index_reader(mut backend.db, spec.name(), chosen.index.name)!
+			reader.batch_cursor(req)!
+		} else {
+			backend.tx.index_batch_cursor(spec.name(), chosen.index.name, req)!
+		}
+		return &CompositeRowScan{ cursor: cursor, size: if request.batch_hint > 0 && request.batch_hint < 64 { request.batch_hint } else { 64 } }
 	}
 	if filter := request.equality {
 		for index, column in table.columns {
@@ -119,43 +125,13 @@ fn (mut backend PollyBackend) describe_scan(table vsql.Table, request vsql.ScanR
 			return 'MARKDOWN INDEX ${index.name}'
 		}
 	}
-	if request.equalities.len > 1 {
+	if request.equalities.len > 0 {
 		spec := backend.spec(table)!
-		if chosen := backend.composite_sql_index(spec, request.equalities) {
+		if chosen := backend.composite_sql_index(spec, request) {
 			return 'COMPOSITE INDEX ${chosen.index.name}'
 		}
 	}
 	return ''
-}
-
-struct CompositeSqlLookup {
-	index storage.SchemaIndexDef
-	value storage.ColumnValue
-}
-
-fn (mut backend PollyBackend) composite_sql_index(spec storage.TypedTableSpec, equalities []vsql.ScanEquality) ?CompositeSqlLookup {
-	if !backend.read_only || equalities.len < 2 {
-		return none
-	}
-	labels := sql_column_names(spec)
-	mut values := storage.TypedRowData.new()
-	for equality in equalities {
-		i := labels.index(equality.column)
-		if i >= 0 && spec.table.columns[i].typ == .i64_ {
-			values.set(spec.table.columns[i].name, equality.value.int_value())
-		}
-	}
-	for index in spec.indexes {
-		if !index.is_composite() || !index.key_columns.all(values.has(it)) {
-			continue
-		}
-		ready := backend.db.sql_equality_index_at_commit(spec, index, backend.read_head) or { false }
-		if ready {
-			key := index.composite_index_value(spec.table, values) or { return none }
-			return CompositeSqlLookup{ index: index, value: key }
-		}
-	}
-	return none
 }
 
 fn (mut backend PollyBackend) markdown_index(spec storage.TypedTableSpec, selector vsql.ScanSelector) ?storage.SchemaIndexDef {

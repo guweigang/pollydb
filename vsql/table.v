@@ -131,11 +131,13 @@ struct TableOperation {
 	params              map[string]Value
 	equality            ?ScanEquality
 	equalities          []ScanEquality
+	ranges              []ScanRange
 	selector            ?ScanSelector
 	scan_note           string
 	view_source_columns []string
 mut:
 	scan_limit int
+	batch_hint int
 	conn       &Connection
 	subplans   map[string]Plan
 }
@@ -175,7 +177,7 @@ fn (mut o TableOperation) open_backend_cursor() !ScanCursor {
 		return error('unknown catalog: ${o.table_name.catalog_name}')
 	}
 	if mut backend := catalog.backend {
-		return backend.open_scan(o.table, ScanRequest{ equality: o.equality, equalities: o.equalities, selector: o.selector, limit: o.scan_limit })
+		return backend.open_scan(o.table, ScanRequest{ equality: o.equality, equalities: o.equalities, ranges: o.ranges, batch_hint: o.batch_hint, selector: o.selector, limit: o.scan_limit })
 	}
 	return error('table has no external storage backend')
 }

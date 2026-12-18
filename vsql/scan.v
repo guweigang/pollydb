@@ -1,32 +1,25 @@
 module vsql
 
-fn scan_equality(where ?BooleanValueExpression, table Table, conn &Connection) ?ScanEquality {
-	clause := where or { return none }
-	if clause.expr != none || clause.term.term != none {
-		return none
-	}
-	return scan_test_equality(clause.term.factor, table, conn)
-}
-
-fn scan_equalities(where ?BooleanValueExpression, table Table, conn &Connection) []ScanEquality {
-	clause := where or { return [] }
-	if clause.expr != none || clause.term.term == none {
-		return []
-	}
-	mut conditions := []ScanEquality{}
+fn scan_comparisons(where ?BooleanValueExpression, table Table, conn &Connection) ([]ScanEquality, []ScanRange) {
+	mut equalities := []ScanEquality{}
+	mut ranges := []ScanRange{}
+	clause := where or { return equalities, ranges }
+	if clause.expr != none { return equalities, ranges }
 	mut term := ast_ref(clause.term)
 	for {
-		if equality := scan_test_equality(term.factor, table, conn) {
-			if !conditions.any(it.column == equality.column) {
-				conditions << equality
+		if test := scan_test_comparison(term.factor, table, conn) {
+			if test.op == '=' {
+				equalities << ScanEquality{test.column, test.value}
+			} else {
+				ranges << test
 			}
 		}
 		term = term.term or { break }
 	}
-	return conditions
+	return equalities, ranges
 }
 
-fn scan_test_equality(test BooleanTest, table Table, conn &Connection) ?ScanEquality {
+fn scan_test_comparison(test BooleanTest, table Table, conn &Connection) ?ScanRange {
 	if test.value != none || test.inverse {
 		return none
 	}
@@ -39,13 +32,19 @@ fn scan_test_equality(test BooleanTest, table Table, conn &Connection) ?ScanEqua
 		return none
 	}
 	comparison := predicate as ComparisonPredicate
-	if comparison.op != '=' {
-		return none
+	if comparison.op !in ['=', '>', '<', '>=', '<='] { return none }
+	if pair := integer_scan_equality(comparison.left, comparison.right, table, conn) {
+		return ScanRange{pair.column, comparison.op, pair.value}
 	}
-	if equality := integer_scan_equality(comparison.left, comparison.right, table, conn) {
-		return equality
+	pair := integer_scan_equality(comparison.right, comparison.left, table, conn) or { return none }
+	op := match comparison.op {
+		'>' { '<' }
+		'<' { '>' }
+		'>=' { '<=' }
+		'<=' { '>=' }
+		else { '=' }
 	}
-	return integer_scan_equality(comparison.right, comparison.left, table, conn)
+	return ScanRange{pair.column, op, pair.value}
 }
 
 fn integer_scan_equality(left RowValueConstructorPredicand, right RowValueConstructorPredicand, table Table, conn &Connection) ?ScanEquality {
@@ -383,4 +382,12 @@ fn scalar_scan_constant(expr ValueExpression, mut compiler Compiler) ?Value {
 	compiled := primary.compile(mut compiler) or { return none }
 	value := compiled.run(mut compiler.conn, Row{}, compiler.params) or { return none }
 	return if value.is_null { ?Value(none) } else { ?Value(value) }
+}
+
+fn scan_equality(condition ?BooleanValueExpression, table Table, conn &Connection) ?ScanEquality {
+	clause := condition or { return none }
+	if clause.expr != none || clause.term.term != none { return none }
+	test := scan_test_comparison(clause.term.factor, table, conn) or { return none }
+	if test.op != '=' { return none }
+	return ScanEquality{test.column, test.value}
 }

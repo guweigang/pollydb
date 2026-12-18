@@ -62,6 +62,8 @@ pub struct ScanRequest {
 pub:
 	equality   ?ScanEquality
 	equalities []ScanEquality
+	ranges []ScanRange
+	batch_hint int
 	selector   ?ScanSelector
 	// Zero lets the backend return every matching row.
 	limit int
@@ -73,6 +75,13 @@ pub struct ScanEquality {
 pub:
 	column string
 	value  Value
+}
+
+pub struct ScanRange {
+pub:
+	column string
+	op string
+	value Value
 }
 
 // ScanSelector is a candidate restriction. SQL still evaluates its predicate.

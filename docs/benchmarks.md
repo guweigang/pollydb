@@ -628,3 +628,29 @@ static fallback construction and builds bounds only for competing ranges
 under consideration. The repeated page timings include both optimizations.
 Median first-page time for the rare tag rose from 554 to 568 µs, while the
 first common tag page fell from 567 to 498 µs.
+
+### SQL composite index scans with FETCH FIRST
+
+Compile with `v -o /tmp/composite-scan scripts/composite_scan_bench.v` and run
+`/tmp/composite-scan`. Copy the same driver into baseline `1834b4b` to compare.
+The fixture creates 4,096 rows with two areas, 256 rows per distinct pair
+and an index on `(area, number)`. Each SELECT requests eight IDs without
+ORDER BY. The driver checks the count and ID range and times SQL execution
+through result consumption, excluding setup. Each process warms up three
+times per query and records 31 samples. These are median P50 / P95 times
+in microseconds from three alternating runs per version on macOS arm64
+using the default V build.
+
+| Predicate | `1834b4b` | Composite cursor |
+|---|---:|---:|
+| `area=1` | 13,697 / 22,902 | 1,824 / 2,005 |
+| `area=1 AND number>=15 AND number<16` | 50,889 / 60,519 | 1,899 / 2,162 |
+| `area=1 AND number=15` | 3,711 / 4,184 | 1,846 / 1,958 |
+| `area=1 AND number>15` | 61,336 / 66,173 | 898 / 1,082 |
+
+The fixture places the matching area late in primary key order. Empty
+ranges benefit especially because the baseline checks every row. Full
+equality already used the index and previously materialized 256 rows.
+The cursor starts with eight candidates here and can read further batches
+when SQL rejects candidates or skips rows. These results cover warm integer
+literal queries and do not measure sorting or cold-cache workloads.

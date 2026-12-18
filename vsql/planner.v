@@ -245,17 +245,19 @@ fn create_select_plan_without_join(condition ?BooleanValueExpression, from_claus
 				if !covered_by_pk {
 					mut selector := ?ScanSelector(none)
 					mut equalities := []ScanEquality{}
+					mut ranges := []ScanRange{}
 					mut scan_note := ''
 					if mut backend := catalog.backend {
 						selector = scan_markdown_selector(condition, table, params, mut conn)
-						equalities = scan_equalities(condition, table, conn)
-						if selector != none || equalities.len > 1 {
-							scan_note = backend.describe_scan(table, ScanRequest{ selector: selector, equalities: equalities })!
+						equalities, ranges = scan_comparisons(condition, table, conn)
+						if selector != none || equalities.len > 0 {
+							scan_note = backend.describe_scan(table, ScanRequest{ selector: selector, equalities: equalities, ranges: ranges })!
 						}
 					}
 					plan.operations << TableOperation{
 						selector:   selector
 						equalities: equalities
+						ranges: ranges
 						scan_note:  scan_note
 						table_name: table_name
 						table:      table
