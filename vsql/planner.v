@@ -243,30 +243,26 @@ fn create_select_plan_without_join(condition ?BooleanValueExpression, from_claus
 				}
 
 				if !covered_by_pk {
-					mut selector := ?ScanSelector(none)
-					mut equalities := []ScanEquality{}
-					mut ranges := []ScanRange{}
+					mut request := ScanRequest{}
 					mut scan_note := ''
 					if mut backend := catalog.backend {
-						selector = scan_markdown_selector(condition, table, params, mut conn)
-						equalities, ranges = scan_comparisons(condition, table, conn)
-						if selector != none || equalities.len > 0 {
-							scan_note = backend.describe_scan(table, ScanRequest{ selector: selector, equalities: equalities, ranges: ranges })!
+						request = ScanRequest{
+							...scan_comparisons(condition, table, params, conn)
+							selector: scan_markdown_selector(condition, table, params, mut conn)
+						}
+						if request.selector != none || request.equalities.len > 0 {
+							scan_note = backend.describe_scan(table, request)!
 						}
 					}
 					plan.operations << TableOperation{
-						selector:   selector
-						equalities: equalities
-						ranges: ranges
+						selector:   request.selector
+						equalities: request.equalities
+						ranges:     request.ranges
+						equality:   request.equality
 						scan_note:  scan_note
 						table_name: table_name
 						table:      table
 						params:     params
-						equality:   if catalog.backend != none {
-							scan_equality(condition, table, conn)
-						} else {
-							none
-						}
 						conn:       conn
 						subplans:   plan.subplans
 					}

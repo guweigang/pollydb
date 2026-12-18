@@ -733,3 +733,27 @@ capped at 64. In the last case the cursor needs seven batches of increasing
 size to find the first match. Its median latency changed little and the
 extra seeks may cost more on other workloads. An explicit sort still
 needs every candidate and receives no batch hint.
+
+### Prepared integer predicates on SQL indexes
+
+Compile with `v -o /tmp/bound-index scripts/bound_index_bench.v` and run
+`/tmp/bound-index`. Copy the same driver into baseline `5e9d02a`. Each run
+creates 512 rows with indexes on `code` and `(area, number)`. The driver
+prepares each statement once, changes the integer bindings for every
+execution and checks the exact IDs in result order. It measures execution
+through row consumption, excluding preparation and setup. Each cell is
+the median P50 / P95 in microseconds over three alternating processes per
+version on macOS arm64 using the default V build. Each process takes 31
+samples after three warm-ups per statement.
+
+| Bound predicate | `5e9d02a` | Updated |
+|---|---:|---:|
+| Code equality | 15,261 / 21,589 | 1,162 / 2,309 |
+| Area and number equality | 14,930 / 18,819 | 1,221 / 2,640 |
+| Area equality, lower bound on number, ascending first 4 | 15,746 / 21,820 | 1,451 / 3,735 |
+
+The baseline scans all rows for these bound predicates. The updated
+planner uses the same index paths as integer literals and can stream
+the ordered range. This measures warm reads with typed parameters.
+NULL, untyped wire values and parameters requiring type conversion
+remain subject to normal SQL evaluation.

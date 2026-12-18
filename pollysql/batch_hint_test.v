@@ -89,3 +89,47 @@ fn test_composite_scan_fetch_sizes_actual_first_batch() ! {
 	assert (result.next() or { panic('missing top row') }).get_int('ID')! == 95
 	assert probe.hint == 0 && probe.first == 64
 }
+
+fn test_prepared_composite_bounds_are_rebound_for_each_execution() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-bind-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut setup := create_database(root, CreateOptions{})!
+	setup.query_script('
+		CREATE TABLE parts (id BIGINT PRIMARY KEY, area BIGINT, number BIGINT);
+		INSERT INTO parts VALUES (1,1,10),(2,1,11),(3,1,12),(4,2,10),(5,2,11),(6,2,12);
+		CREATE INDEX pair_idx ON parts(area,number);
+	')!
+	setup.close()
+	mut probe := &BatchProbe{ PollyBackend: open_repository_backend(root, 'main', 'main', '', false)! }
+	mut sql := vsql.open_backend('POLLYDB', probe)!
+	defer { sql.close() }
+	probe.PollyBackend.connection = sql
+	mut stmt := sql.prepare('SELECT id FROM parts WHERE :lo <= number AND area=:area AND number<:hi ORDER BY number DESC NULLS LAST FETCH FIRST 2 ROWS ONLY')!
+	for area in [1, 2, 1] {
+		mut rows := stmt.query({
+			'area': vsql.new_bigint_value(area)
+			'lo': vsql.new_integer_value(9+area)
+			'hi': vsql.new_integer_value(11+area)
+		})!
+		mut ids := []int{}
+		for row in rows {
+			ids << row.get_int('ID')!
+		}
+		assert ids == if area == 1 { [2,1] } else { [6,5] }
+		assert probe.hint == 2 && probe.first == 2
+	}
+	mut pg, count := sql.prepare_pg('SELECT id FROM parts WHERE $1=area AND number=$2')!
+	assert count == 2
+	sql.query('BEGIN')!
+	for area in [2,1,3] {
+		mut cursor := pg.query_cursor(vsql.pg_parameters([vsql.new_integer_value(area), vsql.new_bigint_value(11)]))!
+		row,found := cursor.next()!
+		assert found == (area < 3)
+		if found {
+			assert row.get_int('ID')! == 3 * area - 1
+		}
+		assert probe.first == if found { 1 } else { 0 }
+		cursor.close()
+	}
+	sql.query('ROLLBACK')!
+}

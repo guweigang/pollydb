@@ -1,13 +1,13 @@
 module vsql
 
-fn scan_comparisons(where ?BooleanValueExpression, table Table, conn &Connection) ([]ScanEquality, []ScanRange) {
+fn scan_comparisons(where ?BooleanValueExpression, table Table, params map[string]Value, conn &Connection) ScanRequest {
 	mut equalities := []ScanEquality{}
 	mut ranges := []ScanRange{}
-	clause := where or { return equalities, ranges }
-	if clause.expr != none { return equalities, ranges }
+	clause := where or { return ScanRequest{} }
+	if clause.expr != none { return ScanRequest{} }
 	mut term := ast_ref(clause.term)
 	for {
-		if test := scan_test_comparison(term.factor, table, conn) {
+		if test := scan_test_comparison(term.factor, table, params, conn) {
 			if test.op == '=' {
 				equalities << ScanEquality{test.column, test.value}
 			} else {
@@ -16,10 +16,14 @@ fn scan_comparisons(where ?BooleanValueExpression, table Table, conn &Connection
 		}
 		term = term.term or { break }
 	}
-	return equalities, ranges
+	return ScanRequest{
+		equalities: equalities
+		ranges: ranges
+		equality: if clause.term.term == none && equalities.len == 1 { equalities[0] } else { none }
+	}
 }
 
-fn scan_test_comparison(test BooleanTest, table Table, conn &Connection) ?ScanRange {
+fn scan_test_comparison(test BooleanTest, table Table, params map[string]Value, conn &Connection) ?ScanRange {
 	if test.value != none || test.inverse {
 		return none
 	}
@@ -33,10 +37,10 @@ fn scan_test_comparison(test BooleanTest, table Table, conn &Connection) ?ScanRa
 	}
 	comparison := predicate as ComparisonPredicate
 	if comparison.op !in ['=', '>', '<', '>=', '<='] { return none }
-	if pair := integer_scan_equality(comparison.left, comparison.right, table, conn) {
+	if pair := integer_scan_equality(comparison.left, comparison.right, table, params, conn) {
 		return ScanRange{pair.column, comparison.op, pair.value}
 	}
-	pair := integer_scan_equality(comparison.right, comparison.left, table, conn) or { return none }
+	pair := integer_scan_equality(comparison.right, comparison.left, table, params, conn) or { return none }
 	op := match comparison.op {
 		'>' { '<' }
 		'<' { '>' }
@@ -47,7 +51,7 @@ fn scan_test_comparison(test BooleanTest, table Table, conn &Connection) ?ScanRa
 	return ScanRange{pair.column, op, pair.value}
 }
 
-fn integer_scan_equality(left RowValueConstructorPredicand, right RowValueConstructorPredicand, table Table, conn &Connection) ?ScanEquality {
+fn integer_scan_equality(left RowValueConstructorPredicand, right RowValueConstructorPredicand, table Table, params map[string]Value, conn &Connection) ?ScanEquality {
 	column_primary := scan_primary(left) or { return none }
 	if column_primary !is Identifier {
 		return none
@@ -64,12 +68,17 @@ fn integer_scan_equality(left RowValueConstructorPredicand, right RowValueConstr
 		return none
 	}
 	specification := literal as ValueSpecification
-	if specification !is Value {
-		return none
+	// Resolve only direct parameters from this execution. The cached AST
+	// stays independent of bindings and SQL retains responsibility for casts.
+	value := match specification {
+		Value { specification }
+		GeneralValueSpecification {
+			if specification !is HostParameterName { return none }
+			params[specification.name] or { return none }
+		}
 	}
-	value := specification as Value
 	if column.typ.typ !in [.is_smallint, .is_integer, .is_bigint]
-		|| value.typ.typ !in [.is_smallint, .is_integer, .is_bigint] || value.is_null {
+		|| value.typ.typ !in [.is_smallint, .is_integer, .is_bigint] || value.is_null || value.untyped_parameter {
 		return none
 	}
 	return ScanEquality{column.name.sub_entity_name, value}
@@ -388,12 +397,4 @@ fn scalar_scan_constant(expr ValueExpression, mut compiler Compiler) ?Value {
 	compiled := primary.compile(mut compiler) or { return none }
 	value := compiled.run(mut compiler.conn, Row{}, compiler.params) or { return none }
 	return if value.is_null { ?Value(none) } else { ?Value(value) }
-}
-
-fn scan_equality(condition ?BooleanValueExpression, table Table, conn &Connection) ?ScanEquality {
-	clause := condition or { return none }
-	if clause.expr != none || clause.term.term != none { return none }
-	test := scan_test_comparison(clause.term.factor, table, conn) or { return none }
-	if test.op != '=' { return none }
-	return ScanEquality{test.column, test.value}
 }
