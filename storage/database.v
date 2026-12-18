@@ -1031,113 +1031,6 @@ fn rebuild_persistent_typed_indexes_for_changed_rows(root_dir string, tree Tree,
 	}
 }
 
-fn typed_write_set_requires_scan_reindex(specs []TypedTableSpec, write_set TypedWriteSet) bool {
-	mut spec_by_name := map[string]TypedTableSpec{}
-	for spec in specs {
-		spec_by_name[spec.table.name] = spec
-	}
-	for op in write_set.operations() {
-		spec := spec_by_name[op.table_name] or { continue }
-		for index in spec.indexes {
-			if index.is_field_selector() && !index.is_fts() && !index.is_embedding() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-fn typed_specs_have_persistent_indexes(specs []TypedTableSpec) bool {
-	for spec in specs {
-		for index in spec.indexes {
-			if index.is_field_selector() && !index.is_fts() && !index.is_embedding() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-fn persistent_typed_index_mutations_for_write_set(root_dir string, base_tree Tree, next_tree Tree, specs []TypedTableSpec, write_set TypedWriteSet) ![]Mutation {
-	if !typed_specs_have_persistent_indexes(specs) {
-		return []Mutation{}
-	}
-	mut spec_by_name := map[string]TypedTableSpec{}
-	for spec in specs {
-		spec_by_name[spec.table.name] = spec
-	}
-	mut mutations := []Mutation{}
-	for op in write_set.operations() {
-		spec := spec_by_name[op.table_name] or { continue }
-		codec := TypedRowCodec.new(spec.table)
-		base_table := TableView.new(base_tree, spec.table.storage_name())
-		if old_raw := base_table.get(op.primary_key) {
-			old_row := codec.decode(old_raw.value)!
-			mutations << persistent_typed_index_delete_mutations_for_row(root_dir, spec,
-				op.primary_key, old_row)!
-		}
-		if op.delete {
-			continue
-		}
-		next_table := TableView.new(next_tree, spec.table.storage_name())
-		new_raw := next_table.get(op.primary_key) or { continue }
-		new_row := codec.decode(new_raw.value)!
-		mutations << persistent_typed_index_put_mutations_for_row(root_dir, spec, op.primary_key,
-			new_row)!
-	}
-	return mutations
-}
-
-fn persistent_typed_index_delete_mutations_for_row(root_dir string, spec TypedTableSpec, primary_key []u8, row TypedRowData) ![]Mutation {
-	mut mutations := []Mutation{}
-	for index in spec.indexes {
-		if !index.is_field_selector() || index.is_fts() || index.is_embedding() {
-			continue
-		}
-		if !row.has(index.column) {
-			continue
-		}
-		index_values := persistent_typed_index_values_from_row(root_dir, row, index, spec.table)!
-		if index_values.len == 0 {
-			continue
-		}
-		column := index.value_column(spec.table)!
-		index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
-		for value in index_values {
-			index_key := TypedValueEncoder.encode_index_value(value, column)!
-			mutations << Mutation.delete(index_view.key_for(index_key, primary_key))
-		}
-	}
-	return mutations
-}
-
-fn persistent_typed_index_put_mutations_for_row(root_dir string, spec TypedTableSpec, primary_key []u8, row TypedRowData) ![]Mutation {
-	codec := TypedRowCodec.new(spec.table)
-	encoded_row := codec.encode(row)!
-	mut mutations := []Mutation{}
-	for index in spec.indexes {
-		if !index.is_field_selector() || index.is_fts() || index.is_embedding() {
-			continue
-		}
-		if !row.has(index.column) {
-			continue
-		}
-		index_values := persistent_typed_index_values_from_row(root_dir, row, index, spec.table)!
-		if index_values.len == 0 {
-			continue
-		}
-		column := index.value_column(spec.table)!
-		index_view := IndexView.new(Tree{}, spec.table.storage_name(), index.name)
-		index_value := typed_index_stored_value(index, codec, row, encoded_row)!
-		for value in index_values {
-			index_key := TypedValueEncoder.encode_index_value(value, column)!
-			mutations << Mutation.put(index_view.key_for(index_key, primary_key),
-				index_value.clone())
-		}
-	}
-	return mutations
-}
-
 struct TransactionMarkdownIndexEntry {
 	encoded []u8
 	row     TypedSchemaRow
@@ -4732,27 +4625,12 @@ fn (mut database PersistentDatabase) apply_session_write_set(branch_name string,
 	tx_apply_us := stage_sw.elapsed().microseconds()
 	vector_progress('typed write index normalize ops=${normalized_write_set.len()}')
 	stage_sw.restart()
-	normalized_tree := if typed_write_set_requires_scan_reindex(specs, normalized_write_set) {
-		vector_progress('typed write scan reindex fallback ops=${normalized_write_set.len()}')
-		changed_rows := collect_changed_typed_rows_exact(specs, base_tree,
-			transaction_update.tx.current_tree())!
-		normalized, _ := rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
-			transaction_update.tx.current_tree(), specs, changed_rows, cfg)!
-		normalized
-	} else {
-		vector_progress('typed write targeted reindex ops=${normalized_write_set.len()}')
-		index_mutations := persistent_typed_index_mutations_for_write_set(database.root_dir,
-			base_tree, transaction_update.tx.current_tree(), specs, normalized_write_set)!
-		if index_mutations.len == 0 {
-			transaction_update.tx.current_tree()
-		} else {
-			transaction_update.tx.current_tree().apply_mutations(index_mutations, cfg)!.tree
-		}
-	}
+	base := database.engine.checkout(branch_name)!
+	normalized_tree := normalize_selector_writes(database.root_dir, base, base_tree,
+		transaction_update.tx.current_tree(), specs, normalized_write_set, cfg)!
 	index_rebuild_us := stage_sw.elapsed().microseconds()
 	vector_progress('typed write commit ops=${normalized_write_set.len()}')
 	mut virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
-	base := database.engine.checkout(branch_name)!
 	virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, specs, [], false, [])
 	mut publication := catalog
 	if change := catalog {
@@ -4844,26 +4722,11 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_buffered_with_spe
 	vector_progress('typed write buffered apply ops=${normalized_write_set.len()}')
 	transaction_update := tx.apply_write_set(normalized_write_set, cfg)!
 	vector_progress('typed write buffered index normalize ops=${normalized_write_set.len()}')
-	normalized_tree := if typed_write_set_requires_scan_reindex(specs, normalized_write_set) {
-		vector_progress('typed write buffered scan reindex fallback ops=${normalized_write_set.len()}')
-		changed_rows := collect_changed_typed_rows_exact(specs, base_tree,
-			transaction_update.tx.current_tree())!
-		normalized, _ := rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
-			transaction_update.tx.current_tree(), specs, changed_rows, cfg)!
-		normalized
-	} else {
-		vector_progress('typed write buffered targeted reindex ops=${normalized_write_set.len()}')
-		index_mutations := persistent_typed_index_mutations_for_write_set(database.root_dir,
-			base_tree, transaction_update.tx.current_tree(), specs, normalized_write_set)!
-		if index_mutations.len == 0 {
-			transaction_update.tx.current_tree()
-		} else {
-			transaction_update.tx.current_tree().apply_mutations(index_mutations, cfg)!.tree
-		}
-	}
+	base := database.engine.checkout(branch_name)!
+	normalized_tree := normalize_selector_writes(database.root_dir, base, base_tree,
+		transaction_update.tx.current_tree(), specs, normalized_write_set, cfg)!
 	vector_progress('typed write buffered commit ops=${normalized_write_set.len()}')
 	mut virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
-	base := database.engine.checkout(branch_name)!
 	virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, specs, [], false, [])
 	commit_result := database.engine.commit_profiled_from_base(branch_name, normalized_tree,
 		meta, virtual_roots, none, base_tree)!
@@ -4905,20 +4768,26 @@ fn (mut database PersistentDatabase) publish_database_working_set(mut set TypedW
 	working_tree := set.transaction().current_tree()
 	cfg := ChunkConfig.default()
 	mut normalized_tree := working_tree
+	base := if preserve_index_proofs || expected_source != none {
+		database.sql_index_base_commit(set.base_commit_cid)!
+	} else {
+		Commit{}
+	}
 	if expected_source != none {
 		// A parent may store its indexes in split roots outside the merged data tree.
 		normalized_tree = database.rebuild_persistent_indexes(working_tree, set.specs, [], cfg)!
 	} else {
 		indexed_specs := set.specs.filter(it.indexes.len > 0)
 		changed_rows := collect_changed_typed_rows_exact(indexed_specs, set.base_tree, working_tree)!
-		normalized_tree, _ = rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
-			working_tree, set.specs, changed_rows, cfg)!
+		catalog_changed := if change := catalog { change.updated.len > 0 } else { false }
+		normalized_tree = normalize_changed_indexes(database.root_dir, set.base_tree, working_tree,
+			indexed_specs, changed_rows, cfg, preserve_index_proofs && !catalog_changed
+			&& can_patch_index_base(base, set.base_tree, indexed_specs, changed_rows))!
 	}
 	set.replace_working_tree(normalized_tree)!
 	mut virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
 		normalized_tree.root.cid)
 	if preserve_index_proofs || expected_source != none {
-		base := database.sql_index_base_commit(set.base_commit_cid)!
 		virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, set.specs, [], expected_source != none, rebuilt_sql_indexes)
 	}
 	mut parents := database.engine.repository.repo.parent_cids_for_branch(set.branch_name)

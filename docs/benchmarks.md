@@ -448,3 +448,31 @@ command in each checkout to select only the benchmark.
 ```sh
 VTEST_ONLY_FN=test_exact_changes_benchmark POLLY_BENCH_CHANGED_ROWS=1 v storage/changed_rows_test.v
 ```
+
+## Sparse index cleanup
+
+The benchmark changes one row in a table with a projected covering index
+and a composite index. The covered value changes in place and the composite
+key moves. Both methods start from the same tree with stale index entries.
+Each iteration checks the resulting root CID against the scan implementation
+from `aebeec7`, retained as the fallback. The timer includes key derivation,
+entry checks and tree edits. It excludes finding changed rows, checking
+commit metadata, persistence and branch publication.
+
+| Table rows | Scan P50 (µs) | Targeted P50 (µs) | Speedup |
+|---:|---:|---:|---:|
+| 1,000 | 26,355 | 6,544 | 4.03× |
+| 10,000 | 314,735 | 15,601 | 20.17× |
+
+Results are medians of three process P50s on macOS arm64 with a default V
+build. Each process ran one warm-up and eleven timed iterations per method.
+Run the comparison with the following command.
+
+```sh
+POLLY_BENCH_INDEX_CLEANUP=1 v storage/index_cleanup_test.v
+```
+
+The targeted path uses the original and final row for each changed primary
+key. It skips entries already updated by typed writes. Batches above 1,024
+changed rows, untrusted working sets, missing required SQL index proofs,
+and unreadable old external documents retain scan-based cleanup.

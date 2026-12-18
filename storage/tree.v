@@ -1445,6 +1445,9 @@ pub fn Tree.ordered_scan_in_byte_store_with_stats(root_cid string, start_key []u
 
 pub fn Tree.prefix_scan_in_byte_store(root_cid string, start_key []u8, prefix []u8, limit int, mut node_store NodeByteStore) ![]KVPair {
 	mut matches := []KVPair{}
+	if root_cid.len == 0 {
+		return matches
+	}
 	mut path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
 	mut first := path.last().layout.bound_index(start_key, false)
 	for {
@@ -1473,6 +1476,9 @@ pub fn Tree.prefix_scan_in_byte_store(root_cid string, start_key []u8, prefix []
 
 pub fn Tree.suffix_scan_in_byte_store(root_cid string, start_key []u8, prefix []u8, limit int, mut node_store NodeByteStore) ![][]u8 {
 	mut matches := [][]u8{}
+	if root_cid.len == 0 {
+		return matches
+	}
 	mut path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
 	mut first := path.last().layout.bound_index(start_key, false)
 	for {
