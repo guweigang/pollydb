@@ -757,3 +757,30 @@ planner uses the same index paths as integer literals and can stream
 the ordered range. This measures warm reads with typed parameters.
 NULL, untyped wire values and parameters requiring type conversion
 remain subject to normal SQL evaluation.
+
+### Single-column integer index ranges and ordered scans
+
+Run `v -o /tmp/integer-scan scripts/integer_scan_bench.v` followed by
+`/tmp/integer-scan`. Use the same driver on `8d4c90c`. The fixture inserts
+512 rows with scores given by `(id * 37) % 512` and creates one index
+on the nullable score column. Each query runs three warm-ups and 31
+timed iterations. The timer covers prepared execution and consumption
+of every result. The driver checks exact scores and order. Each cell
+shows median P50 / P95 in microseconds from five alternating processes
+per version on macOS arm64 using the default V build.
+
+| Query | `8d4c90c` | Updated |
+|---|---:|---:|
+| Score equals 401 | 1,117 / 2,314 | 1,185 / 1,672 |
+| Scores strictly between 400 and 405, ascending | 11,023 / 13,244 | 1,680 / 2,873 |
+| Scores 20 through 400 descending, skip 2 and take 4 | 12,194 / 15,331 | 1,979 / 3,488 |
+| Highest score, NULLS LAST | 10,028 / 12,863 | 1,301 / 2,585 |
+| Scores above 511, no matches | 9,605 / 12,786 | 1,137 / 2,241 |
+
+The baseline already uses the index for equality. Its P50 increased by
+68 µs with the shared scan planner and batched cursor. The other queries
+previously scanned the table. The new path seeks to both range boundaries
+and streams results in index order. A full ordered scan of a nullable
+column also checks row and index counts because native writes may omit
+nullable fields. The warm fixture benefits from cached counts. Partial
+indexes and incompatible NULL placement retain a fallback path.

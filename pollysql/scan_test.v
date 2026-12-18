@@ -169,11 +169,19 @@ fn test_sql_equality_scan_waits_for_branch_index_backfill() ! {
 	db.close()!
 
 	sql = open(root, 'main', 'before-backfill')!
+	mut before_range := sql.query('SELECT id FROM readings WHERE score>=9 ORDER BY score')!
+	mut before_ids := []int{}
+	for row in before_range { before_ids << row.get_int('ID')! }
+	assert before_ids == [2, 3, 4]
 	rows = sql.query('SELECT COUNT(*) AS hit_count FROM readings WHERE score = 9')!
 	assert (rows.next() or { panic('missing branch count') }).get_int('HIT_COUNT')! == 3
 	sql.close()
 
 	sql = open(root, 'main', 'main')!
+	mut after_range := sql.query('SELECT score FROM readings WHERE score>0 ORDER BY score DESC')!
+	mut after_scores := []int{}
+	for row in after_range { after_scores << row.get_int('SCORE')! }
+	assert after_scores == [9, 9, 9]
 	sql.query('DELETE FROM readings WHERE score = 9')!
 	rows = sql.query('SELECT id FROM readings ORDER BY id')!
 	assert (rows.next() or { panic('missing unmatched row') }).get_int('ID')! == 1
@@ -231,5 +239,40 @@ fn test_unindexed_top_n_preserves_peers_filters_and_dynamic_limits() ! {
 			ids << row.get_int('ID')!
 		}
 		assert ids == expected
+	}
+}
+
+fn test_incomplete_nullable_index_never_drops_rows_from_order_by() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-sparse-order-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('readings', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('score', .i64_, true)!,
+	], ['id'])!
+	index := storage.SchemaIndexDef.new('by_score', 'score')!
+	spec := storage.TypedTableSpec.new(table, [index])!
+	db.register_table(spec)!
+	session := db.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for id in 1 .. 4 {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i64(id))
+		if id != 2 { row.set('score', i64(id)) }
+		writes.put('readings', id.str().bytes(), row)
+	}
+	session.apply_write_set(mut db, writes, storage.ChunkConfig.default(), storage.CommitMeta{})!
+	assert session.equality_index_ready(mut db, spec, index)!
+	assert !db.sql_index_covers_all_rows(spec, index, db.checkout('main')!.cid)!
+	db.close()!
+	mut sql := open(root, 'main', 'main')!
+	defer { sql.close() }
+	for staged in [false,true] {
+		if staged { sql.query('BEGIN')! }
+		mut rows := sql.query('SELECT id FROM readings ORDER BY score ASC NULLS FIRST')!
+		mut ids := []int{}
+		for row in rows { ids << row.get_int('ID')! }
+		assert ids == [2,1,3]
+		if staged { sql.query('ROLLBACK')! }
 	}
 }

@@ -70,47 +70,21 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 			return &SelectorRowScan{ rows: unique }
 		}
 	}
-	if chosen := backend.composite_sql_index(spec, request) {
-		req := storage.IndexBatchRequest{ op: 'composite', composite: chosen.bounds, reverse: chosen.reverse }
+	if chosen := backend.sql_index_scan(spec, request) {
+		req := chosen.batch
 		cursor := if backend.read_only {
-			session := backend.db.begin_session(storage.SessionOptions.for_commit(backend.read_session.branch_name, backend.read_head))!
+			// Reuse the statement catalog and pin the reader to the same commit
+			// whose index readiness and coverage were checked above.
+			session := storage.DatabaseSession{ ...backend.read_session, commit_cid: backend.read_head }
 			reader := session.index_reader(mut backend.db, spec.name(), chosen.index.name)!
 			reader.batch_cursor(req)!
 		} else {
 			backend.tx.index_batch_cursor(spec.name(), chosen.index.name, req)!
 		}
-		return &CompositeRowScan{ cursor: cursor, size: if request.batch_hint > 0 && request.batch_hint < 64 { request.batch_hint } else { 64 } }
+		return &BatchedIndexScan{ cursor: cursor, size: if request.batch_hint > 0 && request.batch_hint < 64 { request.batch_hint } else { 64 } }
 	}
 	if request.order.len > 0 {
 		return error('ordered index scan no longer available')
-	}
-	if filter := request.equality {
-		for index, column in table.columns {
-			if column.name.sub_entity_name != filter.column {
-				continue
-			}
-			source := spec.table.columns[index]
-			if source.typ == .i64_ {
-				for index_def in spec.indexes {
-					if index_def.column != source.name || index_def.is_composite() || index_def.is_json_path()
-						|| index_def.is_field_selector() || index_def.is_fts() || index_def.is_embedding() {
-						continue
-					}
-					value := storage.ColumnValue(filter.value.int_value())
-					if backend.read_only {
-						if !backend.read_session.equality_index_ready(mut backend.db, spec, index_def)! {
-							continue
-						}
-						mut reader := backend.read_session.index_reader(mut backend.db, spec.name(), index_def.name)!
-						return reader.equality_cursor(value, request.limit)!
-					}
-					if backend.local == none && backend.tx.equality_index_ready(mut backend.db, spec, index_def)! {
-						return backend.tx.equality_index_cursor(spec.name(), index_def.name, value, request.limit)!
-					}
-				}
-			}
-			break
-		}
 	}
 	// A table scan can only apply the hint before SQL filtering if there is no predicate.
 	limit := if request.equality == none { request.limit } else { 0 }
@@ -128,10 +102,10 @@ fn (mut backend PollyBackend) describe_scan(table vsql.Table, request vsql.ScanR
 			return 'MARKDOWN INDEX ${index.name}'
 		}
 	}
-	if request.equalities.len > 0 {
+	if request.equalities.len > 0 || request.ranges.len > 0 {
 		spec := backend.spec(table)!
-		if chosen := backend.composite_sql_index(spec, request) {
-			return 'COMPOSITE INDEX ${chosen.index.name}'
+		if chosen := backend.sql_index_scan(spec, request) {
+			return chosen.note
 		}
 	}
 	return ''
@@ -165,6 +139,27 @@ fn (mut backend PollyBackend) markdown_index(spec storage.TypedTableSpec, select
 		}
 	}
 	return none
+}
+
+struct BatchedIndexScan {
+mut:
+	cursor storage.IndexBatchCursor
+	size   int
+	rows   []storage.TypedSchemaRow
+	pos    int
+}
+
+fn (mut scan BatchedIndexScan) next_row() !(storage.TypedSchemaRow, bool) {
+	if scan.pos == scan.rows.len {
+		scan.rows = scan.cursor.next_batch(scan.size)!
+		if scan.rows.len == 0 { return storage.TypedSchemaRow{}, false }
+		scan.pos = 0
+		// Grow only if residual predicates or OFFSET require more candidates.
+		if scan.size < 64 { scan.size = if scan.size > 32 { 64 } else { scan.size * 2 } }
+	}
+	row := scan.rows[scan.pos]
+	scan.pos++
+	return row, true
 }
 
 struct SelectorRowScan {

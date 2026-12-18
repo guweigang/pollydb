@@ -35,39 +35,13 @@ fn (mut backend PollyBackend) composite_sql_index(spec storage.TypedTableSpec, r
 		rank := bounds.equalities * 2 + int(bounds.ranged)
 		if rank <= score { continue }
 		reverse := composite_order(spec, labels, index, bounds, request) or { continue }
-		ready := if backend.read_only {
-			backend.db.sql_equality_index_at_commit(spec, index, backend.read_head) or { false }
-		} else {
-			backend.tx.equality_index_ready(mut backend.db, spec, index) or { false }
-		}
-		if ready {
+		if backend.sql_index_ready(spec, index) {
 			best = CompositeSqlLookup{index, bounds, reverse}
 			score = rank
 		}
 	}
 	if score == 0 { return none }
 	return best
-}
-
-struct CompositeRowScan {
-mut:
-	cursor storage.IndexBatchCursor
-	size   int
-	rows   []storage.TypedSchemaRow
-	pos    int
-}
-
-fn (mut scan CompositeRowScan) next_row() !(storage.TypedSchemaRow, bool) {
-	if scan.pos == scan.rows.len {
-		scan.rows = scan.cursor.next_batch(scan.size)!
-		if scan.rows.len == 0 { return storage.TypedSchemaRow{}, false }
-		scan.pos = 0
-		// Grow only if residual predicates or OFFSET require more candidates.
-		if scan.size < 64 { scan.size = if scan.size > 32 { 64 } else { scan.size * 2 } }
-	}
-	row := scan.rows[scan.pos]
-	scan.pos++
-	return row, true
 }
 
 // Equality keys are constant. Remaining sort keys must follow the physical
@@ -91,13 +65,4 @@ fn composite_order(spec storage.TypedTableSpec, labels []string, index storage.S
 		pos++
 	}
 	return reverse
-}
-
-fn (mut backend PollyBackend) describe_ordered_scan(table vsql.Table, request vsql.ScanRequest) !string {
-	spec := backend.spec(table)!
-	if chosen := backend.composite_sql_index(spec, request) {
-		direction := if chosen.reverse { 'DESC' } else { 'ASC' }
-		return 'COMPOSITE INDEX ${chosen.index.name} ORDERED ${direction}'
-	}
-	return ''
 }

@@ -22,9 +22,11 @@ fn (spec SortSpecification) nulls_first() bool {
 }
 
 fn (mut plan Plan) try_ordered_scan(order []SortSpecification) !bool {
-	if plan.operations.len != 2 || plan.operations[1] !is WhereOperation { return false }
+	if plan.operations.len != 1 && (plan.operations.len != 2 || plan.operations[1] !is WhereOperation) {
+		return false
+	}
 	source := plan.backend_source() or { return false }
-	if source.equalities.len == 0 || source.selector != none { return false }
+	if source.selector != none { return false }
 	mut keys := []ScanOrder{}
 	for spec in order {
 		primary := scan_value_primary(spec.key_expr()) or { return false }

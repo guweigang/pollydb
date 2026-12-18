@@ -250,7 +250,7 @@ fn create_select_plan_without_join(condition ?BooleanValueExpression, from_claus
 							...scan_comparisons(condition, table, params, conn)
 							selector: scan_markdown_selector(condition, table, params, mut conn)
 						}
-						if request.selector != none || request.equalities.len > 0 {
+						if request.selector != none || request.equalities.len > 0 || request.ranges.len > 0 {
 							scan_note = backend.describe_scan(table, request)!
 						}
 					}

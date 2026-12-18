@@ -323,3 +323,52 @@ fn test_composite_ordered_scan_and_sort_fallback() ! {
 	assert (rows.next() or { panic('missing staged row') }).get_int('ID')! == 1
 	sql.query('ROLLBACK')!
 }
+
+fn test_sql_integer_range_and_ordered_scan() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-scalar-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut sql := create_database(root, CreateOptions{})!
+	defer { sql.close() }
+	sql.query_script('
+		CREATE TABLE parts (id BIGINT PRIMARY KEY, score BIGINT, flag BIGINT);
+		INSERT INTO parts VALUES (1,8,1),(2,4,1),(3,6,0),(4,6,1),(5,NULL,0),(6,10,0);
+		CREATE INDEX by_score ON parts(score);
+	')!
+	base := 'SELECT id, score AS n FROM parts '
+	for clause, expected in {
+		'ORDER BY score ASC NULLS FIRST FETCH FIRST 2 ROWS ONLY': [5,2]
+		'ORDER BY n DESC NULLS LAST FETCH FIRST 2 ROWS ONLY': [6,1]
+		'WHERE score>=4 AND 8>score ORDER BY score ASC NULLS LAST': [2,3,4]
+		'WHERE 4<score AND score<=8 ORDER BY 2 DESC NULLS FIRST': [1,4,3]
+		'WHERE score<8 AND score<6 ORDER BY n': [2]
+		'WHERE score>6 AND score<=6 ORDER BY score': []int{}
+		'WHERE score>2 AND score>=8 ORDER BY score': [1,6]
+		'WHERE score>=4 AND flag=1 ORDER BY score DESC NULLS LAST OFFSET 1 ROW FETCH FIRST 1 ROW ONLY': [4]
+	} {
+		kind := if clause.starts_with('WHERE') { 'RANGE' } else { 'FULL' }
+		assert explain_has(mut sql, base + clause, kind + ' INDEX BY_SCORE ORDERED')!, clause
+		assert !explain_has(mut sql, base + clause, 'ORDER BY')!, clause
+		mut rows := sql.query(base + clause)!
+		mut ids := []int{}
+		for row in rows { ids << row.get_int('ID')! }
+		assert ids == expected, clause
+	}
+	for clause in ['ORDER BY score NULLS LAST', 'ORDER BY score DESC NULLS FIRST', 'WHERE score>0 ORDER BY score,id'] {
+		assert explain_has(mut sql, base + clause, 'ORDER BY')!, clause
+	}
+	assert explain_has(mut sql, base + 'WHERE score=6', 'EQUALITY INDEX BY_SCORE')!
+	assert explain_has(mut sql, base + 'WHERE score>6', 'RANGE INDEX BY_SCORE')!
+	for op, edge in {'>':i64(max_i64),'<':i64(min_i64)} {
+		mut stmt := sql.prepare(base + 'WHERE score ' + op + ' :edge')!
+		mut rows := stmt.query({'edge':vsql.new_bigint_value(edge)})!
+		assert rows.next() == none
+	}
+	sql.query_script('BEGIN; UPDATE parts SET score=12 WHERE id=2; DELETE FROM parts WHERE id=6;')!
+	mut rows := sql.query(base + 'WHERE score>8 ORDER BY score DESC')!
+	assert (rows.next() or { panic('missing staged row') }).get_int('ID')! == 2
+	assert rows.next() == none
+	sql.query('ROLLBACK')!
+	rows = sql.query(base + 'WHERE score>8 ORDER BY score DESC')!
+	assert (rows.next() or { panic('missing restored row') }).get_int('ID')! == 6
+	assert rows.next() == none
+}

@@ -20,10 +20,10 @@ fn (mut probe BatchProbe) open_scan(table vsql.Table, request vsql.ScanRequest) 
 	probe.first = 0
 	spec := probe.PollyBackend.spec(table)!
 	mut rows := probe.PollyBackend.open_row_scan(table, spec, request)!
-	if mut rows is CompositeRowScan {
+	if mut rows is BatchedIndexScan {
 		return &BatchProbeCursor{ probe: probe, scan: rows, table: table, spec: spec }
 	}
-	return error('expected composite index cursor')
+	return error('expected batched index cursor')
 }
 
 struct BatchProbeCursor {
@@ -31,7 +31,7 @@ struct BatchProbeCursor {
 	spec  storage.TypedTableSpec
 mut:
 	probe &BatchProbe
-	scan  CompositeRowScan
+	scan  BatchedIndexScan
 }
 
 fn (mut cursor BatchProbeCursor) next() !(vsql.BackendRow, bool) {
@@ -132,4 +132,35 @@ fn test_prepared_composite_bounds_are_rebound_for_each_execution() ! {
 		cursor.close()
 	}
 	sql.query('ROLLBACK')!
+}
+
+fn test_single_column_range_batch_stops_at_both_endpoints() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-scalar-batch-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut setup := create_database(root, CreateOptions{})!
+	setup.query('CREATE TABLE scores (id BIGINT PRIMARY KEY, score BIGINT)')!
+	mut values := []string{}
+	for id in 0 .. 160 {
+		values << '(${id},${id / 2})'
+	}
+	setup.query('INSERT INTO scores VALUES ' + values.join(','))!
+	setup.query('CREATE INDEX by_score ON scores(score)')!
+	setup.close()
+	mut probe := &BatchProbe{ PollyBackend: open_repository_backend(root, 'main', 'main', '', false)! }
+	mut sql := vsql.open_backend('POLLYDB', probe)!
+	defer { sql.close() }
+	probe.PollyBackend.connection = sql
+	mut stmt := sql.prepare('SELECT score FROM scores WHERE :lo<score AND score<=:hi ORDER BY score DESC FETCH FIRST 8 ROWS ONLY')!
+	for hi in [43, 41, 40, 39] {
+		mut rows := stmt.query({'lo': vsql.new_bigint_value(40), 'hi': vsql.new_integer_value(hi)})!
+		mut scores := []int{}
+		for row in rows { scores << row.get_int('SCORE')! }
+		expected := if hi == 43 { [43,43,42,42,41,41] } else if hi == 41 { [41,41] } else { []int{} }
+		assert scores == expected
+		assert probe.first == expected.len
+		assert probe.hint == 8
+	}
+	mut page := sql.query('SELECT score FROM scores ORDER BY score DESC NULLS LAST FETCH FIRST 1 ROW ONLY')!
+	assert (page.next() or { panic('missing maximum') }).get_int('SCORE')! == 79
+	assert probe.first == 1
 }
