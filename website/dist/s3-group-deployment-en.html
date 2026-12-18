@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deploy pollyd groups on S3 | PollyDB</title>
+  <meta name="description" content="Deploy two pollyd groups with independent S3 repositories and one-way sync over Polly-Link.">
+  <link rel="canonical" href="https://pollydb.com/s3-group-deployment-en.html">
+  <link rel="alternate" hreflang="zh-CN" href="https://pollydb.com/s3-group-deployment.html">
+  <link rel="alternate" hreflang="en" href="https://pollydb.com/s3-group-deployment-en.html">
+  <link rel="icon" href="assets/favicon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header dark">
+    <div class="shell header-inner">
+      <a class="brand" href="en.html"><img src="assets/pollydb-mark.png" width="42" height="42" alt="">PollyDB</a>
+      <nav aria-label="Main navigation"><a href="en.html#s3-group-sync">Deployment architectures</a></nav>
+      <div class="header-actions"><a class="language-link" href="s3-group-deployment.html" hreflang="zh-CN" lang="zh-CN">中文</a></div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="dark guide-hero">
+      <div class="shell">
+        <p class="eyebrow">POLLYTREE ON S3</p>
+        <h1>Deploy pollyd groups on S3</h1>
+        <p>Deploy two independent S3 repositories. The pollyd endpoints sync over Polly-Link, with each group using its own S3 repository.</p>
+      </div>
+    </div>
+    <div class="shell guide-layout">
+      <nav class="guide-nav" aria-label="On this page"><a href="#requirements">Prerequisites</a><a href="#mounts">Configure both pollyd groups</a><a href="#bootstrap">Seed and start the groups</a><a href="#sync">Cross-group sync</a></nav>
+      <div class="guide-content">
+        <section class="guide-step" id="requirements" aria-labelledby="requirements-title"><h2 id="requirements-title">Prerequisites</h2><p>The minimum supported version is <strong>PollyDB v0.0.4</strong>. Use v0.0.4 or later for <code>pollyd</code> in both groups and for <code>polly</code> on the machine that starts the sync. This guide uses Polly-Link route version 2. <a class="text-link" href="en.html#download">Download prebuilt binaries</a>.</p><p>Prepare two S3 prefixes or storage instances. Give each group its own S3 credentials. Start one node per group, then add nodes using its group configuration. Cross-group fast-forward currently applies to repositories without SQL sequences.</p></section>
+<section class="guide-step" id="mounts" aria-labelledby="mounts-title"><h2 id="mounts-title">Configure both pollyd groups</h2><p>Save each group’s configuration as <code>/etc/pollyd/pollyd.toml</code> on its nodes. Replace the example bucket and region, and use the same values in the sync route below. Each node needs writable local Meta and cache directories.</p><div class="guide-pair"><div class="codebox"><div class="code-head"><span>Group A · /etc/pollyd/pollyd.toml</span><button type="button" data-copy>Copy</button></div><pre><code>pg_port = 5432
+http_addr = &quot;127.0.0.1:19191&quot;
+
+[s3]
+uri = &quot;s3://polly-prod/group-a&quot;
+region = &quot;ap-southeast-1&quot;
+databases = [&quot;orders&quot;]
+cache_dir = &quot;/var/cache/pollyd/s3&quot;</code></pre></div><div class="codebox"><div class="code-head"><span>Group B · /etc/pollyd/pollyd.toml</span><button type="button" data-copy>Copy</button></div><pre><code>pg_port = 5432
+http_addr = &quot;127.0.0.1:19191&quot;
+
+[s3]
+uri = &quot;s3://polly-prod/group-b&quot;
+region = &quot;ap-southeast-1&quot;
+databases = [&quot;orders&quot;]
+cache_dir = &quot;/var/cache/pollyd/s3&quot;</code></pre></div></div><p>Provide the import and server processes on each node with read and write credentials for that group’s prefix. They read <code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, and <code>AWS_SESSION_TOKEN</code> for temporary credentials.</p></section>
+<section class="guide-step" id="bootstrap" aria-labelledby="bootstrap-title"><h2 id="bootstrap-title">Seed and start the groups</h2><p>Create the demo seed repository once on an import machine. It needs write access to <code>/srv/polly</code>. If you already have a local repository, you can use a snapshot taken after pausing writes.</p><div class="codebox"><div class="code-head"><span>Create the common seed snapshot</span><button type="button" data-copy>Copy</button></div><pre><code>seed_dir=/srv/polly/orders
+polly init &quot;$seed_dir&quot;
+polly sql &quot;$seed_dir&quot; \
+  &quot;CREATE TABLE sync_probe (id BIGINT PRIMARY KEY, note VARCHAR(128));&quot;</code></pre></div><p>Make the same seed directory available to both groups’ import machines. Run the import once per group with its own TOML and credentials. Both <code>main</code> branches start at the same commit.</p><div class="codebox"><div class="code-head"><span>Import once for each group</span><button type="button" data-copy>Copy</button></div><pre><code>pollyd s3-import --config /etc/pollyd/pollyd.toml \
+  --database orders --from /srv/polly/orders</code></pre></div><p>Start <code>pollyd</code> on each node. For a new Meta directory, bootstrap the administrator from a password file. For subsequent restarts, keep that Meta directory and run the start command. Run the PostgreSQL examples on the node itself.</p><div class="codebox"><div class="code-head"><span>On each node · bootstrap and start</span><button type="button" data-copy>Copy</button></div><pre><code>export POLLYTREE_META_DIR=/var/lib/pollyd/meta
+pollyd auth-bootstrap admin &lt; /run/secrets/pollyd-admin-password
+pollyd --config /etc/pollyd/pollyd.toml</code></pre></div></section>
+<section class="guide-step" id="sync" aria-labelledby="sync-title"><h2 id="sync-title">Cross-group sync</h2><p>After starting both groups, choose one <code>pollyd</code> per group for sync. Set up HTTPS Polly-Link URLs for the two nodes, and issue bearer tokens for accounts with admin access to <code>orders</code>. <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/authorization.md">See how to issue a token</a>. Save the following route on both sync nodes and the operations host as <code>/etc/polly/polly-sync.toml</code>.</p><div class="codebox"><div class="code-head"><span>/etc/polly/polly-sync.toml</span><button type="button" data-copy>Copy</button></div><pre><code>version = 2
+
+[repositories.group_a]
+url = "https://polly-a.example.com"
+database = "orders"
+token_env = "POLLY_A_TOKEN"
+
+[repositories.group_b]
+url = "https://polly-b.example.com"
+database = "orders"
+token_env = "POLLY_B_TOKEN"
+
+[routes.orders_main]
+source = "group_a"
+source_branch = "main"
+target = "group_b"
+target_branch = "main"
+allow_create_target_branch = false</code></pre></div><p>Add these settings under <code>[s3]</code> on each sync node and restart it. Set <code>POLLY_B_TOKEN</code> on A to B’s Polly-Link token, and <code>POLLY_A_TOKEN</code> on B to A’s token. Each endpoint continues to use its own S3 credentials.</p><div class="guide-pair"><div class="codebox"><div class="code-head"><span>Group A</span><button type="button" data-copy>Copy</button></div><pre><code>peer_config = "/etc/polly/polly-sync.toml"
+peer_name = "group_a"</code></pre></div><div class="codebox"><div class="code-head"><span>Group B</span><button type="button" data-copy>Copy</button></div><pre><code>peer_config = "/etc/polly/polly-sync.toml"
+peer_name = "group_b"</code></pre></div></div><p>Commit a data change on A’s <code>orders/main</code>. Provide <code>POLLY_A_TOKEN</code> on the operations host for PUSH, or <code>POLLY_B_TOKEN</code> for PULL. A notifies B for PUSH, while PULL starts directly at B. Both transfer data from A to B.</p><div class="guide-pair"><div class="codebox"><div class="code-head"><span>PUSH</span><button type="button" data-copy>Copy</button></div><pre><code>polly sync push --config /etc/polly/polly-sync.toml --route orders_main</code></pre></div><div class="codebox"><div class="code-head"><span>PULL</span><button type="button" data-copy>Copy</button></div><pre><code>polly sync pull --config /etc/polly/polly-sync.toml --route orders_main</code></pre></div></div><p>A successful sync returns <code>applied</code>. Open a new transaction in group B to check the data, and compare the <code>main</code> commit IDs in both groups. Repeating the same sync returns <code>up_to_date</code>. Divergence returns <code>40001</code> and preserves B’s commits.</p></section>
+      </div>
+    </div>
+  </main>
+  <footer class="dark"><div class="shell footer-inner"><a class="text-link" href="en.html#s3-group-sync">Deployment architectures</a><a class="text-link" href="https://www.bullsoft.org">BullSoft</a></div></footer>
+  <div class="sr-only" id="copy-message" role="status" aria-live="polite"></div>
+</body>
+</html>

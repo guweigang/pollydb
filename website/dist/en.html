@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b211e">
+  <meta name="description" content="PollyDB is a versioned database you can use with PostgreSQL clients. Branch data, query historical snapshots, and search JSON, Markdown, and vectors.">
+  <meta property="og:title" content="PollyDB · Branch your data">
+  <meta property="og:description" content="PostgreSQL clients, versioned PollyTree storage, and structural, full-text, and semantic search.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://pollydb.com/en">
+  <link rel="canonical" href="https://pollydb.com/en">
+  <link rel="alternate" hreflang="zh-CN" href="https://pollydb.com/">
+  <link rel="alternate" hreflang="en" href="https://pollydb.com/en">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+  <title>PollyDB · Versioned Database</title>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header dark" id="top">
+    <div class="shell header-inner">
+      <a class="brand" href="#top" aria-label="PollyDB home"><img src="assets/pollydb-mark.png" width="42" height="42" alt="">PollyDB</a>
+      <nav aria-label="Main navigation">
+        <a href="#pollytree">PollyTree</a>
+        <a href="#query">Query</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#docs">Docs</a>
+      </nav>
+      <div class="header-actions">
+        <a class="language-link" href="index.html" hreflang="zh-CN" lang="zh-CN">中文</a>
+        <a class="button button-small button-outline" href="https://github.com/guweigang/pollydb">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="dark hero-section" aria-labelledby="hero-title">
+      <div class="shell hero">
+        <div class="hero-copy">
+          <p class="eyebrow">VERSIONED DATABASE</p>
+          <h1 id="hero-title">Branch<br><em>your data.</em></h1>
+          <p class="hero-lede">Connect with a PostgreSQL client. Use SQL to create branches, review row-level changes, and query historical snapshots. Keep structured records and their original Markdown in the same versioned repository.</p>
+          <div class="actions">
+            <a class="button button-primary" href="#quickstart">Connect to PollyDB</a>
+            <a class="button button-outline" href="#pollytree">Explore branching</a>
+          </div>
+        </div>
+
+        <figure class="hero-figure">
+          <div class="hero-console">
+            <div class="console-head"><span class="prompt-icon" aria-hidden="true">&gt;_</span><strong>psql</strong><span class="console-context">handbook</span></div>
+            <div class="hero-graph" aria-hidden="true">
+              <span class="graph-branch graph-main-label">main</span>
+              <span class="graph-branch graph-review-label">review</span>
+              <div class="graph-line graph-main"></div><div class="graph-line graph-review"></div><div class="graph-curve"></div>
+              <i class="graph-point graph-base"></i><i class="graph-point graph-fork"></i><i class="graph-point graph-head"></i><i class="graph-point graph-draft"></i>
+            </div>
+            <pre class="hero-sql"><code><span class="syntax">CREATE BRANCH</span> review <span class="syntax">FROM</span> main;
+<span class="syntax">SWITCH BRANCH</span> review;
+<span class="syntax">UPDATE</span> releases <span class="syntax">SET</span> status = <span class="literal">'in review'</span>
+<span class="syntax">WHERE</span> id = 1;</code></pre>
+            <div class="console-result"><span>review <strong>in review</strong></span><span>main <strong>published</strong></span></div>
+          </div>
+          <figcaption>The same primary key returns a different value on each branch.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="shell section branch-section" id="pollytree" aria-labelledby="branch-title">
+      <div class="section-heading section-split">
+        <div><p class="eyebrow">POLLYTREE</p><h2 id="branch-title">Review data changes<br>before merging.</h2></div>
+        <p>PollyTree is the versioned storage engine in PollyDB. A branch starts from an existing commit. Its prolly tree shares unchanged nodes across snapshots. Queries can pin a historical commit, and writes advance the branch head only when they commit.</p>
+      </div>
+      <div class="branch-workbench" data-tabset>
+        <div class="branch-sidebar">
+          <p class="workbench-label">Repository <code>handbook</code></p>
+          <div class="workbench-tabs" role="tablist" aria-label="Branch example">
+            <button id="branch-main-tab" type="button" role="tab" aria-selected="true" aria-controls="branch-main"><span class="branch-dot"></span><span><strong>main</strong><small>Published</small></span></button>
+            <button id="branch-review-tab" type="button" role="tab" aria-selected="false" aria-controls="branch-review" tabindex="-1"><span class="branch-dot review-dot"></span><span><strong>review</strong><small>Under review</small></span></button>
+            <button id="branch-diff-tab" type="button" role="tab" aria-selected="false" aria-controls="branch-diff" tabindex="-1"><span class="merge-symbol" aria-hidden="true">±</span><span><strong>Merge preview</strong><small>Check changes</small></span></button>
+          </div>
+        </div>
+        <div class="branch-panels">
+          <section class="branch-panel" id="branch-main" role="tabpanel" aria-labelledby="branch-main-tab" tabindex="0">
+            <div class="panel-heading"><p class="eyebrow">MAIN SNAPSHOT</p><h3>Main still serves the published version.</h3></div>
+            <pre class="inline-code"><code>SELECT id, status FROM releases WHERE id = 1;</code></pre>
+            <table class="result-table"><caption class="sr-only">Query result on main</caption><thead><tr><th scope="col">id</th><th scope="col">status</th></tr></thead><tbody><tr><td>1</td><td><span class="cell-token">published</span></td></tr></tbody></table>
+            <p>The update remains on the review branch, so readers on main still see the published row.</p>
+          </section>
+          <section class="branch-panel" id="branch-review" role="tabpanel" aria-labelledby="branch-review-tab" tabindex="0" hidden>
+            <div class="panel-heading"><p class="eyebrow">REVIEW SNAPSHOT</p><h3>Switch to review and read the change.</h3></div>
+            <pre class="inline-code"><code>SWITCH BRANCH review;
+SELECT id, status FROM releases WHERE id = 1;</code></pre>
+            <table class="result-table"><caption class="sr-only">Query result on review</caption><thead><tr><th scope="col">id</th><th scope="col">status</th></tr></thead><tbody><tr><td>1</td><td><span class="cell-token draft-token">in review</span></td></tr></tbody></table>
+            <p>The switch applies to the current connection. Subsequent reads and writes use <code>review</code>.</p>
+          </section>
+          <section class="branch-panel" id="branch-diff" role="tabpanel" aria-labelledby="branch-diff-tab" tabindex="0" hidden>
+            <div class="panel-heading"><p class="eyebrow">MERGE PREVIEW</p><h3>See what the merge would change.</h3></div>
+            <pre class="inline-code"><code>SELECT conflict_count, changed_keys
+FROM POLLY_MERGE_PREVIEW('main', 'review');</code></pre>
+            <table class="result-table"><caption class="sr-only">Merge preview result</caption><thead><tr><th scope="col">conflict_count</th><th scope="col">changed_keys</th></tr></thead><tbody><tr><td>0</td><td>1</td></tr></tbody></table>
+            <p>This merge would change one row key. When merging, check the expected source and target branch heads.</p>
+          </section>
+        </div>
+      </div>
+      <div class="branch-notes">
+        <article><h3>Read a historical snapshot</h3><p>Use <code>AS OF COMMIT</code> to query historical rows and <code>POLLY_DIFF</code> to see inserts, updates, and deletes between commits.</p></article>
+        <article><h3>Manage history in SQL</h3><p>Create a branch from another branch, a commit, or a tag. Preview conflicts, merge branches, and revert commits in SQL.</p></article>
+        <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/sql.md#pollytree-branches-in-sql">Branch SQL reference</a>
+      </div>
+    </section>
+
+    <section class="query-section section" id="query" aria-labelledby="query-title">
+      <div class="shell">
+        <div class="section-heading section-split">
+          <div><p class="eyebrow">TYPES &amp; RETRIEVAL</p><h2 id="query-title">Query inside documents.</h2></div>
+          <p>Keep JSON and original Markdown in typed tables. Query an object path, a document structure, keywords, or meaning, then connect matches back to the source row.</p>
+        </div>
+        <div class="query-layout" data-tabset>
+          <div class="query-aside">
+            <div class="query-tabs" role="tablist" aria-label="Query examples">
+              <button type="button" id="json-tab" role="tab" aria-selected="true" aria-controls="json-query"><strong>JSON paths</strong><span>Scalar fields inside objects</span></button>
+              <button type="button" id="md-tab" role="tab" aria-selected="false" aria-controls="md-query" tabindex="-1"><strong>Markdown structure</strong><span>Headings, links, and code blocks</span></button>
+              <button type="button" id="fts-tab" role="tab" aria-selected="false" aria-controls="fts-query" tabindex="-1"><strong>Full-text search</strong><span>SQLite FTS5</span></button>
+              <button type="button" id="vector-tab" role="tab" aria-selected="false" aria-controls="vector-query" tabindex="-1"><strong>Vector and hybrid search</strong><span>Optional USearch index</span></button>
+            </div>
+          </div>
+          <div class="query-content">
+            <section id="json-query" role="tabpanel" aria-labelledby="json-tab" tabindex="0">
+              <p class="eyebrow">NATIVE JSON</p><h3>Index a nested field</h3>
+              <p>Declare the scalar type of an object path such as <code>meta.kind.code</code>. Look up a leaf value and return the row containing it.</p>
+              <div class="codebox"><div class="code-head"><span>Polly CLI · Run from a PollyTree repository</span><button type="button" data-copy>Copy</button></div>
+                <pre><code>polly register-table items id \
+  'id:string,meta:json' 'kind_idx:meta.kind.code:string'
+
+polly put-row items 001 \
+  'id=001,meta={"kind":{"code":"alpha"}}'
+
+polly query index items kind_idx alpha</code></pre></div>
+              <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/tutorial.md#json-path-index">JSON object path indexes</a>
+            </section>
+            <section id="md-query" role="tabpanel" aria-labelledby="md-tab" tabindex="0" hidden>
+              <p class="eyebrow">NATIVE MARKDOWN</p><h3>Filter by document structure</h3>
+              <p>Native Markdown fields preserve document structure. Selectors can extract level-two headings, link hosts, code block languages, or node counts. Index the selectors you query frequently.</p>
+              <div class="codebox"><div class="code-head"><span>SQL · <code>body</code> is a native Markdown column</span><button type="button" data-copy>Copy</button></div>
+                <pre><code>SELECT id, markdown_selector(body, 'heading_text:2') AS heading
+FROM notes
+WHERE markdown_selector(body, 'heading_text:2') LIKE 'Road%';</code></pre></div>
+              <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/sql.md#markdown-and-search">Markdown selectors in SQL</a>
+            </section>
+            <section id="fts-query" role="tabpanel" aria-labelledby="fts-tab" tabindex="0" hidden>
+              <p class="eyebrow">FULL-TEXT SEARCH</p><h3>Join keyword hits back to source rows</h3>
+              <p>Declare a full-text index over long text or Markdown. Queries can return scores and matching snippets, which you can join back to the table by primary key. For Markdown, choose visible text or include code in the index.</p>
+              <div class="codebox"><div class="code-head"><span>SQL · Requires a <code>body_fts</code> index</span><button type="button" data-copy>Copy</button></div>
+                <pre><code>SELECT docs.id, search.score, search.snippet
+FROM POLLY_FTS('docs', 'body_fts', 'roadmap release', 20) AS search
+JOIN docs ON docs.id = search.key_id;</code></pre></div>
+              <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/general_fts_usage.md">Full-text indexes and queries</a>
+            </section>
+            <section id="vector-query" role="tabpanel" aria-labelledby="vector-tab" tabindex="0" hidden>
+              <p class="eyebrow">VECTORS &amp; USEARCH</p><h3>Trace semantic hits to source anchors</h3>
+              <p>Generate embedding targets from Markdown paragraphs, code blocks, or sections. Store vectors with their source anchors. The native workflow can build a rebuildable nearest-neighbor index with USearch. SQL supports vector and hybrid queries over committed snapshots.</p>
+              <div class="codebox"><div class="code-head"><span>SQL · Requires stored vectors of the same dimension</span><button type="button" data-copy>Copy</button></div>
+                <pre><code>SELECT target_id, anchor, score
+FROM POLLY_VECTOR('docs', 'body', '[0.2,0.8]', 20);
+
+SELECT key_id, score, snippet
+FROM POLLY_HYBRID('docs', 'body_fts', 'roadmap release',
+                  '[0.2,0.8]', 20);</code></pre></div>
+              <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/local_embedding_loop.md">Embedding targets and USearch</a>
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell section" id="deploy" aria-labelledby="deploy-title">
+      <div class="section-heading section-split">
+        <div><p class="eyebrow">STORAGE &amp; DEPLOYMENT</p><h2 id="deploy-title">Three engines. One server.</h2></div>
+        <p>Choose a storage engine when you create a database on <code>pollyd</code>. One server can host all three engines. You can also open them locally from the CLI.</p>
+      </div>
+      <div class="engine-grid">
+        <article class="engine-card engine-focus"><span class="engine-glyph" aria-hidden="true">⑂</span><h3><code>pollytree</code></h3><p>The default engine. A durable repository with branches, commit history, and content-addressed nodes. Back it with a local directory or AWS S3.</p><pre><code>CREATE DATABASE handbook
+  ENGINE pollytree;</code></pre></article>
+        <article class="engine-card"><span class="engine-glyph" aria-hidden="true">▤</span><h3><code>file</code></h3><p>Store the database in one <code>.pollydb</code> file. Use it to archive data, distribute a portable dataset, or run SQL against a local file.</p><pre><code>CREATE DATABASE archive
+  ENGINE file;</code></pre></article>
+        <article class="engine-card"><span class="engine-glyph" aria-hidden="true">◫</span><h3><code>memory</code></h3><p>Use it for temporary working sets. Sessions connected to the same <code>pollyd</code> can share the database until the process exits.</p><pre><code>CREATE DATABASE scratch
+  ENGINE memory;</code></pre></article>
+      </div>
+
+    </section>
+
+    <section class="shell section architecture-section" id="architecture" aria-labelledby="architecture-title">
+      <div class="section-heading section-split">
+        <div><p class="eyebrow">CLUSTER TOPOLOGIES</p><h2 id="architecture-title">PollyDB deployment architectures</h2></div>
+        <p>Independent nodes can exchange branches with PollySync. A group of <code>pollyd</code> servers can share an S3 repository, and separate groups can sync a branch in one direction.</p>
+      </div>
+
+      <div class="topology-grid">
+        <article class="topology-card" id="pollysync-nodes">
+          <h3>PollySync across nodes</h3>
+          <p>Each node owns its PollyTree repository and branch heads. Start a branch push or pull over Polly-Link. The receiver uses content IDs (CIDs) to fetch missing nodes and commits.</p>
+          <figure class="topology-diagram topology-peers" aria-labelledby="peer-caption">
+            <div class="topology-flow" aria-hidden="true">
+              <div class="topology-box"><strong>Node A</strong><span>Repository A</span></div>
+              <span class="topology-arrow"></span>
+              <div class="topology-box"><strong>Node B</strong><span>Repository B</span></div>
+              <span class="topology-arrow"></span>
+              <div class="topology-box"><strong>Node C</strong><span>Repository C</span></div>
+            </div>
+            <figcaption id="peer-caption">Two branch syncs in this example, from A to B and from B to C.</figcaption>
+          </figure>
+          <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/tutorial.md#51-polly-link-and-sidecar-sync">Polly-Link sync examples</a>
+        </article>
+
+        <article class="topology-card" id="shared-s3">
+          <h3>One pollyd group, one S3 repository</h3>
+          <p>Each <code>pollyd</code> accepts SQL traffic and keeps a local cache. Servers use one <code>HEAD</code> to verify snapshots and coordinate commits. New transactions fetch objects missing from the cache by CID.</p>
+          <figure class="topology-diagram" aria-labelledby="shared-caption">
+            <div aria-hidden="true">
+              <div class="topology-nodes">
+                <div class="topology-box"><strong>pollyd 1</strong></div>
+                <div class="topology-box"><strong>pollyd 2</strong></div>
+                <div class="topology-box"><strong>pollyd N</strong></div>
+              </div>
+              <div class="topology-wires"><i></i><i></i><i></i></div>
+              <div class="topology-box topology-store"><strong>S3 repository</strong><span>Shared HEAD · CID objects</span></div>
+            </div>
+            <figcaption id="shared-caption">All servers in the group share one repository and commit history.</figcaption>
+          </figure>
+          <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/pollytree_s3.md">Shared S3 deployment guide</a>
+        </article>
+
+        <article class="topology-card topology-groups-card" id="s3-group-sync">
+          <div class="topology-group-copy">
+            <h3>Multiple pollyd groups on S3</h3>
+            <p>Each group of <code>pollyd</code> servers shares its own S3 repository and <code>HEAD</code>. The two endpoints exchange missing CIDs over Polly-Link. The target validates the fast-forward before publishing to its own repository.</p>
+            <p class="topology-proof">Cross-group Polly-Link sync is available starting with v0.0.4 and was verified with independent MinIO instances.</p>
+            <a class="text-link topology-guide-link" href="s3-group-deployment-en.html">Read the deployment and sync guide</a>
+          </div>
+          <figure class="topology-diagram topology-group-diagram" aria-labelledby="groups-caption">
+            <div class="topology-group-flow" aria-hidden="true">
+              <div class="topology-group">
+                <strong>Group A · Source</strong>
+                <div class="topology-nodes"><div class="topology-box">pollyd 1</div><div class="topology-box">pollyd N</div></div>
+                <div class="topology-wires"><i></i><i></i></div>
+                <div class="topology-box topology-store"><strong>S3 repository A</strong><span>Independent HEAD</span></div>
+              </div>
+              <div class="topology-transfer topology-peer-transfer"><strong>Polly-Link</strong><span class="topology-arrow"></span><span>Missing CIDs</span></div>
+              <div class="topology-group">
+                <strong>Group B · Target</strong>
+                <div class="topology-nodes"><div class="topology-box">pollyd 1</div><div class="topology-box">pollyd N</div></div>
+                <div class="topology-wires"><i></i><i></i></div>
+                <div class="topology-box topology-store"><strong>S3 repository B</strong><span>Independent HEAD</span></div>
+              </div>
+            </div>
+            <figcaption id="groups-caption">Group A pollyd syncs to group B pollyd. Each group accesses its own S3 repository.</figcaption>
+          </figure>
+        </article>
+      </div>
+    </section>
+
+    <section class="dark interfaces section" id="quickstart" aria-labelledby="start-title">
+      <div class="shell interfaces-grid">
+        <div class="interfaces-copy">
+          <p class="eyebrow">CONNECT TO POLLYDB</p>
+          <h2 id="start-title">Start with the clients<br>you already use.</h2>
+          <p><code>pollyd</code> accepts PostgreSQL client connections, supports prepared statements and transactions, and adds SQL for branches and history. GitHub-style HTTP routes also expose repository branches, commits, and refs. Enable the S3 API to read and write PollyTree objects with the AWS CLI.</p>
+          <div class="release-downloads" id="download" aria-labelledby="download-title">
+            <h3 id="download-title">Download PollyDB v0.0.4</h3>
+            <ul role="list">
+              <li><a class="text-link" href="https://github.com/guweigang/pollydb/releases/download/v0.0.4/pollydb-v0.0.4-linux-x86_64.tar.gz">Linux x86_64</a></li>
+              <li><a class="text-link" href="https://github.com/guweigang/pollydb/releases/download/v0.0.4/pollydb-v0.0.4-macos-arm64.tar.gz">macOS Apple silicon</a></li>
+              <li><a class="text-link" href="https://github.com/guweigang/pollydb/releases/download/v0.0.4/pollydb-v0.0.4-macos-x86_64.tar.gz">macOS Intel</a></li>
+              <li><a class="text-link" href="https://github.com/guweigang/pollydb/releases/download/v0.0.4/pollydb-v0.0.4-windows-x86_64.zip">Windows x86_64</a></li>
+            </ul>
+          </div>
+          <a class="button button-primary" href="https://github.com/guweigang/pollydb/releases/tag/v0.0.4">Read the release notes</a>
+          <a class="text-link" href="https://github.com/guweigang/pollydb#build-and-test">Build requirements</a>
+        </div>
+        <div class="interface-demo" data-tabset>
+          <div class="interface-tabs" role="tablist" aria-label="Connection examples">
+            <button type="button" id="pg-tab" role="tab" aria-selected="true" aria-controls="pg-example">psql</button>
+            <button type="button" id="http-tab" role="tab" aria-selected="false" aria-controls="http-example" tabindex="-1">Repository HTTP</button>
+            <button type="button" id="s3-tab" role="tab" aria-selected="false" aria-controls="s3-example" tabindex="-1">S3 API</button>
+          </div>
+          <section id="pg-example" role="tabpanel" aria-labelledby="pg-tab" tabindex="0">
+            <p>Run these commands from a fresh source checkout. The example uses a dedicated Meta directory and loopback-only access. Configure <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/authorization.md">PollyHub authentication</a> for deployments.</p>
+            <div class="codebox"><div class="code-head"><span>Terminal 1 · Start the server</span><button type="button" data-copy>Copy</button></div><pre><code>make polly pollyd
+export POLLYTREE_META_DIR="$PWD/.polly-preview-meta"
+build/polly init ./handbook main
+build/pollyd --trust-local --db handbook=pollytree:./handbook</code></pre></div>
+            <div class="codebox"><div class="code-head"><span>Terminal 2 · Connect and list branches</span><button type="button" data-copy>Copy</button></div><pre><code>psql 'host=127.0.0.1 port=5432 user=polly dbname=handbook sslmode=disable' \
+  -c 'SELECT branch_name, is_current FROM POLLY_BRANCHES();'</code></pre></div>
+          </section>
+          <section id="http-example" role="tabpanel" aria-labelledby="http-tab" tabindex="0" hidden>
+            <p>Once the server is running, use HTTP to read branches or look up a commit by ref. Repositories with access controls use PollyHub bearer tokens.</p>
+            <div class="codebox"><div class="code-head"><span>Terminal · Read branches and commits</span><button type="button" data-copy>Copy</button></div><pre><code>root=http://127.0.0.1:19191/repos/pollytree/handbook
+curl --fail --silent --show-error "$root/branches"
+curl --fail --silent --show-error "$root/commits/main"</code></pre></div>
+            <a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/sql.md#repository-rest-api">Repository REST API</a>
+          </section>
+          <section id="s3-example" role="tabpanel" aria-labelledby="s3-tab" tabindex="0" hidden>
+            <p>Follow the guide to start <code>pollyd</code> and expose the <code>objects</code> database as a bucket under <code>[s3_api]</code>. Use the server’s SigV4 credentials and region to connect to the <code>pollyd</code> S3 listener.</p>
+            <p>Set <code>POLLY_S3_API_SECRET</code> in the client shell to the secret configured on the server, then try uploading a local <code>report.csv</code>.</p>
+            <div class="codebox"><div class="code-head"><span>Terminal · List buckets, upload, and download</span><button type="button" data-copy>Copy</button></div><pre><code>export AWS_PROFILE=pollydb
+export AWS_ACCESS_KEY_ID=polly-objects
+export AWS_SECRET_ACCESS_KEY="$POLLY_S3_API_SECRET"
+export AWS_DEFAULT_REGION=us-east-1
+export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+aws configure set s3.addressing_style path --profile pollydb
+aws configure set s3.payload_signing_enabled true --profile pollydb
+
+endpoint=http://127.0.0.1:19192
+aws --endpoint-url "$endpoint" s3api list-buckets
+aws --endpoint-url "$endpoint" s3api put-object --bucket objects \
+  --key branches/main/report.csv --body ./report.csv --content-type text/csv
+aws --endpoint-url "$endpoint" s3api get-object --bucket objects \
+  --key branches/main/report.csv ./downloaded-report.csv</code></pre></div>
+            <a class="text-link" href="https://github.com/guweigang/pollydb/blob/v0.0.4/docs/pollytree_s3_api.md">S3 API setup and usage</a>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="docs-section section" id="docs" aria-labelledby="docs-title">
+      <div class="shell">
+        <div class="section-heading"><p class="eyebrow">DOCUMENTATION</p><h2 id="docs-title">Developer documentation</h2></div>
+        <div class="docs-grid">
+          <a href="https://github.com/guweigang/pollydb/blob/HEAD/docs/sql.md"><strong>SQL and PostgreSQL</strong><span>Connect clients, run transactions, and see which protocol features are supported.</span></a>
+          <a href="https://github.com/guweigang/pollydb/blob/HEAD/docs/typed_ddl_yaml.md"><strong>Typed YAML schema</strong><span>Define tables, JSON path indexes, and Markdown selectors.</span></a>
+          <a href="https://github.com/guweigang/pollydb/blob/HEAD/docs/pollytree_s3.md"><strong>Deploy PollyTree on AWS S3</strong><span>Import a repository, configure shared storage, and understand the commit model.</span></a>
+          <a href="https://github.com/guweigang/pollydb/blob/HEAD/docs/authorization.md"><strong>PollyHub access control</strong><span>Database grants, HTTP tokens, and branch protection.</span></a>
+          <a href="https://github.com/guweigang/pollydb/blob/HEAD/docs/storage_api.md"><strong>Storage and query API</strong><span>Embed PollyDB in V and inspect query and index behavior.</span></a>
+          <a href="https://github.com/guweigang/pollydb/blob/HEAD/docs/tutorial.md"><strong>Polly CLI tutorial</strong><span>Initialize a repository, build indexes, and work with version history.</span></a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer dark">
+    <div class="shell footer-inner">
+      <a class="brand" href="#top" aria-label="PollyDB home"><img src="assets/pollydb-mark.png" width="37" height="37" alt="">PollyDB</a>
+      <a class="text-link" href="https://www.bullsoft.org">BullSoft</a>
+      <a class="text-link" href="https://github.com/guweigang/pollydb">GitHub</a>
+    </div>
+  </footer>
+  <p class="sr-only" id="copy-message" role="status"></p>
+</body>
+</html>
