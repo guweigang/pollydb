@@ -17,14 +17,10 @@ fn ByteStorePrefixCursor.new(root_cid string, prefix []u8, limit int, mut node_s
 	}
 	path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), prefix, mut node_store)!
 	leaf := path[path.len - 1].layout
-	mut index := 0
-	for index < leaf.item_count && compare_key_bytes(leaf.key_view(index), prefix) < 0 {
-		index++
-	}
 	return ByteStorePrefixCursor{
 		prefix: prefix.clone()
 		path:   path
-		index:  index
+		index:  leaf.bound_index(prefix, false)
 		limit:  limit
 	}
 }

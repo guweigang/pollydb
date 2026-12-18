@@ -350,7 +350,6 @@ struct NodeLayout {
 
 struct ByteStorePathStep {
 	layout       NodeLayout
-	child_cids   [][]u8
 	selected_idx int
 }
 
@@ -614,38 +613,71 @@ fn (layout NodeLayout) subtree_count() !int {
 	return total
 }
 
-fn (layout NodeLayout) choose_child_index_for_key(key []u8) int {
-	if layout.item_count <= 0 {
+const linear_node_limit = 4
+
+// Return the first key >= target (or > target for a strict bound).
+// Tiny nodes avoid binary search overhead. Keys stay in the offset table.
+fn (layout NodeLayout) bound_index(target []u8, strict bool) int {
+	if target.len == 0 && !strict {
 		return 0
 	}
-	mut idx := 0
-	for i in 0 .. layout.item_count {
-		child_key := layout.key_view(i)
-		if compare_key_bytes(key, child_key) >= 0 {
-			idx = i
+	mut lo := 0
+	mut hi := layout.item_count
+	if hi <= linear_node_limit {
+		for lo < hi {
+			cmp := compare_key_bytes(layout.key_view(lo), target)
+			if cmp > 0 || (!strict && cmp == 0) {
+				break
+			}
+			lo++
+		}
+		return lo
+	}
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		cmp := compare_key_bytes(layout.key_view(mid), target)
+		if cmp < 0 || (strict && cmp == 0) {
+			lo = mid + 1
 		} else {
-			break
+			hi = mid
 		}
 	}
-	return idx
+	return lo
+}
+
+fn (layout NodeLayout) choose_child_index_for_key(key []u8) int {
+	idx := layout.bound_index(key, true)
+	return if idx > 0 { idx - 1 } else { 0 }
+}
+
+fn (layout NodeLayout) copy_item(idx int) KVPair {
+	return KVPair{
+		key:   layout.key_view(idx).clone()
+		value: layout.value_view(idx).clone()
+	}
 }
 
 fn (layout NodeLayout) find_leaf_item(key []u8) !KVPair {
 	if layout.kind != .leaf {
 		return error('node is not a leaf')
 	}
-	for idx in 0 .. layout.item_count {
-		item_key := layout.key_view(idx)
-		cmp := compare_key_bytes(item_key, key)
-		if cmp == 0 {
-			return KVPair{
-				key:   item_key.clone()
-				value: layout.value_view(idx).clone()
+	// A tiny linear probe can return the matching slice immediately.
+	if layout.item_count <= linear_node_limit {
+		for i in 0 .. layout.item_count {
+			candidate := layout.key_view(i)
+			cmp := compare_key_bytes(candidate, key)
+			if cmp == 0 {
+				return KVPair{ key: candidate.clone(), value: layout.value_view(i).clone() }
+			}
+			if cmp > 0 {
+				break
 			}
 		}
-		if cmp > 0 {
-			break
-		}
+		return error('key not found: ${key.bytestr()}')
+	}
+	idx := layout.bound_index(key, false)
+	if idx < layout.item_count && layout.key_view(idx) == key {
+		return layout.copy_item(idx)
 	}
 	return error('key not found: ${key.bytestr()}')
 }
@@ -654,14 +686,9 @@ fn (layout NodeLayout) lower_bound_leaf_item(key []u8) !KVPair {
 	if layout.kind != .leaf {
 		return error('node is not a leaf')
 	}
-	for idx in 0 .. layout.item_count {
-		item_key := layout.key_view(idx)
-		if compare_key_bytes(item_key, key) >= 0 {
-			return KVPair{
-				key:   item_key.clone()
-				value: layout.value_view(idx).clone()
-			}
-		}
+	idx := layout.bound_index(key, false)
+	if idx < layout.item_count {
+		return layout.copy_item(idx)
 	}
 	return error('lower bound not found: ${key.bytestr()}')
 }
@@ -1152,12 +1179,29 @@ pub fn (tree Tree) items() ![]KVPair {
 }
 
 pub fn (tree Tree) get(key []u8) !KVPair {
-	path := tree.path_to_leaf(key)!
-	bound := tree.bound_match(path, key, true)!
-	if compare_key_bytes(bound.item.key, key) != 0 {
-		return error('key not found: ${key.bytestr()}')
+	mut node := tree.root_node()!
+	mut rightmost := true
+	for {
+		layout := NodeLayout.from_bytes(node.data)!
+		if layout.kind == .leaf {
+			idx := layout.bound_index(key, false)
+			if rightmost && idx == layout.item_count {
+				return error('lower bound not found: ${key.bytestr()}')
+			}
+			if idx == layout.item_count || layout.key_view(idx) != key {
+				return error('key not found: ${key.bytestr()}')
+			}
+			return layout.copy_item(idx)
+		}
+		if layout.item_count == 0 {
+			return error('internal node has no children: ${node.cid}')
+		}
+		idx := layout.choose_child_index_for_key(key)
+		rightmost = rightmost && idx == layout.item_count - 1
+		cid := layout.child_cid_view(idx)!.bytestr()
+		node = tree.nodes.get(cid) or { return error('path node not found: ${cid}') }
 	}
-	return bound.item
+	return error('unreachable tree lookup state')
 }
 
 pub fn Tree.lookup_in_store(root_cid string, key []u8, mut node_store NodeStore) !KVPair {
@@ -1166,32 +1210,27 @@ pub fn Tree.lookup_in_store(root_cid string, key []u8, mut node_store NodeStore)
 
 pub fn Tree.lookup_in_store_with_stats(root_cid string, key []u8, mut node_store NodeStore) !StoreLookupResult {
 	mut current := node_store.get(root_cid)!
-	mut path_depth := 1
-	mut nodes_read := 1
-	for current.kind == .internal {
-		children := current.child_refs()!
-		if children.len == 0 {
-			return error('internal node has no children: ${current.cid}')
-		}
-		idx := choose_child_index(key, children)
-		current = node_store.get(children[idx].cid)!
-		nodes_read++
-		path_depth++
-	}
-	items := current.leaf_items()!
-	for item in items {
-		if compare_key_bytes(item.key, key) == 0 {
+	mut depth := 1
+	for {
+		layout := NodeLayout.from_bytes(current.data)!
+		if layout.kind == .leaf {
 			return StoreLookupResult{
-				item:  item
+				item:  layout.find_leaf_item(key)!
 				stats: StoreLookupStats{
-					path_depth:      path_depth
-					nodes_read:      nodes_read
-					leaf_item_count: items.len
+					path_depth:      depth
+					nodes_read:      depth
+					leaf_item_count: layout.item_count
 				}
 			}
 		}
+		if layout.item_count == 0 {
+			return error('internal node has no children: ${current.cid}')
+		}
+		idx := layout.choose_child_index_for_key(key)
+		current = node_store.get(layout.child_cid_view(idx)!.bytestr())!
+		depth++
 	}
-	return error('key not found: ${key.bytestr()}')
+	return error('unreachable store lookup state')
 }
 
 pub fn Tree.lookup_in_byte_store(root_cid string, key []u8, mut node_store NodeByteStore) !KVPair {
@@ -1234,152 +1273,35 @@ pub fn Tree.lookup_in_byte_store_with_stats(root_cid string, key []u8, mut node_
 }
 
 fn Tree.byte_store_path_to_leaf(root_cid []u8, key []u8, mut node_store NodeByteStore) !([]ByteStorePathStep, int) {
-	mut current_cid := root_cid.clone()
 	mut path := []ByteStorePathStep{}
-	mut nodes_read := 0
-	for {
-		node_data := node_store.get_bytes(current_cid)!
-		layout := NodeLayout.from_bytes(node_data)!
-		nodes_read++
-		if layout.kind == .leaf {
-			path << ByteStorePathStep{
-				layout:       layout
-				child_cids:   [][]u8{}
-				selected_idx: -1
-			}
-			return path, nodes_read
-		}
-		mut child_cids := [][]u8{cap: layout.item_count}
-		for idx in 0 .. layout.item_count {
-			child_cids << layout.child_cid_view(idx)!.clone()
-		}
-		selected_idx := layout.choose_child_index_for_key(key)
-		path << ByteStorePathStep{
-			layout:       layout
-			child_cids:   child_cids
-			selected_idx: selected_idx
-		}
-		current_cid = child_cids[selected_idx].clone()
-	}
-	return error('unreachable byte store path state')
+	reads := Tree.descend_byte_path(root_cid, key, false, mut path, mut node_store)!
+	return path, reads
 }
 
-fn Tree.byte_store_descend_leftmost(root_cid []u8, prefix []ByteStorePathStep, mut node_store NodeByteStore) !([]ByteStorePathStep, int) {
-	mut current_cid := root_cid.clone()
-	mut path := prefix.clone()
-	mut nodes_read := 0
-	for {
-		node_data := node_store.get_bytes(current_cid)!
-		layout := NodeLayout.from_bytes(node_data)!
-		nodes_read++
-		if layout.kind == .leaf {
-			path << ByteStorePathStep{
-				layout:       layout
-				child_cids:   [][]u8{}
-				selected_idx: -1
-			}
-			return path, nodes_read
-		}
-		mut child_cids := [][]u8{cap: layout.item_count}
-		for idx in 0 .. layout.item_count {
-			child_cids << layout.child_cid_view(idx)!.clone()
-		}
-		path << ByteStorePathStep{
-			layout:       layout
-			child_cids:   child_cids
-			selected_idx: 0
-		}
-		current_cid = child_cids[0].clone()
-	}
-	return error('unreachable byte store descend state')
-}
-
-fn Tree.byte_store_descend_leftmost_append(root_cid []u8, mut path []ByteStorePathStep, mut node_store NodeByteStore) !int {
+// Retain the layout in each frame. Sibling CIDs can be read from its value
+// offsets when crossing a leaf boundary, without decoding the whole fanout.
+fn Tree.descend_byte_path(root_cid []u8, key []u8, rightmost bool, mut path []ByteStorePathStep, mut node_store NodeByteStore) !int {
 	mut current_cid := root_cid.clone()
 	mut nodes_read := 0
 	for {
-		node_data := node_store.get_bytes(current_cid)!
-		layout := NodeLayout.from_bytes(node_data)!
+		layout := NodeLayout.from_bytes(node_store.get_bytes(current_cid)!)!
 		nodes_read++
 		if layout.kind == .leaf {
-			path << ByteStorePathStep{
-				layout:       layout
-				child_cids:   [][]u8{}
-				selected_idx: -1
-			}
+			path << ByteStorePathStep{ layout: layout, selected_idx: -1 }
 			return nodes_read
 		}
-		mut child_cids := [][]u8{cap: layout.item_count}
-		for idx in 0 .. layout.item_count {
-			child_cids << layout.child_cid_view(idx)!.clone()
+		if layout.item_count == 0 {
+			return error('internal node has no children: ${current_cid.bytestr()}')
 		}
-		path << ByteStorePathStep{
-			layout:       layout
-			child_cids:   child_cids
-			selected_idx: 0
+		idx := if rightmost {
+			layout.item_count - 1
+		} else if key.len == 0 {
+			0
+		} else {
+			layout.choose_child_index_for_key(key)
 		}
-		current_cid = child_cids[0].clone()
-	}
-	return error('unreachable byte store descend state')
-}
-
-fn Tree.byte_store_descend_rightmost(root_cid []u8, prefix []ByteStorePathStep, mut node_store NodeByteStore) !([]ByteStorePathStep, int) {
-	mut current_cid := root_cid.clone()
-	mut path := prefix.clone()
-	mut nodes_read := 0
-	for {
-		node_data := node_store.get_bytes(current_cid)!
-		layout := NodeLayout.from_bytes(node_data)!
-		nodes_read++
-		if layout.kind == .leaf {
-			path << ByteStorePathStep{
-				layout:       layout
-				child_cids:   [][]u8{}
-				selected_idx: -1
-			}
-			return path, nodes_read
-		}
-		mut child_cids := [][]u8{cap: layout.item_count}
-		for idx in 0 .. layout.item_count {
-			child_cids << layout.child_cid_view(idx)!.clone()
-		}
-		last_idx := child_cids.len - 1
-		path << ByteStorePathStep{
-			layout:       layout
-			child_cids:   child_cids
-			selected_idx: last_idx
-		}
-		current_cid = child_cids[last_idx].clone()
-	}
-	return error('unreachable byte store descend state')
-}
-
-fn Tree.byte_store_descend_rightmost_append(root_cid []u8, mut path []ByteStorePathStep, mut node_store NodeByteStore) !int {
-	mut current_cid := root_cid.clone()
-	mut nodes_read := 0
-	for {
-		node_data := node_store.get_bytes(current_cid)!
-		layout := NodeLayout.from_bytes(node_data)!
-		nodes_read++
-		if layout.kind == .leaf {
-			path << ByteStorePathStep{
-				layout:       layout
-				child_cids:   [][]u8{}
-				selected_idx: -1
-			}
-			return nodes_read
-		}
-		mut child_cids := [][]u8{cap: layout.item_count}
-		for idx in 0 .. layout.item_count {
-			child_cids << layout.child_cid_view(idx)!.clone()
-		}
-		last_idx := child_cids.len - 1
-		path << ByteStorePathStep{
-			layout:       layout
-			child_cids:   child_cids
-			selected_idx: last_idx
-		}
-		current_cid = child_cids[last_idx].clone()
+		path << ByteStorePathStep{ layout: layout, selected_idx: idx }
+		current_cid = layout.child_cid_view(idx)!.clone()
 	}
 	return error('unreachable byte store descend state')
 }
@@ -1388,17 +1310,16 @@ fn Tree.byte_store_advance_leaf_path(mut path []ByteStorePathStep, mut node_stor
 	for depth := path.len - 2; depth >= 0; depth-- {
 		step := path[depth]
 		next_idx := step.selected_idx + 1
-		if next_idx >= step.child_cids.len {
+		if next_idx >= step.layout.item_count {
 			continue
 		}
 		path[depth] = ByteStorePathStep{
 			layout:       step.layout
-			child_cids:   step.child_cids
 			selected_idx: next_idx
 		}
 		path = unsafe { path[..depth + 1] }
-		return Tree.byte_store_descend_leftmost_append(step.child_cids[next_idx], mut path, mut
-			node_store)!, true
+		cid := step.layout.child_cid_view(next_idx)!
+		return Tree.descend_byte_path(cid, [], false, mut path, mut node_store)!, true
 	}
 	return 0, false
 }
@@ -1412,12 +1333,11 @@ fn Tree.byte_store_retreat_leaf_path(mut path []ByteStorePathStep, mut node_stor
 		}
 		path[depth] = ByteStorePathStep{
 			layout:       step.layout
-			child_cids:   step.child_cids
 			selected_idx: prev_idx
 		}
 		path = unsafe { path[..depth + 1] }
-		return Tree.byte_store_descend_rightmost_append(step.child_cids[prev_idx], mut path, mut
-			node_store)!, true
+		cid := step.layout.child_cid_view(prev_idx)!
+		return Tree.descend_byte_path(cid, [], true, mut path, mut node_store)!, true
 	}
 	return 0, false
 }
@@ -1460,27 +1380,19 @@ pub fn Tree.ordered_scan_in_byte_store_with_stats(root_cid string, start_key []u
 	}
 	if reverse {
 		mut path := []ByteStorePathStep{}
-		if end_key.len == 0 {
-			path, stats.nodes_read = Tree.byte_store_descend_rightmost(root_cid.bytes(),
-				[]ByteStorePathStep{}, mut node_store)!
+		stats.nodes_read = Tree.descend_byte_path(root_cid.bytes(), end_key, end_key.len == 0,
+			mut path, mut node_store)!
+		mut stop := if end_key.len == 0 {
+			path.last().layout.item_count
 		} else {
-			path, stats.nodes_read = Tree.byte_store_path_to_leaf(root_cid.bytes(), end_key, mut
-				node_store)!
+			path.last().layout.bound_index(end_key, false)
 		}
-		mut seek_key := end_key.clone()
-		mut started := end_key.len == 0
 		for {
-			leaf := path[path.len - 1].layout
+			leaf := path.last().layout
 			stats.leaves_visited++
-			for idx := leaf.item_count - 1; idx >= 0; idx-- {
+			for idx := stop - 1; idx >= 0; idx-- {
 				stats.items_examined++
 				item_key := leaf.key_view(idx)
-				if !started {
-					if compare_key_bytes(item_key, seek_key) >= 0 {
-						continue
-					}
-					started = true
-				}
 				if start_key.len > 0 && compare_key_bytes(item_key, start_key) < 0 {
 					return matches, stats
 				}
@@ -1497,31 +1409,19 @@ pub fn Tree.ordered_scan_in_byte_store_with_stats(root_cid string, start_key []u
 			if !more {
 				return matches, stats
 			}
-			started = true
+			stop = path.last().layout.item_count
 		}
 	}
 	mut path := []ByteStorePathStep{}
-	if start_key.len == 0 {
-		path, stats.nodes_read = Tree.byte_store_descend_leftmost(root_cid.bytes(),
-			[]ByteStorePathStep{}, mut node_store)!
-	} else {
-		path, stats.nodes_read = Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut
-			node_store)!
-	}
-	mut seek_key := start_key.clone()
-	mut started := start_key.len == 0
+	stats.nodes_read = Tree.descend_byte_path(root_cid.bytes(), start_key, false, mut path,
+		mut node_store)!
+	mut first := path.last().layout.bound_index(start_key, false)
 	for {
-		leaf := path[path.len - 1].layout
+		leaf := path.last().layout
 		stats.leaves_visited++
-		for idx in 0 .. leaf.item_count {
+		for idx in first .. leaf.item_count {
 			stats.items_examined++
 			item_key := leaf.key_view(idx)
-			if !started {
-				if compare_key_bytes(item_key, seek_key) < 0 {
-					continue
-				}
-				started = true
-			}
 			if end_key.len > 0 && compare_key_bytes(item_key, end_key) >= 0 {
 				return matches, stats
 			}
@@ -1538,7 +1438,7 @@ pub fn Tree.ordered_scan_in_byte_store_with_stats(root_cid string, start_key []u
 		if !more {
 			return matches, stats
 		}
-		started = true
+		first = 0
 	}
 	return matches, stats
 }
@@ -1546,18 +1446,11 @@ pub fn Tree.ordered_scan_in_byte_store_with_stats(root_cid string, start_key []u
 pub fn Tree.prefix_scan_in_byte_store(root_cid string, start_key []u8, prefix []u8, limit int, mut node_store NodeByteStore) ![]KVPair {
 	mut matches := []KVPair{}
 	mut path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
-	mut seek_key := start_key.clone()
+	mut first := path.last().layout.bound_index(start_key, false)
 	for {
 		leaf := path[path.len - 1].layout
-		mut started := false
-		for idx in 0 .. leaf.item_count {
+		for idx in first .. leaf.item_count {
 			item_key := leaf.key_view(idx)
-			if !started {
-				if compare_key_bytes(item_key, seek_key) < 0 {
-					continue
-				}
-				started = true
-			}
 			if !has_prefix_bytes(item_key, prefix) {
 				return matches
 			}
@@ -1573,7 +1466,7 @@ pub fn Tree.prefix_scan_in_byte_store(root_cid string, start_key []u8, prefix []
 		if !more {
 			return matches
 		}
-		seek_key = prefix.clone()
+		first = 0
 	}
 	return matches
 }
@@ -1581,18 +1474,11 @@ pub fn Tree.prefix_scan_in_byte_store(root_cid string, start_key []u8, prefix []
 pub fn Tree.suffix_scan_in_byte_store(root_cid string, start_key []u8, prefix []u8, limit int, mut node_store NodeByteStore) ![][]u8 {
 	mut matches := [][]u8{}
 	mut path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
-	mut seek_key := start_key.clone()
+	mut first := path.last().layout.bound_index(start_key, false)
 	for {
 		leaf := path[path.len - 1].layout
-		mut started := false
-		for idx in 0 .. leaf.item_count {
+		for idx in first .. leaf.item_count {
 			item_key := leaf.key_view(idx)
-			if !started {
-				if compare_key_bytes(item_key, seek_key) < 0 {
-					continue
-				}
-				started = true
-			}
 			if !has_prefix_bytes(item_key, prefix) {
 				return matches
 			}
@@ -1605,7 +1491,7 @@ pub fn Tree.suffix_scan_in_byte_store(root_cid string, start_key []u8, prefix []
 		if !more {
 			return matches
 		}
-		seek_key = prefix.clone()
+		first = 0
 	}
 	return matches
 }
@@ -1616,26 +1502,13 @@ pub fn Tree.count_range_in_byte_store(root_cid string, start_key []u8, end_key [
 }
 
 pub fn Tree.sum_i64_column_range_in_byte_store(root_cid string, start_key []u8, end_key []u8, codec TypedRowCodec, column_name string, mut node_store NodeByteStore) !i64 {
-	mut path := []ByteStorePathStep{}
-	if start_key.len == 0 {
-		path, _ = Tree.byte_store_descend_leftmost(root_cid.bytes(), []ByteStorePathStep{}, mut
-			node_store)!
-	} else {
-		path, _ = Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
-	}
-	mut seek_key := start_key.clone()
+	mut path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
+	mut first := path.last().layout.bound_index(start_key, false)
 	mut total := i64(0)
 	for {
 		leaf := path[path.len - 1].layout
-		mut started := start_key.len == 0
-		for idx in 0 .. leaf.item_count {
+		for idx in first .. leaf.item_count {
 			item_key := leaf.key_view(idx)
-			if !started {
-				if compare_key_bytes(item_key, seek_key) < 0 {
-					continue
-				}
-				started = true
-			}
 			if end_key.len > 0 && compare_key_bytes(item_key, end_key) >= 0 {
 				return total
 			}
@@ -1645,7 +1518,7 @@ pub fn Tree.sum_i64_column_range_in_byte_store(root_cid string, start_key []u8, 
 		if !more {
 			return total
 		}
-		seek_key = []u8{}
+		first = 0
 	}
 	return total
 }
@@ -1654,32 +1527,9 @@ fn Tree.count_range_node_in_byte_store(current_cid []u8, start_key []u8, end_key
 	node_data := node_store.get_bytes(current_cid)!
 	layout := NodeLayout.from_bytes(node_data)!
 	if layout.kind == .leaf {
-		mut started := start_key.len == 0
-		mut start_idx := 0
-		if !started {
-			for start_idx < layout.item_count
-				&& compare_key_bytes(layout.key_view(start_idx), start_key) < 0 {
-				start_idx++
-			}
-		}
-		if start_idx >= layout.item_count {
-			return 0
-		}
-		if end_key.len == 0 {
-			return layout.item_count - start_idx
-		}
-		last_key := layout.key_view(layout.item_count - 1)
-		if compare_key_bytes(last_key, end_key) < 0 {
-			return layout.item_count - start_idx
-		}
-		mut count := 0
-		for idx in start_idx .. layout.item_count {
-			if compare_key_bytes(layout.key_view(idx), end_key) >= 0 {
-				break
-			}
-			count++
-		}
-		return count
+		first := layout.bound_index(start_key, false)
+		stop := if end_key.len == 0 { layout.item_count } else { layout.bound_index(end_key, false) }
+		return if stop > first { stop - first } else { 0 }
 	}
 	mut total := 0
 	for idx in 0 .. layout.item_count {
@@ -1710,13 +1560,7 @@ pub fn Tree.next_leaf_start_keys_in_byte_store(root_cid string, start_key []u8, 
 	if end_key.len > 0 && compare_key_bytes(start_key, end_key) >= 0 {
 		return [][]u8{}
 	}
-	mut path := []ByteStorePathStep{}
-	if start_key.len == 0 {
-		path, _ = Tree.byte_store_descend_leftmost(root_cid.bytes(), []ByteStorePathStep{}, mut
-			node_store)!
-	} else {
-		path, _ = Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
-	}
+	mut path, _ := Tree.byte_store_path_to_leaf(root_cid.bytes(), start_key, mut node_store)!
 	mut starts := [][]u8{}
 	for {
 		_, more := Tree.byte_store_advance_leaf_path(mut path, mut node_store)!
@@ -1938,17 +1782,11 @@ pub fn (mut iter TreeRawIterator) seek(start []u8) ! {
 		iter.tree.path_to_leaf(start)!
 	}
 	iter.leaf_layout = NodeLayout.from_bytes(iter.path[iter.path.len - 1].node.data)!
-	iter.item_idx = 0
 	iter.yielded = 0
 	iter.started = true
 	iter.current_item = KVPair{}
 	iter.has_current_item = false
-	if start.len > 0 {
-		for iter.item_idx < iter.leaf_layout.item_count
-			&& compare_key_bytes(iter.leaf_layout.key_view(iter.item_idx), start) < 0 {
-			iter.item_idx++
-		}
-	}
+	iter.item_idx = iter.leaf_layout.bound_index(start, false)
 }
 
 pub fn (iter TreeRawIterator) current() !KVPair {
@@ -2457,20 +2295,10 @@ fn (tree Tree) bound_match(path []TreePathStep, key []u8, inclusive bool) !TreeB
 	mut current_path := path.clone()
 	for {
 		leaf := current_path[current_path.len - 1].node
-		items := leaf.leaf_items()!
-		for item in items {
-			cmp := compare_key_bytes(item.key, key)
-			if inclusive {
-				if cmp >= 0 {
-					return TreeBoundMatch{
-						item: item
-					}
-				}
-			} else if cmp > 0 {
-				return TreeBoundMatch{
-					item: item
-				}
-			}
+		layout := NodeLayout.from_bytes(leaf.data)!
+		idx := layout.bound_index(key, !inclusive)
+		if idx < layout.item_count {
+			return TreeBoundMatch{ item: layout.copy_item(idx) }
 		}
 		current_path = tree.next_leaf_path(current_path) or {
 			bound_name := if inclusive { 'lower bound' } else { 'upper bound' }

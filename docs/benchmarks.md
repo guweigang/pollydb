@@ -337,3 +337,35 @@ for n in 10000 100000; do
     done
 done
 ```
+
+## Node search and cursor positioning
+
+Each value is the median elapsed time in microseconds for 2,000 operations
+over five process runs on macOS arm64 with V 0.5.3 03f4255, default flags.
+Each pair shows `e563454` followed by the adaptive search implementation.
+
+| Rows | Tree.get | Byte store lookup | One-row ordered scan |
+|---:|---:|---:|---:|
+| 4 | 8,251 → 4,233 | 4,053 → 4,098 | 5,759 → 5,903 |
+| 16 | 21,415 → 5,766 | 9,244 → 6,127 | 11,291 → 7,322 |
+| 128 | 142,300 → 8,311 | 57,824 → 8,636 | 60,520 → 9,859 |
+| 10,000 | 350,396 → 15,183 | 137,421 → 15,871 | 172,782 → 17,422 |
+
+The driver probes fixed-width keys with a stride of 137, checks every
+result and alternates direction on ordered scans. The byte store is
+memory-backed to isolate traversal and decoding. Tiny nodes retain linear
+search through four entries. Four-row byte lookups and scans were slightly
+slower in this run. Larger nodes use binary search on serialized keys.
+Point reads copy just the matching record and ordered scans decode sibling
+CIDs on demand. Scan item counts exclude keys skipped during positioning.
+
+Copy `scripts/node_search_bench.v` to the baseline checkout. Build the first
+binary there and the second in the updated checkout.
+
+```sh
+v -o /tmp/ps-before scripts/node_search_bench.v
+v -o /tmp/ps-after scripts/node_search_bench.v
+for version in before after after before before after after before before after; do
+    /tmp/ps-"$version"
+done
+```
