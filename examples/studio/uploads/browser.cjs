@@ -51,7 +51,15 @@ await add(["记录.bin",big,4]);await submit()
 await waitFor("内容与原文件不一致");console.log("wrong file rejected")
 await close();await sleep(160)
 await press(".uploadTask button")
-await js('window.sent=[];window.originalSend=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(s){window.sent.push(JSON.parse(s).number);return window.originalSend.call(this,s)}')
+await js(`{
+  window.sent=[];
+  const proto=XMLHttpRequest.prototype,open=proto.open,send=proto.send;
+  proto.open=function(method,url,...rest){
+    this.targetPart=method==="PUT"&&url.startsWith("/playground/_parts?")?Number(new URL(url,location.href).searchParams.get("partNumber")):0;
+    return open.call(this,method,url,...rest);
+  };
+  proto.send=function(body){sent.push(body instanceof Blob?this.targetPart:0);return send.call(this,body)};
+}`)
 await add(["记录.bin",big,3]);await submit()
 await waitFor("已上传")
 await wait('!!document.querySelector(".uppy-StatusBar-actionBtn--done")')
@@ -62,12 +70,38 @@ await wait('uploadTasks.innerText.includes("Commit")')
 assert.equal(await js('fileRows.innerText.includes("记录.bin")'),false)
 await send("Page.reload",{ignoreCache:true})
 await wait('uploadTasks.innerText.includes("Commit")&&!fileVersion.disabled')
-await press(".uploadTask button")
+await click("transferBtn")
+await wait('transferList.innerText.includes("Commit")')
+await press("#transferList button")
 await wait('fileRows.innerText.includes("记录.bin")&&!fileVersion.disabled&&!uploadTasks.children.length')
 console.log("pause, reload, original verified and resume passed")
+await send("Browser.setDownloadBehavior",{behavior:"allow",downloadPath:profile})
+await js('Array.from(fileRows.querySelectorAll("*")).find(e=>!e.childElementCount&&e.textContent.includes("记录")).click()')
+await wait('fileSelection.innerText.includes("下载")')
+await js('Array.from(fileSelection.querySelectorAll("button")).find(b=>b.textContent==="下载").click()')
+await wait('transfers.open&&transferList.innerText.includes("已完成")')
+assert.equal(await js("transferList.querySelector('progress').value"),big)
+await press("#transferList button:last-child")
+await press("#transfers [data-close]")
+console.log("file manager download passed")
 
 await click("uploadFile")
-await js('window.traces=[];window.inFlight=0;window.maxActive=0;let original=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(s){let {key,number,op}=JSON.parse(s);window.traces.push([key,number||op]);if(key==="two.bin"&&number===2&&!window.failed){window.failed=true;setTimeout(()=>this.onerror(),20);return}if(op==="part"){window.maxActive=Math.max(window.maxActive,++window.inFlight);this.addEventListener("loadend",()=>window.inFlight--)}original.call(this,s)}')
+await js(`{
+  window.traces=[];window.inFlight=0;window.maxActive=0;
+  const proto=XMLHttpRequest.prototype,open=proto.open,send=proto.send;
+  proto.open=function(method,url,...rest){
+    const params=new URL(url,location.href).searchParams;
+    this.uploadID=params.get("uploadId");this.partNumber=Number(params.get("partNumber"));
+    return open.call(this,method,url,...rest);
+  };
+  proto.send=function(body){
+    traces.push([this.uploadID,this.partNumber]);
+    if(this.partNumber===2&&!window.failed){window.failed=this.uploadID;setTimeout(()=>this.onerror(),20);return}
+    window.maxActive=Math.max(window.maxActive,++window.inFlight);
+    this.addEventListener("loadend",()=>window.inFlight--);
+    return send.call(this,body);
+  };
+}`)
 await add(["one.bin",6*1024*1024,1],["two.bin",6*1024*1024,3],["notes.txt",16,1])
 await submit()
 await wait('uploadInfo.innerText.includes("网络中断")&&uploadInfo.innerText.match(/已上传/g)?.length===2')
@@ -84,7 +118,7 @@ for(let n=3;n>0;n--){
 }
 await wait('!fileVersion.disabled&&fileRows.innerText.includes("two.bin")&&fileRows.innerText.includes("one.bin")&&fileRows.innerText.includes("notes.txt")&&!uploadTasks.children.length')
 assert.ok(await js("maxActive>=2"))
-assert.deepEqual(await js('traces.filter(t=>t[0]==="two.bin").map(t=>t[1])'),[1,2,2])
+assert.deepEqual(await js('traces.filter(t=>t[0]===window.failed).map(t=>t[1])'),[1,2,2])
 console.log("concurrent uploads/retry passed")
 }finally{
   const cleaned=await js(`(async()=>{

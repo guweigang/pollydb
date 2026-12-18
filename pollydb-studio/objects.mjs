@@ -12,17 +12,18 @@ function mac(key,text){
   return hash(outer);
 }
 
-async function signed(guest,method,suffix="",params={},headers={},body){
+function authorize(guest,method,suffix,params,headers,digest,presign=false){
   const bucket=guest?"playground":"studio";
   const host=guest?"127.0.0.1:19276":"127.0.0.1:19274";
   const secret=guest?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
   if(!secret)throw Error("S3 未配置");
   const date=new Date().toISOString().replace(/[-:]|\.\d{3}/g,""),day=date.slice(0,8);
   const path="/"+bucket+suffix;
-  const query=Object.keys(params).sort().map(k=>k+"="+encode(params[k])).join("&");
-  const digest=hash(body||Buffer.from(""),"hex");
   const scope=day+"/us-east-1/s3/aws4_request";
-  const all={host,...headers,"x-amz-content-sha256":digest,"x-amz-date":date};
+  if(presign)params={...params,"X-Amz-Algorithm":"AWS4-HMAC-SHA256","X-Amz-Credential":"studio-"+bucket+"/"+scope,
+    "X-Amz-Date":date,"X-Amz-Expires":"300","X-Amz-SignedHeaders":"host"};
+  const query=Object.keys(params).sort().map(k=>k+"="+encode(params[k])).join("&");
+  const all=presign?{host}:{host,...headers,"x-amz-content-sha256":digest,"x-amz-date":date};
   const names=Object.keys(all).sort(),list=names.join(";");
   const canonical=[method,path,query,names.map(k=>k+":"+all[k]+"\n").join(""),list,digest].join("\n");
   const payload=["AWS4-HMAC-SHA256",date,scope,hash(canonical,"hex")].join("\n");
@@ -30,9 +31,22 @@ async function signed(guest,method,suffix="",params={},headers={},body){
   if(key.length>64)key=hash(key);
   for(const part of scope.split("/"))key=mac(key,part);
   const signature=Buffer.from(mac(key,payload)).toString("hex");
+  if(presign)return path+"?"+query+"&X-Amz-Signature="+signature;
   delete all.host;
   all.authorization="AWS4-HMAC-SHA256 Credential=studio-"+bucket+"/"+scope+", SignedHeaders="+list+", Signature="+signature;
-  const res=await fetch("http://"+host+path+(query?"?"+query:""),{method,headers:all,body,redirect:"error"});
+  return {host,url:path+(query?"?"+query:""),headers:all};
+}
+
+// Sign only a server-resolved immutable object. Leave Range unsigned so
+// browsers can seek, retry and resume without exposing the S3 signing key.
+export function downloadLinks(guest,commit,source){
+  const link=method=>authorize(guest,method,"/_download",{commit,...source},{},"UNSIGNED-PAYLOAD",true);
+  return {get:link("GET"),head:link("HEAD"),commit};
+}
+
+async function signed(guest,method,suffix="",params={},headers={},body){
+  const auth=authorize(guest,method,suffix,params,headers,hash(body||Buffer.from(""),"hex"));
+  const res=await fetch("http://"+auth.host+auth.url,{method,headers:auth.headers,body,redirect:"error"});
   if(res.status>=300)throw Object.assign(Error("S3 "+res.status),{status:res.status});
   return res;
 }
@@ -110,7 +124,7 @@ function proof(guest,branch,key,id,total,etag){
   return Buffer.from(mac(hash(secret),msg)).toString("hex");
 }
 async function multipart(ctx,guest,branch,head,body,fail){
-  const {op,key,total,etag="",id,number,data,parts}=body;
+  const {op,key,total,etag="",id,number,parts}=body;
   const blob=body.blob===true;
   const scope=blob?"blob\0"+key:key;
   if(!Number.isSafeInteger(total)||total<0||total>maxBytes||(etag!==""&&!isTag(etag)))
@@ -149,14 +163,17 @@ async function multipart(ctx,guest,branch,head,body,fail){
     }
     return ctx.json({parts:list},200);
   }
-  if(op==="part"){
+  if(op==="signPart"){
     if(!Number.isInteger(number)||number<1||number>count)return fail("分片序号无效");
     const length=Math.min(partBytes,total-partBytes*(number-1));
-    if(typeof data!=="string"||data.length!==4*Math.ceil(length/3))return fail("分片长度错误");
-    const bytes=Buffer.from(data,"base64");
-    if(bytes.length!==length||hash(bytes,"hex")!==body.sha256)return fail("分片校验失败");
-    const r=await signed(guest,"PUT",path,{...params,partNumber:String(number)},{},bytes);
-    return ctx.json({number,etag:r.headers.get("etag")},200);
+    if(typeof body.sha256!=="string"||!/^[0-9a-f]{64}$/.test(body.sha256))return fail("分片摘要无效");
+    // The browser supplies Content-Length automatically. Sign it but never
+    // ask the browser to set this forbidden header or expose the backend host.
+    const {url,headers}=authorize(guest,"PUT","/_parts",{...params,partNumber:String(number)},
+      {"content-length":String(length)},body.sha256);
+    delete headers["content-length"];
+    ctx.header("cache-control","no-store");
+    return ctx.json({url,headers},200);
   }
   if(!Array.isArray(parts)||parts.length!==count||!parts.every(isTag))return fail("分片清单不完整");
   const xml="<CompleteMultipartUpload>"+parts.map((v,i)=>"<Part><PartNumber>"+(i+1)+"</PartNumber><ETag>"+v+"</ETag></Part>").join("")+"</CompleteMultipartUpload>";
@@ -175,12 +192,18 @@ async function multipart(ctx,guest,branch,head,body,fail){
 // Called only after the SQL session has checked branch and snapshot access
 // and released its transaction. The browser never supplies a bucket or URL.
 export async function fileResponse(ctx,guest,branch,head,cid,body,history){
-  const {op,key="",cursor="",etag="",data,type}=body;
+  const {op,key="",cursor="",etag=""}=body;
   const fail=(error,status=400)=>ctx.json({error},status);
   if(!validPath(key,op==="list"))return fail("文件路径无效");
   try{
-    if(["begin","parts","part","complete","abort"].includes(op))
+    if(["begin","parts","signPart","complete","abort"].includes(op))
       return await multipart(ctx,guest,branch,head,body,fail);
+    if(op==="download"){
+      const info=(await listObjects(guest,cid,key,"",true)).files[0];
+      if(!info||info.key!==key)return fail("此版本没有文件",404);
+      const type=body.preview?(await signed(guest,"HEAD","/commits/"+cid+"/"+key.split("/").map(encode).join("/"))).headers.get("content-type"):"";
+      return ctx.json({...downloadLinks(guest,cid,{file:Buffer.from(key).toString("hex")}),type,bytes:info.size,etag:info.etag},200);
+    }
     if(op==="range"){
       const {start,end}=body;
       if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end-start>=1048576||end>=maxBytes)
@@ -212,24 +235,26 @@ export async function fileResponse(ctx,guest,branch,head,cid,body,history){
       });
       return ctx.json({changes,more},200);
     }
-    if(!["put","delete"].includes(op))return fail("无效文件操作");
+    if(op!=="delete")return fail("无效文件操作");
     if(body.head!==head)return fail("分支已变化，请刷新文件列表",409);
-    if((etag!==""||op==="delete")&&(typeof etag!=="string"||!/^"[a-f0-9]{32}(-[0-9]+)?"$/.test(etag)))return fail("需要有效的文件版本");
-    let bytes;
-    if(op==="put"){
-      if(typeof data!=="string"||data.length>1398104)return fail("文件不能超过 1 MiB",413);
-      bytes=Buffer.from(data,"base64");
-      if(bytes.length>1048576||bytes.toString("base64")!==data)return fail("文件内容无效");
-    }
-    const mime=typeof type==="string"&&/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(type)?type:"application/octet-stream";
-    const result=await writeObject(guest,branch,key,bytes,mime,etag);
+    if(!isTag(etag))return fail("需要有效的文件版本");
+    const result=await writeObject(guest,branch,key,null,null,etag);
     return ctx.json(result,200);
   }catch(e){
-    if(e.status===404&&["parts","part","complete","abort"].includes(op))return fail("上传会话已结束或过期，请刷新文件列表",410);
+    if(e.status===404&&["parts","signPart","complete","abort"].includes(op))return fail("上传会话已结束或过期，请刷新文件列表",410);
     if(e.status===400)return fail("分片无效，请重新核对分片清单");
     if(e.status===404)return fail("该版本中没有这个文件",404);
     if(e.status===413)return fail("文件超过 1 MiB，请使用下载",413);
     if(e.status===409||e.status===412)return fail("文件已存在或已变化，请刷新后再操作",409);
     return fail("文件服务不可用，请检查 S3 监听和签名配置",502);
   }
+}
+
+export async function storageStatus(offset,history){
+  const response=await signed(false,"GET","/_storage",{offset,history});
+  return JSON.parse(await response.text());
+}
+
+export async function storageAction(action){
+  await signed(false,"POST","/_storage",{action},{},Buffer.from(""));
 }

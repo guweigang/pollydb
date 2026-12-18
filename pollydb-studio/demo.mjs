@@ -1,3 +1,4 @@
+import {languageButton,localeScript} from "./locale.mjs";
 import { mark } from "./brand.mjs";
 // The landing page must not allocate a database branch.
 export const home=`<!doctype html>
@@ -26,9 +27,10 @@ ol{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(
 li{border-top:1px solid #cfded6;padding:22px 0}h2{font-size:20px;margin:6px 0}li p{font-size:15px}
 footer{padding:22px 0;border-top:1px solid #dce5df}#status{color:#08654c}
 @media(max-width:800px){.hero,ol{grid-template-columns:1fr;gap:0}figure{margin-top:30px;font-size:11px}th,td{padding:5px}header small,footer span{display:none}.hero{padding:36px 0}a{padding:10px 14px}}
+#language{font:13px system-ui;color:#07576e;background:white;border:1px solid #c8d6e0;border-radius:5px;padding:5px 9px;cursor:pointer;margin-left:auto}
 </style>
 <header><img class="logo" src="${mark}" alt="">
-<strong>PollyDB Studio</strong><small>在线体验 · 无需注册</small></header>
+<strong>PollyDB Studio</strong><small>在线体验 · 无需注册</small>${languageButton}</header>
 <main><section class="hero"><div>
 <div class="kicker">POLLYDB  /  public.docs</div>
 <h1>改一行数据，<br><em>回到修改前。</em></h1>
@@ -42,7 +44,7 @@ footer{padding:22px 0;border-top:1px solid #dce5df}#status{color:#08654c}
 <tr><td>2</td><td>发布说明</td><td># 发布说明</td></tr>
 <tr><td>3</td><td>搜索指南</td><td># 搜索指南</td></tr>
 <tr><td>4</td><td>订单查询笔记</td><td># 订单查询笔记</td></tr></table>
-<figcaption>Diff · docs[id = 2].body</figcaption>
+<figcaption>差异 · docs[id = 2].body</figcaption>
 <ins>+ ## 发布确认<br>+ 已通知运营团队。</ins></figure></section>
 <div class="actions"><strong>更多体验</strong><a href="/studio?nodes=markdown">Markdown 标题与链接</a><a href="/studio?nodes=json">JSON 物流状态</a><a href="/studio?blobs">BLOB 单元格与历史</a><a href="/studio?files">文件库与版本对比</a></div>
 <ol><li><b>01 / COMMIT</b><h2>提交修改</h2><p>编辑一篇 Markdown 文档，写下修改说明，留下一个版本。</p></li>
@@ -50,6 +52,7 @@ footer{padding:22px 0;border-top:1px solid #dce5df}#status{color:#08654c}
 <li><b>03 / TIME TRAVEL</b><h2>浏览旧快照</h2><p>只读查看提交前的数据，再返回最新版本。刚才的修改依然保留。</p></li></ol></main>
 <footer>PollyDB Studio · Powered by vhttpd<span>独立访客分支 · 共享示例数据</span></footer>
 <script>
+const {t}=${localeScript(true)};
 function refresh(){
  const token=sessionStorage.getItem("studio-visitor");
  const remaining=Number(token?.split("_")[1])-Date.now();
@@ -59,9 +62,10 @@ function refresh(){
    sessionStorage.removeItem("pollydb-stage:"+JSON.stringify(["playground","main",token]));
    sessionStorage.removeItem("studio-visitor");sessionStorage.removeItem("studio-guide");
  }
- document.getElementById("free").textContent=active?"继续探索":"自由探索";
- document.getElementById("status").textContent=active?"当前分支剩余 "+Math.ceil(remaining/60000)+" 分钟，继续使用已有数据。":
- (token||location.search==="?expired"?"上次体验已到期。":"")+"进入后分配独立分支，4 小时后自动重置。";
+ document.getElementById("free").textContent=active?t("继续探索"):t("自由探索");
+ document.getElementById("status").textContent=active?t("当前分支剩余 ")+Math.ceil(remaining/60000)+t(" 分钟，继续使用已有数据。"):
+ (token||location.search==="?expired"?t("上次体验已到期。"):"")+t("进入后分配独立分支，4 小时后自动重置。");
 }
-addEventListener("pageshow",refresh);setInterval(refresh,30000);
+addEventListener("studio-language-change",refresh);addEventListener("pageshow",refresh);setInterval(refresh,30000);
 </script></html>`;
+export const homeEnglish=home.replace('lang="zh-CN"','lang="en"');

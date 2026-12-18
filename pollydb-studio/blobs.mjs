@@ -1,9 +1,9 @@
-import {maxBytes} from "./objects.mjs";
+import {downloadLinks,maxBytes} from "./objects.mjs";
 import {identifier,metadata} from "./repository.mjs";
 
 // The caller scopes the connection to a branch and checks snapshot access.
 // Never accept a filesystem path or an object digest as a read capability.
-export async function inspectBlob(query,table,branch,id,body){
+export async function inspectBlob(query,table,branch,id,body,guest){
   const column=table.columns.find(c=>c.name===body?.column && c.type==="blob");
   if(!column || !table.keys.length)throw Error("需要主键和 BLOB 字段");
   const field=identifier(column.name);
@@ -15,6 +15,11 @@ export async function inspectBlob(query,table,branch,id,body){
     const sql="SELECT "+projection+" FROM "+table.sqlName+" AS OF COMMIT '"+cid+"' WHERE "+where;
     return metadata((await query(sql,params)).rows)[0];
   };
+  if(body.op==="download"){
+    const row=await read(id,"OCTET_LENGTH("+field+") AS bytes, POLLY_BLOB_DOWNLOAD("+field+", CAST('"+id+"' AS VARCHAR(64))) AS ticket");
+    if(!row?.TICKET)throw Error("此版本没有文件");
+    return {...downloadLinks(guest,id,{blob:row.TICKET}),bytes:Number(row.BYTES)};
+  }
   if(body.op==="history"){
     const history=metadata((await query("SELECT * FROM POLLY_LOG('"+branch+"', 100)")).rows);
     const first=history.findIndex(c=>c.COMMIT_CID===id);

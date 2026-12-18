@@ -19,7 +19,7 @@ const assert=require("node:assert/strict");
 assert.equal(process.env.PORT,"19875","Use only the disposable BLOB preview");
 await wait('!!document.querySelector(".blobCell button")');
 await js('document.querySelector(".blobCell button").click()');
-await wait('blobBox.open && !blobDownload.hidden');
+await wait('blobBox.open && blobDownload.href.startsWith("blob:")');
 const bytes=()=>js('fetch(blobDownload.href).then(r=>r.arrayBuffer()).then(b=>crypto.subtle.digest("SHA-256",b)).then(d=>new Uint8Array(d).toHex())');
 const before=await bytes();
 assert.equal(before.length,64);
@@ -51,14 +51,24 @@ await waitFor("已暂停")
 
 
 await send("Page.reload",{ignoreCache:true})
-await press(".blobCell button:last-child")
-await wait('dialog.innerText.includes("继续上传")')
-await press(".blobPicker button")
+await wait('!!document.querySelector(".blobCell button")&&!transferBtn.disabled')
+await click("transferBtn")
+await wait('transferList.innerText.includes("继续上传")')
+await press("#transferList button")
+await wait('dialog.open && fileBox.open')
 await add(["记录.bin",big,4]);await submit()
 await waitFor("内容与原文件不一致");console.log("wrong file rejected")
 await close();await sleep(160)
 await press(".blobPicker button")
-await js('window.sent=[];window.originalSend=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(s){window.sent.push(JSON.parse(s).number);return window.originalSend.call(this,s)}')
+await js(`{
+  window.sent=[];
+  const proto=XMLHttpRequest.prototype,open=proto.open,send=proto.send;
+  proto.open=function(method,url,...rest){
+    this.targetPart=method==="PUT"&&url.startsWith("/studio/_parts?")?Number(new URL(url,location.href).searchParams.get("partNumber")):0;
+    return open.call(this,method,url,...rest);
+  };
+  proto.send=function(body){sent.push(body instanceof Blob?this.targetPart:0);return send.call(this,body)};
+}`)
 await add(["记录.bin",big,3]);await submit()
 await waitFor("已上传")
 assert.deepEqual(await js('sent'),[2,3])
@@ -74,14 +84,14 @@ await wait('!basket.open && document.body.innerText.includes("blob browser test"
 await click("data");
 await wait('!!document.querySelector(".blobCell button")');
 await js('document.querySelector(".blobCell button").click()');
-await wait('blobBox.open && !blobDownload.hidden');
+await wait('blobBox.open && blobDownload.href.startsWith("blob:")');
 assert.notEqual(await head(),initial);
 const expected=Buffer.alloc(big);expected[0]=42;expected[big-1]=3;
 assert.equal(await js('fetch(blobDownload.href).then(r=>r.arrayBuffer()).then(b=>crypto.subtle.digest("SHA-256",b)).then(d=>new Uint8Array(d).toHex())'),require("crypto").createHash("sha256").update(expected).digest("hex"));
 await js('blobList.querySelector("button:last-child").click()');
 await wait('blobList.querySelectorAll("button strong").length>=3');
 await js('blobList.querySelectorAll("button")[2].click()');
-await wait('!blobDownload.hidden');
+await wait('blobDownload.href.startsWith("blob:")');
 assert.deepEqual(await bytes(),before);
 console.log("PASS: full row, upload, stage, commit, download and historical bytes");
 ws.close()

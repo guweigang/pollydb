@@ -1,5 +1,7 @@
 # PollyDB Studio
 
+Use the header language button to switch between Simplified Chinese (default) and English. The browser remembers this choice for Studio and the demo on the same host. Switching updates labels in place, including inside dialogs. Editor content, selections and undo history stay in the current tab. Only UI labels and known API messages are translated. Run `node examples/studio/locale.mjs` from the repository root to check both locales.
+
 Workbench application using vhttpd 0.9.5 and the built-in vjsx node profile.
 The database bridge uses setInterval while waiting for async results.
 The script profile in this runtime lacks that timer.
@@ -304,7 +306,10 @@ For the management daemon use port 19274, access_key_id studio-studio,
 secret_env STUDIO_S3_STUDIO_KEY and database studio. Use a PollyHub user
 authorized for that database. Supply a different random secret to each
 daemon and both secrets to the Workbench vhttpd process environment.
-The local host and bucket mappings live in objects.mjs.
+Keep the S3 upstream addresses in component.toml and objects.mjs in sync.
+The proxy replaces Host with the configured upstream for SigV4. Upgrade
+pollyd and the Studio component together. Reload old browser tabs before
+resuming saved tasks.
 
 Each explicit file publication, deletion or restore creates its own commit.
 Commit or discard staged rows first. File listing and reads use immutable
@@ -377,11 +382,24 @@ CHROME=/path/to/chromium PORT=19876 node examples/studio/uploads/browser.cjs
 
 All dashboard transfers use native pollyd S3
 multipart uploads in 5 MiB slices (last part may be shorter), up to 5 GiB.
-Keep the HTTP request limit at least 7,000,000 bytes for base64 JSON bodies.
+The upload routes match PUT /studio/_parts and PUT /playground/_parts
+respectively to their native vhttpd proxy engines, before the VJSX catch-all.
+Allow binary requests of at least 5 MiB. POST /api/files takes at most
+128 KiB of control JSON. The previous base64 put and part operations are
+disabled. The dashboard, BLOB fields, inline edits and restores share this
+binary upload path.
+
+For each part, signPart validates the session proof, branch, destination
+and part number, then returns a same-origin path and SigV4 headers. The
+signature covers the expected byte count and SHA-256. The browser sends
+the Blob with PUT and records the ETag. No signing secret, guest branch
+or filename appears in the PUT URL. Keep authorization headers out of logs.
+ListParts, completion, abort and database commits stay on the control path.
 A secure browser context (HTTPS or loopback) is required for Web Crypto.
 The browser hashes the file one slice at a time and sends slices sequentially.
 The progress indicator distinguishes hashing, sending, confirmation and readiness for publication.
-Pause stops after the current request. Only completion publishes a commit.
+Pause stops after the current request. File publication requires Commit.
+BLOB completion only seals the data until the row is committed.
 
 The local checkpoint stores the path, session reference, part hashes and
 receipts, never the file content. Management checkpoints use localStorage
@@ -395,9 +413,32 @@ A lost completion response can be retried with the same manifest.
 Use 取消任务 to abort and remove the checkpoint. pollyd expires open sessions
 after 24 hours by default. Guest sessions are shorter (4 hours). Changing
 branches or opening a read-only snapshot does not move unfinished uploads.
-Download uses 1 MiB range reads pinned to a commit. Browsers with the File
-System Access API can stream to disk. The Blob fallback is capped at 128 MiB.
-Large files are download-only in the preview dialog.
+### Downloads and transfer center
+
+Open 传输中心 beside the table refresh control. Uploads can be resumed
+from their original field or file destination. Close the center to return
+to the current Uppy dashboard. A completed BLOB upload still needs a row
+commit. File publication has its own Commit action.
+
+The browser requests download metadata from /api/files or /api/blob. Only
+the authorized version is signed. GET and HEAD use the native vhttpd proxy
+on /studio/_download or /playground/_download. The two listener routes must
+precede the VJSX catch-all. Preserve query strings, Range and If-Range. Do
+not log signed URLs. Links expire in five minutes and act as bearer grants
+until then. The worker renews them during transfer.
+
+The dedicated worker writes 4 MiB ranges to the origin private file system
+(OPFS), checking commit, ETag, Content-Range and byte count. Close the panel
+to continue in the background. Reload the same tab and select 继续下载 to
+resume from the stored length. The tab keeps task metadata and never saves
+signed URLs. Completed tasks support 另存为. Remove tasks to release local
+space. On a later visit Studio sweeps abandoned temporary files older than
+a day. Browser storage quota applies. 浏览器下载 delegates saving and progress
+to the browser when OPFS is unavailable or space is insufficient.
+
+Regression tests: node examples/studio/download.mjs on a guest listener,
+and CHROME=/path/to/chromium PORT=19875 node examples/studio/download-browser.cjs
+on the isolated preview after the BLOB browser test creates an 11 MiB row.
 
 Run node examples/studio/multipart.mjs with both local services running. It
 uses disposable visitor branches and checks content hashes, partial uploads,
@@ -451,8 +492,9 @@ file or commit. Stage the row to save its ticket and metadata in this tab
 or commit directly. The ticket expires with the multipart session. After
 expiry select the file again. Closing the row editor without staging discards
 the field edit. Only local PollyTree repositories support sealed uploads.
-Keep the S3 API configured for both Studio and guest databases. Previews use
-128 KiB requests pinned to the same commit and a 32 MiB browser limit.
+Keep the S3 API configured for both Studio and guest databases. Small previews use the native download route.
+The 32 MiB limit applies to in-memory previews, not downloads. Larger
+supported media use browser seeking and range requests.
 Image, audio and video formats are identified by their signatures. Other
 content is displayed as plain text or hex. HTML and SVG are never executed.
 The history inspector groups adjacent equal digests in the latest 100 commits
@@ -474,3 +516,48 @@ the first row and commits it.
 ```sh
 CHROME=/path/to/chromium PORT=19875 node examples/studio/blob.cjs
 ```
+
+## Storage management
+
+Open **Storage** below Files on the management listener. The page reads
+`GET /api/storage` every 15 seconds while open and every 3 seconds during active work. It shows local originals,
+migration progress by verified block count and bytes, read cache usage,
+GC quarantine and recent deletion attempts. Times use the browser's local
+time zone. The quarantine date is the earliest possible eligibility,
+subject to another reference scan. Both lists page in groups of 25.
+
+The VJSX handler signs a read-only request to `GET /studio/_storage`
+using the existing Studio S3 API account. The account needs database admin
+permission, or system admin for a shared Blob Store prefix. Guest requests
+to the Studio status route return 404. Keep the management listener private.
+The management page also accepts same-origin `POST /api/storage` with the
+Studio request header. It forwards an allowlisted action using the same
+server-side signing account. These operations do not edit TOML.
+
+- **Start migration** queues a copy of local originals for this database.
+  It works with automatic migration disabled and leaves originals in place.
+  **Pause** stops after the current batch. **Resume** continues at the saved
+  checkpoint. Pending requests and pauses survive daemon restarts.
+- **Clear cache** asks for confirmation, then removes only content-addressed
+  files from the active read cache. Other databases using the same cache may
+  need to fetch their data again.
+- **Run GC** requires a non-empty dedicated prefix and
+  `[blob_store.gc] exclusive_prefix = true`. It can run with scheduling
+  disabled. Each confirmed action requests one pass, sharing the automatic
+  worker's reference checks, grace period, quarantine and batch limit.
+  The last GC outcome is for the current daemon session. Only enable
+  exclusive ownership when all databases sharing the prefix are covered
+  and no other process or host writes to it.
+
+Local-only databases cannot use these S3 controls.
+
+Migration and local originals refer to the selected repository. Cache usage
+covers the configured backend namespace. The first repository of each
+configured group stores its quarantine and the last 200 deletion attempts
+under the Blob Store job directory. An unconfirmed attempt may have been
+interrupted or lost its response. Records pre-dating this version are not
+reconstructed. A local-only database has no S3 migration or cache metrics.
+See [Blob Store configuration](../docs/pollytree_s3_api.md).
+
+Run `CHROME=/path/to/chromium PORT=19874 node examples/studio/storage.cjs`
+to check navigation and live translation on a seeded local preview.

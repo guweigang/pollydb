@@ -1,5 +1,6 @@
 import {basicSetup} from "codemirror";
 import {EditorView,keymap} from "@codemirror/view";
+import {Compartment} from "@codemirror/state";
 import {indentWithTab,isolateHistory} from "@codemirror/commands";
 import {markdown} from "@codemirror/lang-markdown";
 import {json,jsonParseLinter} from "@codemirror/lang-json";
@@ -7,10 +8,11 @@ import {linter} from "@codemirror/lint";
 import {format,applyEdits,createScanner,SyntaxKind,parseTree} from "jsonc-parser";
 
 export function documentView(parent,doc,kind,update){
-  const jsonMode=kind==="json";
+  const jsonMode=kind==="json",attributes=new Compartment();
+  const contentAttributes=()=>EditorView.contentAttributes.of({"aria-label":(jsonMode?"JSON":"Markdown")+(isEnglish()?" content":" 正文"),spellcheck:"false"});
   const view=new EditorView({parent,doc,extensions:[
     basicSetup,EditorView.lineWrapping,keymap.of([indentWithTab]),
-    EditorView.contentAttributes.of({"aria-label":jsonMode?"JSON 正文":"Markdown 正文",spellcheck:"false"}),
+    attributes.of(contentAttributes()),
     jsonMode?[json(),linter(jsonParseLinter(),{delay:200})]:markdown(),
     EditorView.updateListener.of(change=>{if(change.docChanged)update()})
   ]});
@@ -35,7 +37,8 @@ export function documentView(parent,doc,kind,update){
     if(insert!==text)view.dispatch({changes:{from:0,to:text.length,insert},annotations:isolateHistory.of("full")});
     view.focus();
   }
-  return {view,value,wrap,reformat,tree:(out,select)=>showJSON(value(),out,select,view)};
+  const localize=()=>view.dispatch({effects:attributes.reconfigure(contentAttributes())});
+  return {view,value,wrap,reformat,localize,tree:(out,select)=>showJSON(value(),out,select,view)};
 }
 
 export function showJSON(text,out,select,view){
@@ -48,7 +51,7 @@ export function showJSON(text,out,select,view){
       const group=node.type==="object"||node.type==="array";
       const caption=group?key+" · "+node.children.length:key+"  "+text.slice(node.offset,node.offset+node.length);
       const jump=label(view?"button":"span",caption);
-      if(view)jump.title="定位源码"+(path&&select?"并查看节点 SQL":"");
+      if(view)jump.title=(isEnglish()?"View source":"定位源码")+(path&&select?(isEnglish()?" and query node SQL":"并查看节点 SQL"):"");
       if(view)jump.onclick=e=>{
         e.preventDefault();
         view.dispatch({selection:{anchor:node.offset,head:node.offset+node.length},scrollIntoView:true});
@@ -67,5 +70,7 @@ export function showJSON(text,out,select,view){
       parent.append(line);
     }
     out.replaceChildren();walk(out,root,"JSON","",0);
-    if(left<0)out.append(label("small","仅显示前 400 个节点"));
+    if(left<0)out.append(label("small",(isEnglish()?"Showing first 400 nodes":"仅显示前 400 个节点")));
   }
+
+const isEnglish=()=>globalThis.document?.documentElement?.lang==="en";

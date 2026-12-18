@@ -1,14 +1,16 @@
+import {english} from "./locale.mjs";
+import {downloadWorker} from "./transfers.mjs";
 import {inspectBlob} from "./blobs.mjs";
 import {uploadsJS} from "./uploads-vendor.mjs";
 import {sqlJS,documentJS} from "./sql-vendor.mjs";
 import {filesJS} from "./files-vendor.mjs";
-import {fileResponse} from "./objects.mjs";
+import {storageAction,storageStatus,fileResponse} from "./objects.mjs";
 import {nodePlan,queryNodes} from "./nodes.mjs";
-import {home} from "./demo.mjs";
+import {home,homeEnglish} from "./demo.mjs";
 import {privateBranch,resetVisitor,openVisitor,accessible,textSearch} from "./experience.mjs";
 import {ddl} from "./schema.mjs";
 import {historyForUI,previewMerge,merge,revert,commitGraph,metadata,identifier,inBranch,createBranch,changeRows,indexColumns,whereClause,readRows,diff} from "./repository.mjs";
-import { page,guestPage } from "./page.mjs";
+import { page,guestPage,pageEnglish,guestEnglish } from "./page.mjs";
 
 const catalog = `SELECT n.nspname, c.relname, a.attname, a.atttypid, a.attnotnull
   FROM pg_catalog.pg_class c
@@ -50,29 +52,53 @@ export default function handle(ctx){return serve(ctx,false)}
 
 export async function serve(ctx,guest) {
   ctx.header("cache-control","no-store");
-  ctx.header("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' blob:; img-src blob: data:; media-src blob:; frame-ancestors 'none'; base-uri 'none'");
+  ctx.header("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src 'self'; connect-src 'self' blob:; img-src blob: data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'");
   const host = ctx.header("host");
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) return ctx.json({error:"Local only"},403);
+  const en=/(?:^|;\s*)pollydb_locale=en(?:;|$)/.test(ctx.header("cookie")||"");
   const get = ctx.method === "GET";
   if(get && ["/assets/studio-files.js","/assets/studio-editors.js","/assets/studio-uploads.js"].includes(ctx.path)){
     ctx.header("content-type","application/javascript; charset=utf-8");
     if(ctx.path==="/assets/studio-uploads.js")return ctx.text(uploadsJS,200);
     return ctx.text(ctx.path==="/assets/studio-files.js"?filesJS:guest?documentJS:sqlJS,200);
   }
+  if(get&&ctx.path==="/assets/transfer-worker.js"){
+    ctx.header("content-type","application/javascript; charset=utf-8");
+    const worker="("+downloadWorker.toString()+")()";
+    return ctx.text(en?english(worker):worker,200);
+  }
+  if(get&&ctx.path==="/api/storage"){
+    if(guest)return ctx.json({error:"Not found"},404);
+    const offset=ctx.queryParam("offset","0"),history=ctx.queryParam("history","0");
+    if(![offset,history].every(v=>/^[0-9]{1,9}$/.test(v)))return ctx.json({error:"Invalid offset"},400);
+    try{return ctx.json(await storageStatus(offset,history),200)}
+    catch(e){return ctx.json({error:"Storage unavailable"},e.status===403?403:503)}
+  }
   const consoleRequest = ctx.method === "POST" && ctx.path === "/api/sql";
   const bad = error => ctx.json({error},400);
-  if(get && guest && ctx.path==="/")return ctx.html(home,200);
-  if(get && ctx.path===(guest?"/studio":"/"))return ctx.html(guest?guestPage:page,200);
+  if(get && guest && ctx.path==="/")return ctx.html(en?homeEnglish:home,200);
+  if(get && ctx.path===(guest?"/studio":"/"))return ctx.html(guest?(en?guestEnglish:guestPage):(en?pageEnglish:page),200);
   const post=ctx.method==="POST";
   if(post && (ctx.header("x-studio")!=="query" || (ctx.header("origin") && ctx.header("origin")!=="http://"+host)))
     return ctx.json({error:"仅支持本地同源请求"},403);
+  if(post&&ctx.path==="/api/storage"){
+    if(guest)return ctx.json({error:"Not found"},404);
+    if(ctx.bodyText("").length>256)return bad("Invalid request");
+    const command=ctx.jsonBody(null);
+    if(!command||!["start","pause","resume","clear-cache","gc"].includes(command.action))return bad("Invalid action");
+    if(["clear-cache","gc"].includes(command.action)&&command.confirm!==command.action)return bad("Confirmation required");
+    try{
+      await storageAction(command.action);
+      return ctx.json({ok:true},200);
+    }catch(e){return ctx.json({error:"Storage action failed"},[400,403,409].includes(e.status)?e.status:503)}
+  }
   const files=post&&ctx.path==="/api/files";
-  if(files&&ctx.bodyText("").length>7000000)return ctx.json({error:"单次请求超过分片上限"},413);
+  if(files&&ctx.bodyText("").length>131072)return ctx.json({error:"文件控制请求限 128 KiB"},413);
   if(post && ctx.path==="/api/commit" && ctx.bodyText("").length>3000000)return bad("单次提交过大，请分批提交");
   if(guest && post && !files && ctx.bodyText("").length>131072)return bad("每次请求限 128 KiB");
   const body=post?ctx.jsonBody(null):null;
-  if(files&&(!body||!["put","delete","read","list","history","begin","parts","part","complete","abort","range"].includes(body.op)))return bad("文件操作无效");
-  const writing=files&&["put","delete","begin","part","complete","abort"].includes(body.op);
+  if(files&&(!body||body.data!==undefined||!["delete","read","list","history","begin","parts","signPart","complete","abort","range","download"].includes(body.op)))return bad("文件操作无效");
+  const writing=files&&["delete","begin","signPart","complete","abort"].includes(body.op);
   const label=ctx.queryParam("branch","main");
   if(guest && post && ctx.path==="/api/session"){
     try{return ctx.json({token:await openVisitor(ctx.runtime.db,body?.random)},200)}
@@ -103,7 +129,7 @@ export async function serve(ctx,guest) {
       branches=[{BRANCH_NAME:"main",HEAD_COMMIT:head,IS_CURRENT:"t"}];
       if(ctx.path==="/api/diff" && !await accessible(query,branch,[ctx.queryParam("from",""),ctx.queryParam("to","")]))
         return ctx.json({error:"不可访问该版本"},403);
-      if((writing && !["part","abort"].includes(body.op)) || (post && ["/api/commit","/api/revert"].includes(ctx.path))){
+      if((writing && !["signPart","abort"].includes(body.op)) || (post && ["/api/commit","/api/revert"].includes(ctx.path))){
         if(body?.branch!=="main")return ctx.json({error:"分支无效"},403);
         body.branch=branch;
         const log=metadata((await query("SELECT * FROM POLLY_LOG('"+branch+"', 51)")).rows);
@@ -191,7 +217,7 @@ export async function serve(ctx,guest) {
         return ctx.json({error:"不可访问该版本"},403);
       const asOf=snapshot?" AS OF COMMIT '"+snapshot+"'":"";
       if(ctx.path==="/api/blob"){
-        return ctx.json(await inspectBlob(query,table,branch,snapshot||head,body),200);
+        return ctx.json(await inspectBlob(query,table,branch,snapshot||head,body,guest),200);
       }
       if(ctx.path==="/api/nodes"){
         if(!body || typeof body.compare!=="string")return bad("查询参数不完整");

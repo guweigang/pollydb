@@ -1,3 +1,4 @@
+import {putPart} from "./proxy-part.mjs";
 import assert from "node:assert/strict";
 import {randomBytes} from "node:crypto";
 const base="http://127.0.0.1:"+(process.env.GUEST_PORT||19876)+"/api/";
@@ -24,19 +25,22 @@ try{
   const parts=[];
   for(let number=1;number<=2;number++){
     const piece=bytes.subarray((number-1)*task.partBytes,number*task.partBytes);
-    const part={...task,number,data:piece.toString("base64"),sha256:hash(piece)};
+    const part={...task,number,sha256:hash(piece)};
     if(number===2){
-      await file(a,"part",{...part,sha256:"bad"},"",400);
-      await file(a,"part",part,head,400);
+      await file(a,"signPart",{...part,sha256:"bad"},"",400);
+      await file(a,"signPart",part,head,400);
     }
-    const result=await file(a,"part",part);
-    parts.push(result.etag);
+    await file(b,"signPart",part,"",403);
+    await file(a,"signPart",{...part,blob:true},"",403);
+    await file(a,"part",{...part,data:"AA=="},"",400);
+    const etag=await putPart(base,file,a,task,number,piece,number===2);
+    parts.push(etag);
     if(number===1){
       assert.equal((await file(a,"list",{key:""})).head,head);
       await file(b,"parts",task,"",403);
       await file(a,"parts",{...task,key:"different"},"",403);
       await file(a,"complete",{...task,parts},"",400);
-      assert.deepEqual((await file(a,"parts",task)).parts,[{number,size:piece.length,etag:result.etag}]);
+      assert.deepEqual((await file(a,"parts",task)).parts,[{number,size:piece.length,etag}]);
     }
   }
   const done=await file(a,"complete",{...task,parts});
@@ -58,8 +62,8 @@ try{
   const replacement={...next,total:mb+7};
   const rewrite={...replacement,...await file(a,"begin",replacement)};
   const single=bytes.subarray(0,mb+7);
-  const receipt=await file(a,"part",{...rewrite,number:1,data:single.toString("base64"),sha256:hash(single)});
-  const changed=await file(a,"complete",{...rewrite,parts:[receipt.etag]});
+  const receipt=await putPart(base,file,a,rewrite,1,single);
+  const changed=await file(a,"complete",{...rewrite,parts:[receipt]});
   assert.notEqual(changed.commit,done.commit);
   const tail=await file(a,"range",{start:mb,end:mb+6},changed.commit);
   assert.equal(tail.data,single.subarray(mb).toString("base64"));

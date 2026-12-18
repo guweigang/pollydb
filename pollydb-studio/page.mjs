@@ -1,3 +1,5 @@
+import {storageView,storageCSS} from "./storage.mjs";
+import {transferCenter} from "./transfers.mjs";
 import {blobBrowser} from "./blob-browser.mjs";
 import { graphJS } from "./graph-vendor.mjs";
 import { graphHistory } from "./graph.mjs";
@@ -10,6 +12,7 @@ import { transfer } from "./transfer.mjs";
 import { ddl } from "./schema.mjs";
 import { client } from "./client.mjs";
 
+import {languageButton,localeScript,english} from "./locale.mjs";
 const basePage = `<!doctype html>
 <html data-guest="yes" lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -414,19 +417,46 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 #blobList button{display:grid;gap:4px;text-align:left;white-space:normal;line-height:1.5;justify-content:stretch;flex:none}
 #blobList .active{background:var(--mint);border-color:var(--green)}
 @media(max-width:660px){.blobSplit,.blobField{grid-template-columns:minmax(0,1fr)}#blobList{max-height:23dvh}#blobView{height:32dvh;min-height:150px}}
+#transfers{width:min(790px,96vw);padding:18px}
+#transfers h2{font-size:17px;margin:0}
+#transferBtn{white-space:nowrap;color:var(--green)}
+#transferList{margin:14px 0;max-height:62vh;overflow:auto;border-block:1px solid var(--line)}
+#transferList section{display:grid;align-items:center;grid-template-columns:62px minmax(0,1fr) auto;gap:7px 12px;padding:13px 4px}
+#transferList section+section{border-top:1px solid var(--line)}
+#transferList b{color:var(--green);font:600 12px var(--mono)}
+#transferList strong,#transferList small{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#transferList small{max-width:230px}
+#transferList progress{grid-column:1/3;width:100%;height:9px;accent-color:var(--green)}
+#transferList code{font:12px var(--mono);justify-self:end}
+#transferList span{grid-column:1/3;font-size:12px;overflow-wrap:anywhere;color:var(--sub)}
+#transferList .row{justify-content:end;flex-wrap:wrap;gap:5px}
+#transferList button{padding:5px 9px;font-size:12px}
+#transferError{color:#ad3c32}
+@media(max-width:670px){#transferList section{grid-template-columns:54px minmax(0,1fr)}#transferList section>:nth-child(n+3){grid-column:1/-1;justify-self:start}#transferList small{max-width:100%}#transferScope{font-size:11px}#transferBtn{padding:6px}}
+header{overflow-x:auto}header>*{flex-shrink:0}
+.language{font-size:12px;white-space:nowrap;color:var(--green);flex:none}
+#form>#heading{padding-right:76px}
+#form>.language{position:absolute;right:20px;top:16px}
+dialog .row>.language{margin-left:auto}
+dialog .language+.push{margin-left:0}
+:lang(en) nav{gap:15px}
+:lang(en) nav button{white-space:nowrap}
+${storageCSS}
 </style>
 <header>
 <button id="menu" aria-label="数据库浏览器">☰</button>
 <img class="logo" src="${mark}" alt="">
 <div class="brand">PollyDB <span>Studio</span></div>
 <a class="wide" id="adminLink" target="_blank" rel="noopener noreferrer" href="http://127.0.0.1:19876/">访客体验 ↗</a><a id="home" href="/">体验首页</a><button id="tour">操作引导</button><small id="clock"></small><button id="restart">重置</button>
-<small class="push branchLabel">⑂ Branch</small>
+<small class="push branchLabel">⑂ 分支</small>
 <select id="branch" aria-label="切换分支"></select><button id="create" title="新建分支">＋ 分支</button>
 <small id="connection">正在连接…</small>
+${languageButton}
 </header>
 <aside><div class="label">数据库浏览器</div>
 <div class="row db"><i data-icon="db"></i><span id="database">—</span></div>
 <button id="files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 19V5h7l2 3h9v11zM3 10h18"/></svg>文件库</button>
+<button hidden id="storage"><i data-icon="db"></i>存储管理</button>
 <div class="row tools" style="margin-bottom:12px"><select id="nsFilter" aria-label="筛选 Schema"><option value="">全部 Schema</option></select><button id="manage">管理</button></div>
 <label class="row search"><i data-icon="search"></i><input type="search" id="search" placeholder="搜索数据表" aria-label="搜索数据表"></label>
 <div class="row label">数据表 <span id="count"></span><button id="newTable">＋ 建表</button></div>
@@ -435,9 +465,9 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 <section class="row" id="lesson" hidden aria-live="polite"><div><strong id="stepTitle"></strong><small id="stepText"></small></div>
 <button id="go" class="primary"></button><button id="skip">退出引导</button></section>
 <div class="row"><h1 id="title">Studio</h1><small id="schema"></small>
-<button class="push" id="refresh" title="刷新目录和数据" aria-label="刷新"><i data-icon="refresh"></i></button><button id="basketBtn">暂存区 · 0</button><button id="insert" hidden class="primary">＋ 新增行</button></div>
+<button class="push" id="refresh" title="刷新目录和数据" aria-label="刷新"><i data-icon="refresh"></i></button><button id="transferBtn" disabled>传输中心</button><button id="basketBtn">暂存区 · 0</button><button id="insert" hidden class="primary">＋ 新增行</button></div>
 <div class="row" id="timeBar"><strong id="version"></strong><button class="push" id="live">返回最新</button></div>
-<nav><button id="data"><i data-icon="grid"></i>表数据</button><button id="structure"><i data-icon="fields"></i>表结构</button><button id="indexes">索引</button><button id="nodes">节点查询</button><button id="sql"><i data-icon="sql"></i>SQL Console</button><button id="history">History</button><button id="diff">Diff</button><button id="graph">Graph</button><button id="merge">Merge</button></nav>
+<nav><button id="data"><i data-icon="grid"></i>表数据</button><button id="structure"><i data-icon="fields"></i>表结构</button><button id="indexes">索引</button><button id="nodes">节点查询</button><button id="sql"><i data-icon="sql"></i>SQL Console</button><button id="history">历史记录</button><button id="diff">差异</button><button id="graph">分支图谱</button><button id="merge">合并</button></nav>
 <form id="nodeBox" hidden>
 <div class="row"><label>字段<select id="nodeColumn"></select></label>
 <select id="nodeKind" aria-label="数据格式"><option value="markdown">Markdown</option><option value="json">JSON</option></select>
@@ -463,6 +493,7 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 <div class="row" id="indexBar" hidden><small>按字段顺序查看索引，主键和唯一约束受保护。</small><button class="push primary" id="addIndex">＋ 新建索引</button></div>
 <div class="row" id="batchBar" hidden><strong id="picked"></strong><button class="push" id="bulkUpdate">批量编辑</button><button class="danger" id="bulkDelete">批量删除</button><button id="unpick">取消选择</button></div>
 <div class="row" id="structureBar" hidden><button id="addField">＋ 添加字段</button><button id="rename">重命名表</button><button id="moreDDL">Schema 管理</button></div>
+<section id="storagePanel" hidden></section>
 <div id="fileTools" hidden><small id="fileCount"></small>
 <div class="row"><select id="fileVersion" aria-label="文件快照"></select><button id="filePrev" hidden>上一页</button><button id="fileNext" hidden>下一页</button><button id="findFileHistory">按路径查历史</button><button id="uploadFile" class="primary push">↑ 上传文件</button></div></div>
 <div id="uploadTasks" hidden></div>
@@ -474,6 +505,12 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 <footer hidden><span id="range"></span><span id="metrics" title="返回列数和本页请求耗时"></span><select class="push" id="size" aria-label="每页行数"><option value="10">10 行 / 页</option><option value="25">25 行 / 页</option><option value="50">50 行 / 页</option></select>
 <button id="prev" aria-label="上一页"><i data-icon="left"></i></button><span id="number"></span><button id="next" aria-label="下一页"><i data-icon="right"></i></button></footer>
 </main>
+<dialog id="transfers" aria-labelledby="transferTitle">
+<div class="row"><h2 id="transferTitle">传输中心</h2><small id="transferScope"></small><button class="push" data-close="transfers">关闭</button></div>
+<div id="transferList"></div>
+<div id="transferError" role="alert"></div>
+<small>关闭面板后下载继续。刷新后可在此标签页续传。移除任务会清除浏览器缓存，已另存的文件保留。</small>
+</dialog>
 <dialog id="fileBox" class="large"><div class="stack">
 <div class="row"><h2 id="fileTitle"></h2><button class="push" data-close="fileBox">关闭</button></div>
 <div id="fileActions" class="row"></div><div id="fileStatus" role="status"></div><div id="fileContent"></div></div></dialog>
@@ -495,7 +532,7 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 <div id="fields"></div>
 <label id="msgLabel">提交说明<input id="message" maxlength="300" required></label>
 <div id="failure" role="alert"></div>
-<div class="row"><button class="push" id="cancel" type="button">取消</button><button type="submit" id="stage" formnovalidate hidden>加入暂存区</button><button id="save" class="primary">Commit</button></div>
+<div class="row"><button class="push" id="cancel" type="button">取消</button><button type="submit" id="stage" formnovalidate hidden>加入暂存区</button><button id="save" class="primary">提交</button></div>
 </form></dialog>
  <dialog id="designer" class="large"><form id="designForm" class="stack">
 <div class="row"><h2>Schema 管理</h2><button type="button" class="push" id="closeDesign">关闭</button></div>
@@ -557,10 +594,20 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 <small>导出已提交的数据，沿用当前排序与筛选。建议用 JSON 保留原始字符串和 NULL。</small>
 <div role="status" id="progress"></div><button class="primary" id="download">下载文件</button>
 </form></dialog>
-<script>${gridJS}</script>
+`;
+const vendors=`<script>${gridJS}</script>
 <script>${graphJS}</script>
 <script src="/assets/studio-editors.js"></script>
-<script>(${client.toString()})(${ddl.toString()},(${transfer.toString()})(),${nodePlan.toString()},${fileBrowser.toString()},${dataGrid.toString()},${graphHistory.toString()},${blobBrowser.toString()});</script></html>`;
+`;
 
-export const guestPage=basePage;
-export const page=basePage.replace(' data-guest="yes"','');
+// Shared validators also run server-side. Select the browser error language
+// on each call, keeping the same client, editor and upload instances.
+function validator(fn){
+  return `(...args)=>(document.documentElement.lang==="en"?(${english(fn.toString())}):(${fn.toString()}))(...args)`;
+}
+const browserTransfer=`((factory)=>({csv:factory().csv,parse:(...args)=>factory().parse(...args)}))(${validator(transfer)})`;
+const script=`(${client.toString()})(${validator(ddl)},${browserTransfer},${validator(nodePlan)},${fileBrowser.toString()},${dataGrid.toString()},${validator(graphHistory)},${blobBrowser.toString()},${transferCenter.toString()},${storageView.toString()},${localeScript()});`;
+export const guestPage=basePage+vendors+"<script>"+script+"</script></html>";
+export const page=guestPage.replace(' data-guest="yes"','');
+export const guestEnglish=guestPage.replace('lang="zh-CN"','lang="en"');
+export const pageEnglish=page.replace('lang="zh-CN"','lang="en"');

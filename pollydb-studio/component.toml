@@ -16,6 +16,31 @@ resources = ["resource:db/pollydb"]
 kind = "http-handler"
 engine = "engine:pollydb-studio"
 
+[engines.pollydb-studio-parts]
+kind = "proxy"
+upstream = "http://127.0.0.1:19274"
+preserve_host = false
+
+[adapters.pollydb-studio-parts]
+kind = "http-handler"
+engine = "engine:pollydb-studio-parts"
+
+[[pipelines]]
+id = "pollydb-studio.parts"
+group = "pollydb-studio"
+ingress = "listener:pollydb-studio"
+match.methods = ["PUT"]
+match.paths = ["/studio/_parts"]
+egress = "adapter:pollydb-studio-parts"
+
+[[pipelines]]
+id = "pollydb-studio.download"
+group = "pollydb-studio"
+ingress = "listener:pollydb-studio"
+match.methods = ["GET", "HEAD"]
+match.paths = ["/studio/_download"]
+egress = "adapter:pollydb-studio-parts"
+
 [[pipelines]]
 id = "pollydb-studio.http"
 group = "pollydb-studio"
@@ -39,6 +64,31 @@ resources = ["resource:db/playground"]
 [adapters.pollydb-guest]
 kind = "http-handler"
 engine = "engine:pollydb-guest"
+
+[engines.pollydb-guest-parts]
+kind = "proxy"
+upstream = "http://127.0.0.1:19276"
+preserve_host = false
+
+[adapters.pollydb-guest-parts]
+kind = "http-handler"
+engine = "engine:pollydb-guest-parts"
+
+[[pipelines]]
+id = "pollydb-guest.parts"
+group = "pollydb-guest"
+ingress = "listener:studio-visitor"
+match.methods = ["PUT"]
+match.paths = ["/playground/_parts"]
+egress = "adapter:pollydb-guest-parts"
+
+[[pipelines]]
+id = "pollydb-guest.download"
+group = "pollydb-guest"
+ingress = "listener:studio-visitor"
+match.methods = ["GET", "HEAD"]
+match.paths = ["/playground/_download"]
+egress = "adapter:pollydb-guest-parts"
 
 [[pipelines]]
 id = "pollydb-guest.http"

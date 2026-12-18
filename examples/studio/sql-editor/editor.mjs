@@ -27,7 +27,7 @@ function language(tables,selected){
   for(const t of tables){
     const ns=schema[key(t.schema)]??={self:entry(t.schema,"namespace","Schema"),children:Object.create(null)};
     ns.children[key(t.name)]={
-      self:entry(t.name,"class",t.schema+" · 表"),
+      self:entry(t.name,"class",t.schema+(isEnglish()?" · Table":" · 表")),
       children:t.columns.map(c=>({...entry(c.name,"property",c.type+(t.keys.includes(c.name)?" · PK":"")),boost:5}))
     };
   }
@@ -40,10 +40,10 @@ function language(tables,selected){
 }
 
 export function mount({parent,doc,tables,selected,run,status,error,changed}){
-  const dialect=new Compartment();
+  const dialect=new Compartment(),attributes=new Compartment();
   const value=()=>view.state.doc.toString();
   function replace(text){
-    if(text.length>16000){error("SQL 超过 16000 字符，已保留原文");return}
+    if(text.length>16000){error((isEnglish()?"SQL exceeds 16000 characters. Original retained.":"SQL 超过 16000 字符，已保留原文"));return}
     closeCompletion(view);
     if(text!==value())view.dispatch({changes:{from:0,to:view.state.doc.length,insert:text},
       selection:{anchor:0},scrollIntoView:true,annotations:isolateHistory.of("full")});
@@ -52,14 +52,15 @@ export function mount({parent,doc,tables,selected,run,status,error,changed}){
     try{
       const original=value();
       if(original.trim())replace(formatDialect(original,{dialect:postgresql,keywordCase:"upper",indentStyle:"tabularLeft",tabWidth:2}));
-    }catch(e){error("无法格式化，已保留原文。"+e.message)}
+    }catch(e){error((isEnglish()?"Formatting failed. Original retained. ":"无法格式化，已保留原文。")+e.message)}
     view.focus();
     return true;
   }
   function position(state){
     const pos=state.selection.main.head,line=state.doc.lineAt(pos);
-    status.textContent="行 "+line.number+" · 列 "+(pos-line.from+1);
+    status.textContent=(isEnglish()?"Line ":"行 ")+line.number+(isEnglish()?" · Col ":" · 列 ")+(pos-line.from+1);
   }
+  const contentAttributes=()=>EditorView.contentAttributes.of({"aria-label":isEnglish()?"SQL query":"SQL 查询",spellcheck:"false",autocapitalize:"off"});
   const view=new EditorView({parent,doc,extensions:[
     Prec.highest(keymap.of([
       {key:"Mod-Enter",run:()=>{closeCompletion(view);run();return true}},
@@ -68,15 +69,19 @@ export function mount({parent,doc,tables,selected,run,status,error,changed}){
     ])),
     basicSetup,syntaxHighlighting(colors),dialect.of(language(tables,selected)),
     tooltips({parent:document.body}),EditorView.lineWrapping,
-    EditorView.contentAttributes.of({"aria-label":"SQL 查询",spellcheck:"false",autocapitalize:"off"}),
+    attributes.of(contentAttributes()),
     EditorState.transactionFilter.of(tr=>{
       if(tr.newDoc.length<=16000)return tr;
-      error("SQL 最多 16000 字符，本次输入未应用");return [];
+      error((isEnglish()?"SQL limit: 16000 characters. Input ignored.":"SQL 最多 16000 字符，本次输入未应用"));return [];
     }),
     EditorView.updateListener.of(update=>{if(update.docChanged)changed();if(update.docChanged||update.selectionSet)position(update.state)})
   ]});
   position(view.state);
   return {value,format,replace,
+    localize(tables,selected){
+      view.dispatch({effects:[attributes.reconfigure(contentAttributes()),dialect.reconfigure(language(tables,selected))]});
+      position(view.state);
+    },
     complete(){view.focus();startCompletion(view)},
     update(tables,selected){
       closeCompletion(view);
@@ -86,3 +91,5 @@ export function mount({parent,doc,tables,selected,run,status,error,changed}){
   };
 }
 export {documentView,showJSON} from "./document.mjs";
+
+const isEnglish=()=>globalThis.document?.documentElement?.lang==="en";

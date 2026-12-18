@@ -49,9 +49,9 @@ class PollyUpload extends BasePlugin {
     };
     const step=async (work,serial=false)=>{
       for(;;){
-        if(!alive())throw Error("上传已停止");
+        if(!alive())throw Error((isEnglish()?"Upload stopped":"上传已停止"));
         if(uppy.getFile(id).isPaused){
-          report("已暂停");
+          report((isEnglish()?"Paused":"已暂停"));
           await new Promise(resolve=>{job.resume=resolve;this.update()});
           job.resume=null;this.update();continue;
         }
@@ -67,7 +67,7 @@ class PollyUpload extends BasePlugin {
     try{
       const result=await this.opts.send(file,step,report);
       if(alive()){
-        report("已上传 · 待提交",data.size);
+        report((isEnglish()?"Uploaded · Pending commit":"已上传 · 待提交"),data.size);
         uppy.emit("upload-success",uppy.getFile(id),{status:200,body:result});
       }
     }catch(error){
@@ -84,7 +84,7 @@ class PollyUpload extends BasePlugin {
 
 export function mount({target,blob=false,initial,single,lock,send,report,prepare,selection,done}){
   const uppy=new Uppy({
-    locale:zh,allowMultipleUploadBatches:false,
+    ...(isEnglish()?{}:{locale:zh}),allowMultipleUploadBatches:false,
     restrictions:{maxFileSize:5*1024**3,maxNumberOfFiles:single?1:null},
     onBeforeUpload(files){return prepare(Object.values(files))?files:false}
   });
@@ -92,9 +92,14 @@ export function mount({target,blob=false,initial,single,lock,send,report,prepare
   uppy.use(Dashboard,{target,inline:true,width:"100%",height:340,proudlyDisplayPoweredByUppy:false,
     disableThumbnailGenerator:true,showLinkToFileUploadResult:false,
     hideProgressDetails:true,singleFileFullScreen:false,doneButtonHandler:done,
-    locale:{strings:{uploadXFiles:blob?"上传文件":"上传 %{smart_count} 个文件",done:"完成"}}});
+    locale:isEnglish()?{strings:{done:"Done"}}:{strings:{uploadXFiles:blob?"上传文件":"上传 %{smart_count} 个文件",done:"完成"}}});
   uppy.on("files-added",()=>selection(uppy.getFiles()));
   uppy.on("file-removed",file=>selection(uppy.getFiles(),file));
   if(initial)uppy.addFile({data:initial,name:initial.name,type:initial.type});
-  return ()=>uppy.destroy();
+  const localize=()=>uppy.setOptions({locale:isEnglish()?{strings:{done:"Done"}}:
+    {...zh,strings:{...zh.strings,uploadXFiles:blob?"上传文件":"上传 %{smart_count} 个文件",done:"完成"}}});
+  window.addEventListener("studio-language-change",localize);
+  return ()=>{window.removeEventListener("studio-language-change",localize);uppy.destroy()};
 }
+
+const isEnglish=()=>globalThis.document?.documentElement?.lang==="en";

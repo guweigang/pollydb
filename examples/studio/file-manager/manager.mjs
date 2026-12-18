@@ -2,10 +2,10 @@ import {createElement as h} from "react";
 import {createRoot} from "react-dom/client";
 import {Filemanager,Willow,getMenuOptions} from "@svar-ui/react-filemanager";
 import {Locale} from "@svar-ui/react-core";
-import {cn as base} from "@svar-ui/core-locales";
-import {cn} from "@svar-ui/filemanager-locales";
+import {en as english,cn as base} from "@svar-ui/core-locales";
+import {en,cn} from "@svar-ui/filemanager-locales";
 
-const words={...base,filemanager:{...cn.filemanager,
+const words=()=>document.documentElement.lang==="en"?{...english,...en}:{...base,filemanager:{...cn.filemanager,
   "My files":"文件库",Name:"名称",Size:"大小",Date:"修改时间",Download:"下载",Count:"数量",
   Found:"找到",Search:"搜索本页",Preview:"预览","Search results in":"搜索范围",
   "Select file or folder to view details":"选择文件或目录查看详情","Multiple files":"多个文件",
@@ -51,9 +51,12 @@ export function mount(host,{folder,folders,files,navigate,open,select,download,r
     api.on("select-file",selection);api.on("filter-files",()=>select(null));
     api.on("set-active-panel",selection);
   }
-  root.render(h(Willow,{fonts:false},h(Locale,{words},h(Filemanager,{
+  const manager=h(Filemanager,{
     data,mode,readonly:true,icons:"simple",init,panels:[{path,selected:[]},{path,selected:[]}],
     menuOptions:type=>!type||type==="file"?getMenuOptions("file").filter(x=>x.id==="download"):[]
-  }))));
-  return ()=>root.unmount();
+  });
+  const render=()=>root.render(h(Willow,{fonts:false},h(Locale,{words:words()},manager)));
+  render();
+  window.addEventListener("studio-language-change",render);
+  return ()=>{window.removeEventListener("studio-language-change",render);root.unmount()};
 }
