@@ -3,14 +3,19 @@ module storage
 import time
 
 fn filtered_batch_request(spec TypedTableSpec, plan QueryPlan, request QueryRequest) ?IndexBatchRequest {
-	if plan.index_name == '' || (plan.limit <= 0 && plan.index_filter.op !in [.between, .before, .after]) {
+	if plan.index_name == '' {
 		return none
 	}
 	index := query_index_by_name(spec, plan.index_name) or { return none }
 	if index.is_composite() || index.is_field_selector() || index.is_fts() || index.is_json_path() { return none }
+	columns := query_projected_fetch_columns(plan, request.select_columns)
+	if plan.limit <= 0 && plan.index_filter.op !in [.between, .before, .after]
+		&& (index.stores_row || !index.covers_projection(spec.table, columns)) {
+		return none
+	}
 	return IndexBatchRequest{
 		recheck:     true
-		columns:     query_projected_fetch_columns(plan, request.select_columns)
+		columns:     columns
 		op:          if plan.index_filter.column_name == '' { 'ordered' } else { query_filter_op_name(plan.index_filter.op) }
 		value:       plan.index_filter.value
 		second:      plan.index_filter.second_value

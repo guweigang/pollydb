@@ -1574,6 +1574,14 @@ pub fn (index IndexSchemaDef) can_cover_columns(columns []string) bool {
 	return core.query_columns_covered(index.stores_row, index.stored_columns, key, columns)
 }
 
+fn (index IndexSchemaDef) covers_projection(schema TableSchemaDef, columns []string) bool {
+	if index.can_cover_columns(columns) { return true }
+	if columns.len != 1 || columns[0] != index.column || index.is_json_path()
+		|| index.is_fts() || index.is_field_selector() { return false }
+	column := schema.column(index.column) or { return false }
+	return core.query_key_covers_columns(index.column, column.typ.str(), columns)
+}
+
 pub fn (index IndexSchemaDef) field_selector_plugin() string {
 	if index.is_field_selector() {
 		return 'markdown'

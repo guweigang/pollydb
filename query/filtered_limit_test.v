@@ -202,3 +202,41 @@ fn test_execution_profile_counts_covering_and_base_reads() ! {
 		assert !anchored.page.cursor.has_more
 	}
 }
+
+fn test_key_only_pages_with_duplicate_integer_keys() ! {
+	dir := os.join_path(os.vtmp_dir(), 'key-only-${os.getpid()}')
+	defer { os.rmdir_all(dir) or {} }
+	mut db := init_database(dir, 'main')!
+	defer { db.close() or {} }
+	table := storage.TableDef.new('scores', [
+		storage.ColumnDef.new('id', .string_, false)!,
+		storage.ColumnDef.new('rank', .i64_, false)!,
+	], ['id'])!
+	db.db.register_table(storage.TypedTableSpec.new(table, [storage.SchemaIndexDef.new('by_rank', 'rank')!])!)!
+	session := db.begin_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for i in 0 .. 6 {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i.str())
+		row.set('rank', i64(124 + i / 3))
+		writes.put('scores', i.str().bytes(), row)
+	}
+	session.session.apply_write_set(mut db.db, writes, storage.ChunkConfig.default(), storage.CommitMeta{})!
+	tx := session.begin_working_set(mut db)!
+	req := Request{ table_name: 'scores', filters: [Filter.eq('rank', QueryValue.i64_value(124))], select_columns: ['rank'], limit: 2 }
+	first := query_page_profiled(session, mut db, req)!
+	assert plan_uses_projection_pushdown(first.page.plan)
+	assert first.page.rows.map(it.primary_key.bytestr()) == ['0','1']
+	assert first.timings.index_scan.candidate_rows == 3 && first.timings.index_scan.base_rows == 0
+	assert query_page_profiled_in_transaction(tx, req)!.timings.index_scan == first.timings.index_scan
+	next := Request{ ...req, continuation_token: first.page.cursor.next_continuation_token }
+	last := query_page_profiled_in_transaction(tx, next)!
+	assert last.page.rows.map(it.primary_key.bytestr()) == ['2']
+	assert !last.page.cursor.has_more && last.timings.index_scan.base_rows == 0
+	all := Request{ ...req, limit: 0 }
+	full := query_page_profiled(session, mut db, all)!
+	assert full.timings.index_scan.candidate_rows == 3 && full.timings.index_scan.base_rows == 0
+	assert query_page_profiled_in_transaction(tx, all)!.timings.index_scan == full.timings.index_scan
+	control := query_page_profiled(session, mut db, Request{ ...req, select_columns: ['id'] })!
+	assert control.timings.index_scan.base_rows == 3
+}

@@ -468,7 +468,7 @@ fn spec_index_stores_row(schema TableSchemaDef, index_name string) bool {
 fn spec_index_covers_selection(schema TableSchemaDef, index_name string, select_columns []string) bool {
 	for index in schema.indexes {
 		if index.name == index_name {
-			return index.can_cover_columns(select_columns)
+			return index.covers_projection(schema, select_columns)
 		}
 	}
 	return true
@@ -824,7 +824,7 @@ fn query_can_push_projection_query(schema TableSchemaDef, plan Plan, select_colu
 	}
 	index := plan_index_by_name_query(schema, plan.index_name) or { return false }
 	return !index.is_field_selector() && !index.is_fts()
-		&& index.can_cover_columns(query_projected_fetch_columns_query(plan, select_columns))
+		&& index.covers_projection(schema, query_projected_fetch_columns_query(plan, select_columns))
 }
 
 fn plan_index_by_name_query(schema TableSchemaDef, index_name string) ?IndexSchemaDef {
@@ -872,7 +872,7 @@ fn plan_validated_request(schema TableSchemaDef, request Request) !Plan {
 	}
 	best_match := best_filter_index_match(schema, request.filters, request.select_columns)
 	if best_match.score >= 0 {
-		return plan_for_indexed_filter_request(request, best_match)
+		return plan_for_indexed_filter_request(schema, request, best_match)
 	}
 	return table_scan_plan(request)
 }
@@ -1046,7 +1046,7 @@ fn best_index_for_order_for_projection(schema TableSchemaDef, order Order, selec
 			index.is_fts(), index.column == order.column_name) {
 			continue
 		}
-		score := core.query_order_index_score(index.can_cover_columns(select_columns),
+		score := core.query_order_index_score(index.covers_projection(schema, select_columns),
 			select_columns.len)
 		if score > best_score {
 			best = index
@@ -1067,7 +1067,7 @@ fn best_index_for_filter_for_projection(schema TableSchemaDef, filter Filter, se
 			continue
 		}
 		score := core.query_index_score(query_filter_op_name(filter.op),
-			index.can_cover_columns(select_columns), filter.is_field_selector(), select_columns.len)
+			index.covers_projection(schema, select_columns), filter.is_field_selector(), select_columns.len)
 		if score > best_score {
 			best = index
 			best_score = score
@@ -1084,7 +1084,7 @@ fn best_filter_index_match(schema TableSchemaDef, filters []Filter, select_colum
 			continue
 		}
 		score := core.query_index_score(query_filter_op_name(filter.op),
-			index.can_cover_columns(needed), filter.is_field_selector(), needed.len)
+			index.covers_projection(schema, needed), filter.is_field_selector(), needed.len)
 		if score > best.score {
 			best = QueryBestFilterIndexMatch{
 				index:  index
@@ -1108,7 +1108,7 @@ fn index_matches_filter(table TableSchemaDef, index IndexSchemaDef, filter Filte
 fn plan_for_order_only_request(schema TableSchemaDef, request Request) !Plan {
 	order_index := best_index_for_order_for_projection(schema, request.order_by,
 		request.select_columns)!
-	projected := projection_pushdown_eligible(order_index.can_cover_columns(request.select_columns),
+	projected := projection_pushdown_eligible(order_index.covers_projection(schema, request.select_columns),
 		order_index.is_field_selector(), order_index.is_fts(), request.select_columns, 0)
 	return Plan{
 		table_name:        request.table_name
@@ -1123,12 +1123,12 @@ fn plan_for_order_only_request(schema TableSchemaDef, request Request) !Plan {
 	}
 }
 
-fn plan_for_indexed_filter_request(request Request, best_match QueryBestFilterIndexMatch) Plan {
+fn plan_for_indexed_filter_request(schema TableSchemaDef, request Request, best_match QueryBestFilterIndexMatch) Plan {
 	post_filters := post_filters_for_request(request.filters, best_match.filter)
 	needed := core.query_fetch_columns(request.select_columns, post_filters.map(it.column_name),
 		best_match.filter.column_name)
 	projected := needed.len > 0 && !best_match.index.is_field_selector()
-		&& !best_match.index.is_fts() && best_match.index.can_cover_columns(needed)
+		&& !best_match.index.is_fts() && best_match.index.covers_projection(schema, needed)
 	return Plan{
 		table_name:        request.table_name
 		strategy:          core.query_plan_filter_order_strategy_name(query_filter_op_name(best_match.filter.op),

@@ -9,6 +9,7 @@ struct SqlIndexScan {
 	note  string
 	rank int
 	entries int = -1
+	base_lookups int
 }
 
 fn (mut backend PollyBackend) sql_index_ready(spec storage.TypedTableSpec, index storage.SchemaIndexDef) bool {

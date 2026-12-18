@@ -863,3 +863,26 @@ the original path and small differences can reflect run-to-run variation.
 The optimization applies to single-table index scans with direct column
 references and fully recognized integer comparisons. Complex expressions
 and unrecognized predicates keep the full row.
+
+### SQL reads from ordinary fixed-width index keys
+
+Run `v -cc tcc -o /tmp/sql-projection scripts/sql_projection_bench.v` and
+`/tmp/sql-projection --key-only`. Copy that driver to baseline `046cedf`
+for comparison. The flag uses the same 512 rows and 2 KiB text field
+as above, with an ordinary index on score and no stored columns. The
+driver checks every result. Numbers in microseconds are medians of five
+alternating runs on macOS arm64 with three warmups and 31 samples per case.
+
+| Query over score >= 11 | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Select score, 512 rows | 13,888 | 7,852 | 15,621 | 9,248 |
+| Select score, descending score, first 8 | 1,284 | 1,179 | 1,407 | 1,322 |
+| Select score, recheck flag = 1, 256 matches | 16,078 | 16,252 | 17,255 | 18,362 |
+| Select id, 512 rows | 16,067 | 15,953 | 17,379 | 17,574 |
+
+Decoding the key eliminated primary reads for the first two queries.
+The latter two still need primary data. The flag recheck was 1.1% slower
+at P50 and 6.4% slower at P95 in these runs. The storage fast path accepts
+ordinary fixed-width boolean, integer and floating-point keys including
+NULL. The SQL benchmark exercises integer scans. Variable-width, composite
+and derived keys do not qualify for this shortcut.

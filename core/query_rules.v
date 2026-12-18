@@ -449,3 +449,10 @@ pub fn query_columns_covered(stores_row bool, stored []string, key_column string
 	}
 	return true
 }
+
+// A variable-width key can contain the same delimiter as the primary key.
+// Only fixed-width scalar encodings have an unambiguous boundary on scans.
+pub fn query_key_covers_columns(key string, typ string, columns []string) bool {
+	return key != '' && columns.len == 1 && columns[0] == key
+		&& typ in ['bool_', 'i64_', 'f32_', 'f64_']
+}

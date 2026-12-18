@@ -47,7 +47,7 @@ fn index_options(spec TypedTableSpec, predicates []IndexRangePredicate, selectio
 			index:    index
 			position: i
 			score:    query_index_score(spec, index, filter, needed)
-			covers:   query_index_covers_selection(index, needed)
+			covers:   index.covers_projection(spec.table, needed)
 		}
 	}
 	return options
@@ -163,7 +163,7 @@ fn query_apply_index_choice(spec TypedTableSpec, request QueryRequest, choice In
 	if choice.selected < 0 { return plan_validated_query(spec, request) }
 	selected := choice.ranges[choice.selected]
 	index := query_index_by_name(spec, selected.index_name) or { return plan_validated_query(spec, request) }
-	plan := query_plan_for_indexed_filter_request(request, QueryBestFilterIndexMatch{ index: index, filter: request.filters[selected.filter_position] })
+	plan := query_plan_for_indexed_filter_request(spec, request, QueryBestFilterIndexMatch{ index: index, filter: request.filters[selected.filter_position] })
 	return QueryPlan{ ...plan, index_choice: choice }
 }
 

@@ -19,7 +19,7 @@ fn apply_index_choice(schema TableSchemaDef, request Request, choice storage.Ind
 	if choice.selected < 0 { return plan_validated_request(schema, request) }
 	selected := choice.ranges[choice.selected]
 	index := plan_index_by_name_query(schema, selected.index_name) or { return plan_validated_request(schema, request) }
-	plan := plan_for_indexed_filter_request(request, QueryBestFilterIndexMatch{ index: index, filter: request.filters[selected.filter_position] })
+	plan := plan_for_indexed_filter_request(schema, request, QueryBestFilterIndexMatch{ index: index, filter: request.filters[selected.filter_position] })
 	return Plan{ ...plan, index_choice: choice }
 }
 

@@ -4,14 +4,19 @@ import storage
 import time
 
 fn filtered_batch_request(schema TableSchemaDef, plan Plan, request Request) ?storage.IndexBatchRequest {
-	if plan.index_name == '' || (plan.limit <= 0 && plan.index_filter.op !in [.between, .before, .after]) {
+	if plan.index_name == '' {
 		return none
 	}
 	index := plan_index_by_name_query(schema, plan.index_name) or { return none }
 	if index.is_field_selector() || index.is_fts() || index.is_json_path() { return none }
+	columns := query_projected_fetch_columns_query(plan, request.select_columns)
+	if plan.limit <= 0 && plan.index_filter.op !in [.between, .before, .after]
+		&& (index.stores_row || !index.covers_projection(schema, columns)) {
+		return none
+	}
 	return storage.IndexBatchRequest{
 		recheck:     true
-		columns:     query_projected_fetch_columns_query(plan, request.select_columns)
+		columns:     columns
 		op:          if plan.index_filter.column_name == '' { 'ordered' } else { query_filter_op_name(plan.index_filter.op) }
 		value:       storage_value_query(plan.index_filter.value)
 		second:      storage_value_query(plan.index_filter.second_value)

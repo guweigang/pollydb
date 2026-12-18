@@ -5327,7 +5327,7 @@ pub fn (session DatabaseSession) lookup_index_ordered_projected(mut db Persisten
 
 pub fn (session DatabaseSession) lookup_index_projected(mut db PersistentDatabase, table_name string, index_name string, value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	mut reader := session.index_reader(mut db, table_name, index_name)!
-	if reader.index.can_cover_columns(columns) {
+	if reader.index.covers_projection(reader.codec.table, columns) {
 		return reader.find_rows_covering_projected(value, limit, columns)
 	}
 	if columns.len == 0 {
@@ -5347,7 +5347,7 @@ pub fn (session DatabaseSession) lookup_index_prefix(mut db PersistentDatabase, 
 
 pub fn (session DatabaseSession) lookup_index_prefix_projected(mut db PersistentDatabase, table_name string, index_name string, value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	mut reader := session.index_reader(mut db, table_name, index_name)!
-	return if reader.index.can_cover_columns(columns) {
+	return if reader.index.covers_projection(reader.codec.table, columns) {
 		reader.find_rows_covering_prefix_projected(value, limit, columns)
 	} else if columns.len > 0 {
 		reader.find_rows_prefix_projected(value, limit, columns)

@@ -10,6 +10,7 @@ fn (mut backend PollyBackend) choose_sql_scan(spec storage.TypedTableSpec, candi
 	mut best := 0
 	mut fallback := 0
 	mut best_entries := 0
+	mut best_lookups := 0
 	mut best_work := max_i64
 	mut measured := true
 	for i, candidate in candidates {
@@ -26,19 +27,20 @@ fn (mut backend PollyBackend) choose_sql_scan(spec storage.TypedTableSpec, candi
 				continue
 			}
 		}
-		work := if candidate.index.can_cover_columns(candidate.batch.columns) { i64(count) } else { i64(count) * 2 }
+		lookups := if candidate.index.covers_projection(spec.table, candidate.batch.columns) { 0 } else { count }
+		work := i64(count) + lookups
 		if work < best_work || (work == best_work && candidate.rank > candidates[best].rank) {
 			best = i
 			best_work = work
 			best_entries = count
+			best_lookups = lookups
 		}
 	}
 	if !measured { return candidates[fallback] }
-	return SqlIndexScan{ ...candidates[best], entries: best_entries }
+	return SqlIndexScan{ ...candidates[best], entries: best_entries, base_lookups: best_lookups }
 }
 
 fn (scan SqlIndexScan) cost_note() string {
 	if scan.entries < 0 { return '' }
-	lookups := if scan.index.can_cover_columns(scan.batch.columns) { 0 } else { scan.entries }
-	return ' ENTRIES ${scan.entries} BASE LOOKUPS ${lookups}'
+	return ' ENTRIES ${scan.entries} BASE LOOKUPS ${scan.base_lookups}'
 }

@@ -35,6 +35,7 @@ fn (mut probe BatchProbe) open_scan(table vsql.Table, request vsql.ScanRequest) 
 	probe.columns = request.columns
 	probe.hint = request.batch_hint
 	probe.first = 0
+	probe.base_rows = 0
 	spec := probe.PollyBackend.spec(table)!
 	mut rows := probe.PollyBackend.open_row_scan(table, spec, request)!
 	if mut rows is BatchedIndexScan {
@@ -175,12 +176,21 @@ fn test_single_column_range_batch_stops_at_both_endpoints() ! {
 		for row in rows { scores << row.get_int('SCORE')! }
 		expected := if hi == 43 { [43,43,42,42,41,41] } else if hi == 41 { [41,41] } else { []int{} }
 		assert scores == expected
-		assert probe.first == expected.len
+		assert probe.first == expected.len && probe.base_rows == 0
 		assert probe.hint == 8
 	}
 	mut page := sql.query('SELECT score FROM scores ORDER BY score DESC NULLS LAST FETCH FIRST 1 ROW ONLY')!
 	assert (page.next() or { panic('missing maximum') }).get_int('SCORE')! == 79
-	assert probe.first == 1
+	assert probe.first == 1 && probe.base_rows == 0
+	sql.query('BEGIN')!
+	sql.query('UPDATE scores SET score=124 WHERE score=0 AND id=0')!
+	page = sql.query('SELECT score FROM scores WHERE score=124')!
+	assert (page.next() or { panic('missing staged key') }).get_int('SCORE')! == 124
+	assert probe.first == 1 && probe.base_rows == 0
+	page = sql.query('SELECT id FROM scores WHERE score=124')!
+	assert (page.next() or { panic('missing staged row') }).get_int('ID')! == 0
+	assert probe.base_rows == 1
+	sql.query('ROLLBACK')!
 }
 
 fn test_index_descriptions_and_order_choices_are_execution_scoped() ! {
