@@ -1,6 +1,7 @@
 module storage
 
 import os
+import core
 import crypto.rand
 import strings
 import time
@@ -19,6 +20,7 @@ pub:
 	default_branch string
 mut:
 	engine                PersistentEngine
+	index_counts          core.FifoCache[int] = core.FifoCache[int]{capacity: 256}
 	published_catalog     ?&PublishedCatalog
 	catalog               map[string]TypedTableSpec
 	catalog_metadata      CatalogMetadata

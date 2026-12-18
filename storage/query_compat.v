@@ -143,6 +143,7 @@ pub:
 
 struct QueryPlan {
 pub:
+	index_choice      IndexChoice
 	table_name        string
 	strategy          string
 	index_name        string
@@ -442,7 +443,10 @@ fn (session DatabaseSession) query_page_profiled(mut db PersistentDatabase, requ
 	}
 	spec := session.table_spec(request.table_name)!
 	mut plan_sw := time.new_stopwatch()
-	plan := plan_query_request(spec, request)!
+	fallback := plan_query_request(spec, request)!
+	choice := session.choose_index(mut db, request.table_name, query_range_predicates(request),
+		request.select_columns, request.continuation_token)!
+	plan := query_apply_index_choice(spec, request, fallback, choice)
 	plan_ms := plan_sw.elapsed().milliseconds()
 	mut normalize_sw := time.new_stopwatch()
 	normalized := query_request_with_continuation_token(request, plan)!
@@ -468,7 +472,7 @@ fn (session TransactionSession) preview_query_plan(request QueryRequest) !QueryP
 	spec := session.working_set.transaction().specs[request.table_name] or {
 		return error('typed table not registered: ${request.table_name}')
 	}
-	return plan_query_request(spec, request)
+	return session.query_cost_plan(spec, request)
 }
 
 // Compatibility entrypoint. Prefer `query.preview_plan_details_in_transaction(...)` for new in-process callers.
@@ -479,7 +483,7 @@ fn (session TransactionSession) preview_query_plan_details(request QueryRequest)
 	spec := session.working_set.transaction().specs[request.table_name] or {
 		return error('typed table not registered: ${request.table_name}')
 	}
-	plan := plan_query_request(spec, request)!
+	plan := session.query_cost_plan(spec, request)!
 	return build_query_plan_preview(spec, map[string]AggregateProjectionDef{}, request, plan, true)
 }
 
@@ -504,7 +508,7 @@ fn (session TransactionSession) query_page_profiled(request QueryRequest) !Profi
 		return error('typed table not registered: ${request.table_name}')
 	}
 	mut plan_sw := time.new_stopwatch()
-	plan := plan_query_request(spec, request)!
+	plan := session.query_cost_plan(spec, request)!
 	plan_ms := plan_sw.elapsed().milliseconds()
 	mut normalize_sw := time.new_stopwatch()
 	normalized := query_request_with_continuation_token(request, plan)!

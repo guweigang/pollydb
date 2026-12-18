@@ -4,6 +4,7 @@ module storage
 // view). It resumes on the physical entry key, even when a batch has no hits.
 pub struct IndexBatchRequest {
 pub:
+	recheck     bool
 	columns     []string
 	op          string
 	value       ColumnValue
@@ -57,6 +58,19 @@ pub mut:
 	items  int
 }
 
+// Variable-width values are followed by '|'. A shorter value can sort
+// after an extension (e.g. "r|" after "rare|"). For predicates rechecked
+// on rows, include every possible proper prefix of the upper endpoint.
+// The first byte below '|' determines the largest such physical key.
+fn rechecked_upper_bound(prefix []u8, value []u8) ![]u8 {
+	for i in 1 .. value.len {
+		if value[i] < u8(`|`) {
+			return prefix_upper_bound(build_index_entry_key(prefix, value[..i], []))
+		}
+	}
+	return prefix_upper_bound(build_index_entry_key(prefix, value, []))
+}
+
 fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req IndexBatchRequest) !IndexBatchCursor {
 	mut start := prefix.clone()
 	mut end := prefix_upper_bound(prefix)!
@@ -81,6 +95,16 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 				end = prefix_upper_bound(build_index_entry_key(prefix, last, []))!
 			}
 			else { return error('unsupported index batch operator: ${req.op}') }
+		}
+		if req.recheck && column.typ in [.string_, .bytes_, .enum_, .datetime_] {
+			if req.op in ['after', 'between'] {
+				start = prefix.clone()
+				start << encoded
+			}
+			if req.op in ['before', 'between'] {
+				upper := if req.op == 'before' { encoded } else { TypedValueEncoder.encode_index_value(req.second, column)! }
+				end = rechecked_upper_bound(prefix, upper)!
+			}
 		}
 	}
 	if req.has_anchor {

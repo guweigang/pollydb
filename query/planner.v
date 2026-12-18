@@ -126,7 +126,7 @@ pub fn query_page_profiled(session Session, mut database Database, request Reque
 	}
 	spec := query_spec(session.session.table_spec(request.table_name)!, map[string]ProjectionDef{})
 	mut plan_sw := time.new_stopwatch()
-	plan := plan_request(spec, request)!
+	plan := session_cost_plan(session, mut database, spec, request)!
 	plan_ms := plan_sw.elapsed().milliseconds()
 	mut normalize_sw := time.new_stopwatch()
 	normalized := request_with_continuation_token(request, plan)!
@@ -149,7 +149,7 @@ pub fn preview_plan_in_transaction(session Transaction, request Request) !Plan {
 	if request.general_fts.index_name.len > 0 {
 		return error('general fts query requires database session')
 	}
-	return plan_request(query_spec(session.tx.table_spec(request.table_name)!,
+	return transaction_cost_plan(session, query_spec(session.tx.table_spec(request.table_name)!,
 		map[string]ProjectionDef{}), request)
 }
 
@@ -174,7 +174,7 @@ pub fn query_page_profiled_in_transaction(session Transaction, request Request) 
 	mut total_sw := time.new_stopwatch()
 	spec := query_spec(session.tx.table_spec(request.table_name)!, map[string]ProjectionDef{})
 	mut plan_sw := time.new_stopwatch()
-	plan := plan_request(spec, request)!
+	plan := transaction_cost_plan(session, spec, request)!
 	plan_ms := plan_sw.elapsed().milliseconds()
 	mut normalize_sw := time.new_stopwatch()
 	normalized := request_with_continuation_token(request, plan)!

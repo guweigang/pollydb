@@ -524,3 +524,56 @@ v -d batch_io -d profile_io -o /tmp/io-profile scripts/index_io_bench.v
 /tmp/io-before 10000 51
 /tmp/io-profile 10000 51
 ```
+
+## Snapshot-aware index selection
+
+`query.preview_plan_with_costs(session, mut db, request)` reads the same
+snapshot as execution. The transaction preview uses the working tree.
+Schema-only previews still use the static scores. Inspect
+`plan.index_choice.ranges` and `plan.index_choice.selected` for the physical
+ranges considered and the winning position. A position of -1 means the
+static plan was retained.
+
+With two or more eligible predicates, the planner compares the preferred
+ordinary index for each predicate. It counts entries using subtree counts
+and the two boundary paths, then adds one unit per expected primary row
+lookup. The previous score breaks ties. The estimate covers the whole
+candidate range before residual filtering and LIMIT. It is a relative work
+estimate, not a latency prediction. Variable-width bounds can include extra
+candidates because a value prefix can sort after a longer value in the
+physical encoding. The executor rechecks predicates and uses physical keys
+to resume a page. A continuation token pins the driving predicate, even
+when a different index becomes cheaper.
+
+Explicit manual anchors, ordered requests, field selectors and queries
+without competing eligible indexes keep their previous planning rules.
+Each database handle caches up to 256 counts, keyed by physical root CID
+and binary range endpoints. Endpoints over 1 KiB combined bypass the cache.
+Transactions count directly against their immutable working tree.
+
+The fixture has 10,000 rows in one region. A covering region index competes
+with a non-covering tag index. The rare tag occurs only on the last 20
+rows. Both queries request ten results and check the continuation flag
+and every returned primary key. Copy `scripts/index_cost_bench.v` into
+the baseline checkout and build one binary per revision.
+
+```sh
+v -o /tmp/index-cost scripts/index_cost_bench.v
+/tmp/index-cost
+```
+
+On macOS arm64 with default V builds, the table shows the median of three
+fresh processes per revision. Each process times the first page separately
+and then repeats that page 21 times. The common case follows the rare case,
+so its first query can reuse the region count. All times are microseconds.
+
+| Tag | Revision | Index | Candidates | Base rows | First | P50 | P95 |
+|---|---|---|---:|---:|---:|---:|---:|
+| Rare | `d351ce3` | region | 10,000 | 0 | 65,198 | 63,701 | 67,367 |
+| Rare | Cost-based | tag | 20 | 20 | 549 | 332 | 362 |
+| Common | `d351ce3` | region | 64 | 0 | 393 | 372 | 459 |
+| Common | Cost-based | region | 64 | 0 | 529 | 422 | 458 |
+
+The rare case is deliberately skewed, with all matches at the end of the
+original scan. The common case retains the original access path and pays
+50 µs more at P50 for the extra planning work on this fixture.

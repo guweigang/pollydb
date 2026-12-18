@@ -597,6 +597,7 @@ pub:
 
 pub struct Plan {
 pub:
+	index_choice      storage.IndexChoice
 	table_name        string
 	strategy          string
 	index_name        string

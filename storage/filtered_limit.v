@@ -3,12 +3,13 @@ module storage
 import time
 
 fn filtered_batch_request(spec TypedTableSpec, plan QueryPlan, request QueryRequest) ?IndexBatchRequest {
-	if plan.limit <= 0 || plan.index_name == '' {
+	if plan.index_name == '' || (plan.limit <= 0 && plan.index_filter.op !in [.between, .before, .after]) {
 		return none
 	}
 	index := query_index_by_name(spec, plan.index_name) or { return none }
 	if index.is_composite() || index.is_field_selector() || index.is_fts() || index.is_json_path() { return none }
 	return IndexBatchRequest{
+		recheck:     true
 		columns:     query_projected_fetch_columns(plan, request.select_columns)
 		op:          if plan.index_filter.column_name == '' { 'ordered' } else { query_filter_op_name(plan.index_filter.op) }
 		value:       plan.index_filter.value
@@ -22,17 +23,21 @@ fn filtered_batch_request(spec TypedTableSpec, plan QueryPlan, request QueryRequ
 
 fn stream_filtered_rows(root string, spec TypedTableSpec, plan QueryPlan, request QueryRequest, mut scan IndexBatchCursor, sw time.StopWatch) !ProfiledQueryRows {
 	mut matched := []TypedSchemaRow{}
-	mut size := if plan.post_filter_count > 0 { 64 } else if plan.limit < 512 { plan.limit + 1 } else { 512 }
+	mut size := if plan.limit <= 0 { 512 } else if plan.post_filter_count > 0 { 64 } else if plan.limit < 512 { plan.limit + 1 } else { 512 }
 	mut evaluated := 0
 	mut skipped := 0
 	mut filter_us := i64(0)
-	for matched.len <= plan.limit {
+	// A continuation already seeks past the physical key. Reapplying
+	// logical ordering would drop shorter values after their extensions.
+	seeked := request.continuation_token != '' && request.has_start_index_value && request.start_primary_key.len > 0
+	anchor_key := if seeked { []u8{} } else { request.start_primary_key }
+	for plan.limit <= 0 || matched.len <= plan.limit {
 		batch := scan.next_batch(size)!
 		if batch.len == 0 { break }
 		before := matched.len
 		filter_sw := time.new_stopwatch()
 		checked, ignored := filter_query_rows(root, spec.table, batch, request.filters,
-			request.start_primary_key, request.start_index_value, request.has_start_index_value,
+			anchor_key, request.start_index_value, request.has_start_index_value && !seeked,
 			plan.index_filter, plan.order_by, plan.limit, mut matched)!
 		filter_us += filter_sw.elapsed().microseconds()
 		evaluated += checked

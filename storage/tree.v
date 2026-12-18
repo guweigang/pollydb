@@ -1537,22 +1537,19 @@ fn Tree.count_range_node_in_byte_store(current_cid []u8, start_key []u8, end_key
 		stop := if end_key.len == 0 { layout.item_count } else { layout.bound_index(end_key, false) }
 		return if stop > first { stop - first } else { 0 }
 	}
+	// Only the first and last intersecting children can be partial.
+	first := layout.choose_child_index_for_key(start_key)
+	stop := if end_key.len == 0 { layout.item_count } else { layout.bound_index(end_key, false) }
+	if first >= stop { return 0 }
 	mut total := 0
-	for idx in 0 .. layout.item_count {
-		child_lower := layout.key_view(idx)
-		child_upper := if idx + 1 < layout.item_count {
-			layout.key_view(idx + 1)
-		} else {
-			subtree_upper
-		}
-		if end_key.len > 0 && compare_key_bytes(child_lower, end_key) >= 0 {
-			break
-		}
-		if child_upper.len > 0 && compare_key_bytes(child_upper, start_key) <= 0 {
+	for idx in first .. stop {
+		if idx > first && idx + 1 < stop {
+			total += layout.child_item_count(idx)!
 			continue
 		}
-		if compare_key_bytes(child_lower, start_key) >= 0 && (end_key.len == 0
-			|| (child_upper.len > 0 && compare_key_bytes(child_upper, end_key) <= 0)) {
+		child_upper := if idx + 1 < layout.item_count { layout.key_view(idx + 1) } else { subtree_upper }
+		if (idx > first || compare_key_bytes(layout.key_view(idx), start_key) >= 0)
+			&& (end_key.len == 0 || (child_upper.len > 0 && compare_key_bytes(child_upper, end_key) <= 0)) {
 			total += layout.child_item_count(idx)!
 			continue
 		}
