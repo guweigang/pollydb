@@ -19,6 +19,8 @@ const usage = 'Usage:
   pollyd --db NAME=ENGINE[:PATH] [--db NAME=ENGINE[:PATH] ...]
          [--pg-port PORT] [--http-addr ADDR]
   pollyd --config PATH [OPTIONS]
+  pollyd blob-migrate --config PATH [--apply [--prune-local]]
+  pollyd blob-gc --config PATH [--apply --exclusive-prefix]
   pollyd s3-import --config PATH --database NAME --from REPOSITORY
 
 PostgreSQL listens on 127.0.0.1:5432 by default.
@@ -38,6 +40,7 @@ struct DaemonOptions {
 	trust_local        bool
 	s3                 S3Options
 	s3_api             S3ApiOptions
+	blob_store         S3Options
 }
 
 fn parse_daemon_options(args []string) !DaemonOptions {
@@ -108,6 +111,9 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 		return error('Polly-Link S3 sync requires authenticated pollyd')
 	}
 	validate_database_mounts(databases, s3)!
+	if config.blob_store.uri != '' && databases.len == 0 && (engine != .pollytree || positional.len == 0) {
+		return error('blob_store requires explicit local PollyTree repositories')
+	}
 	if databases.len > 0 {
 		if positional.len != 0 || explicit_engine {
 			return error('--db cannot be combined with --engine or positional database arguments')
@@ -117,6 +123,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 			pg_port:     pg_port
 			trust_local: trust_local
 			s3:          s3
+			blob_store:  config.blob_store
 			s3_api:      config.s3_api
 			http_addr:   if http_addr != '' { http_addr } else { '127.0.0.1:19191' }
 		}
@@ -152,6 +159,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				} else {
 					os.getwd()
 				}
+				blob_store:  config.blob_store
 				s3_api:      config.s3_api
 				branch:      if positional.len > 1 { positional[1] } else { '' }
 				http_addr:   if positional.len > 2 {
@@ -243,6 +251,16 @@ fn run_daemon(options DaemonOptions) ! {
 	if secured && options.trust_local {
 		return error('trusted local mode is unavailable after PollyHub initialization')
 	}
+	roots := blob_roots(options)!
+	mut blob_locks := lock_blob_roots(roots, options.blob_store.jobs.exclusive || options.blob_store.jobs.migrate)!
+	defer {
+		for mut guard_file in blob_locks { guard_file.release() }
+	}
+	for root in roots {
+		storage.mount_blob_s3(root, options.blob_store.object_store()!, options.blob_store.cache_dir,
+			options.blob_store.cache_max_bytes)!
+	}
+	storage.start_blob_jobs(roots, options.blob_store.jobs)!
 	if options.discover_from_meta {
 		run_meta_databases(options, secured)!
 		return
@@ -282,6 +300,13 @@ fn main() {
 	args := if os.args.len > 1 && os.args[1] == '--' { os.args[2..] } else { os.args[1..] }
 	if args.len > 0 && args[0] in ['-h', '--help', 'help'] {
 		println(usage)
+		return
+	}
+	if args.len > 0 && args[0] in ['blob-migrate', 'blob-gc'] {
+		run_blob_maintenance(args[0], args[1..]) or {
+			eprintln('pollyd: ${err}')
+			exit(1)
+		}
 		return
 	}
 	if args.len > 0 && args[0] == 's3-import' {

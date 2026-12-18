@@ -1,5 +1,6 @@
 module main
 
+import encoding.hex
 import encoding.utf8
 import net
 import net.http
@@ -119,6 +120,34 @@ fn (api S3ApiHandler) dispatch(req http.Request, payload S3ApiPayload, mut trans
 	if key == '' && req.method == .delete && query.len == 0 {
 		return api.delete_bucket(req, name, entry, state, user)
 	}
+	if key == '_storage' && req.method in [.get, .post] {
+		state.authorize(user,entry.id,.admin) or {
+			return s3_api_error(req,.forbidden,'AccessDenied','Database admin required')
+		}
+		if entry.is_s3() { return s3_api_error(req,.not_implemented,'NotImplemented','Local repository required') }
+		if req.method == .post {
+			if query.len != 1 || 'action' !in query || req.data.len != 0 {
+				return s3_api_error(req,.bad_request,'InvalidArgument','Expected one storage action')
+			}
+			storage.control_blobs(entry.location,query['action'],user.sysadmin) or {
+				match err.code() {
+					400 { return s3_api_error(req,.bad_request,'InvalidArgument','Invalid storage action') }
+					403 { return s3_api_error(req,.forbidden,'AccessDenied','System admin required') }
+					409 { return s3_api_error(req,.conflict,'Conflict','Storage operation unavailable') }
+					else { return s3_api_error(req,.service_unavailable,'ServiceUnavailable','Storage operation failed') }
+				}
+			}
+			return http.new_response(status:.no_content)
+		}
+		body := storage.blob_status(entry.location,query['offset'].int(),query['history'].int(),user.sysadmin) or {
+			if err.code() == 403 { return s3_api_error(req,.forbidden,'AccessDenied','System admin required') }
+			return s3_api_error(req,.service_unavailable,'ServiceUnavailable','Storage status unavailable')
+		}
+		mut response := http.new_response(status:.ok,body:body)
+		response.header.set(.content_type,'application/json')
+		response.header.set(.cache_control,'no-store')
+		return response
+	}
 	operation := s3_api_multipart_operation(req.method, query)
 	state.authorize(user, entry.id, if req.method in [.put, .post, .delete] {
 		.writer
@@ -151,8 +180,22 @@ fn (api S3ApiHandler) dispatch(req http.Request, payload S3ApiPayload, mut trans
 	}
 
 	if operation != .none && key != '' {
-		location := s3_api_object_location(key) or {
-			return s3_api_error(req, .bad_request, 'InvalidArgument', 'Invalid multipart object path')
+		remote := if mounted.entry.id != '' {
+			?storage.S3MountedRepository(mounted.repository)
+		} else {
+			none
+		}
+		// Keep branch credentials and user filenames out of proxy request URLs.
+		location := if operation == .upload && key == '_parts' {
+			mut repo := storage.S3MultipartRepository.new(entry.location, remote)
+			target := repo.part_target(query['uploadId'], user.name) or {
+				return s3_api_multipart_error(req, err)
+			}
+			S3ApiLocation{ branch: target.branch, key: target.key }
+		} else {
+			s3_api_object_location(key) or {
+				return s3_api_error(req, .bad_request, 'InvalidArgument', 'Invalid multipart object path')
+			}
 		}
 		if location.commit != '' {
 			return s3_api_error(req, .method_not_allowed, 'MethodNotAllowed', 'Commit snapshots are immutable')
@@ -162,17 +205,16 @@ fn (api S3ApiHandler) dispatch(req http.Request, payload S3ApiPayload, mut trans
 				return s3_api_error(req, .forbidden, 'AccessDenied', 'Branch is protected')
 			}
 		}
-		remote := if mounted.entry.id != '' {
-			?storage.S3MountedRepository(mounted.repository)
-		} else {
-			none
-		}
 		return s3_api_multipart(req, operation, query, name, location, user.name, entry.location, remote, payload, api.config.multipart_ttl_seconds)
 	}
 	if key == '' && req.method == .head && query.len == 0 {
 		mut response := http.new_response(status: .ok)
 		response.header.add_custom('x-amz-bucket-region', api.config.region) or {}
 		return response
+	}
+	if key == '_download' && req.method in [.get, .head] && query.len == 2
+		&& 'commit' in query && ('file' in query || 'blob' in query) && mounted.entry.id == '' {
+		return studio_download(req, entry.location, query, mut transfer)
 	}
 	list := key == '' && req.method == .get && query['list-type'] == '2'
 	if !list && (key == '' || query.len > 0 || req.method !in [.put, .delete, .get, .head]) {
@@ -406,6 +448,37 @@ fn s3_api_etag_match(header string, etag string) bool {
 fn s3_api_get_object(req http.Request, root string, mut db storage.PersistentDatabase, location S3ApiLocation, mut transfer S3ApiTransfer) http.Response {
 	cid := db.s3_endpoint_snapshot(location.branch, location.commit) or { return s3_api_repository_error(req, err) }
 	object := db.s3_endpoint_object(cid, location.key) or { return s3_api_repository_error(req, err) }
+	return s3_api_serve_object(req, root, cid, object, mut transfer)
+}
+
+fn studio_download(req http.Request, root string, query map[string]string, mut transfer S3ApiTransfer) http.Response {
+	mut db := storage.PersistentDatabase.open_published(root, detect_default_branch(root)) or {
+		return s3_api_repository_error(req, err)
+	}
+	defer { db.close_without_checkpoint() }
+	cid := db.s3_endpoint_snapshot('', query['commit']) or { return s3_api_repository_error(req, err) }
+	object := if 'blob' in query {
+		ref := db.blob_store().download_ref(query['blob'], cid) or {
+			return s3_api_error(req, .forbidden, 'AccessDenied', 'Invalid or expired BLOB download')
+		}
+		storage.S3EndpointObject{digest: ref.digest, size: ref.size, etag: '"' + ref.digest + '"'}
+	} else {
+		key := hex.decode(query['file']) or {
+			return s3_api_error(req,.bad_request,'InvalidArgument','Invalid file key')
+		}
+		db.s3_endpoint_object(cid, key.bytestr()) or { return s3_api_repository_error(req, err) }
+	}
+	mut response := s3_api_serve_object(req, root, cid, object, mut transfer)
+	// Untrusted uploads must never become executable same-origin documents.
+	response.header.set(.content_type, 'application/octet-stream')
+	response.header.set(.content_disposition, 'attachment')
+	response.header.set(.cache_control, 'private, no-store')
+	response.header.add_custom('X-Content-Type-Options', 'nosniff') or {}
+	response.header.add_custom('Content-Security-Policy', "default-src 'none'; sandbox") or {}
+	return response
+}
+
+fn s3_api_serve_object(req http.Request, root string, cid string, object storage.S3EndpointObject, mut transfer S3ApiTransfer) http.Response {
 	if_match := s3_api_header(req, 'If-Match')
 	if if_match != '' && !s3_api_etag_match(if_match, object.etag) {
 		return s3_api_repository_error(req, error_with_code('object precondition failed', 412))
@@ -415,7 +488,11 @@ fn s3_api_get_object(req http.Request, root string, mut db storage.PersistentDat
 		response.header.set(.etag, object.etag)
 		return response
 	}
-	range := s3_api_header(req, 'Range')
+	validator := s3_api_header(req, 'If-Range')
+	range := if req.method == .get && (validator == '' || validator == object.etag
+		|| (object.modified > 0 && validator == time.unix(object.modified).http_header_string())) {
+		s3_api_header(req, 'Range')
+	} else { '' }
 	start, end := if range == '' {
 		i64(0), object.size
 	} else {
@@ -441,7 +518,9 @@ fn s3_api_get_object(req http.Request, root string, mut db storage.PersistentDat
 		object.content_type
 	})
 	response.header.set(.etag, object.etag)
-	response.header.set(.last_modified, time.unix(object.modified).http_header_string())
+	if object.modified > 0 {
+		response.header.set(.last_modified, time.unix(object.modified).http_header_string())
+	}
 	response.header.set(.accept_ranges, 'bytes')
 	response.header.add_custom('x-polly-commit', cid) or {}
 	if range != '' && req.method == .get {

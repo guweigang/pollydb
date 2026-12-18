@@ -14,10 +14,13 @@ mut:
 	databases   []NamedDatabase
 	s3          S3Options
 	s3_api      S3ApiOptions
+	blob_store  S3Options
 }
 
 struct S3Options {
 mut:
+	cache_max_bytes i64 = 1073741824
+	jobs storage.BlobMaintenanceOptions
 	uri         string
 	region      string
 	selector    []string
@@ -87,6 +90,7 @@ fn read_daemon_config(path string) !DaemonConfig {
 			}
 			'databases' { config.databases = read_config_mounts(value, base)! }
 			's3' { config.s3 = read_s3_config(value, base)! }
+			'blob_store' { config.blob_store = read_blob_store_config(value, base)! }
 			's3_api' { config.s3_api = read_s3_api_config(value, base)! }
 			else { return error('unknown field ${field}') }
 		}
