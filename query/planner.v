@@ -863,6 +863,10 @@ struct QueryBestFilterIndexMatch {
 fn plan_request(spec QuerySpec, request Request) !Plan {
 	schema := spec.schema
 	validate_request_for_schema(schema, request)!
+	return plan_validated_request(schema, request)
+}
+
+fn plan_validated_request(schema TableSchemaDef, request Request) !Plan {
 	if request.order_by.column_name.len > 0 && request.filters.len == 0 {
 		return plan_for_order_only_request(schema, request)
 	}

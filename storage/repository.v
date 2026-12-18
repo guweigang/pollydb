@@ -1324,6 +1324,8 @@ pub fn PersistentRepository.recovery_status(root_dir string) !PersistentReposito
 
 pub fn (mut persistent PersistentRepository) close_without_checkpoint() {
 	defer {
+		persistent.node_store.read_cache = none
+		persistent.commit_store.recent = Commit{}
 		persistent.node_store.chunks.close_without_checkpoint()
 		persistent.commit_store.chunks.close_without_checkpoint()
 	}

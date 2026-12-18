@@ -1,5 +1,6 @@
 module storage
 
+import core
 import crypto.sha256
 import os
 import sync
@@ -174,6 +175,7 @@ pub fn PersistentDatabase.open_catalog_snapshot(root_dir string, default_branch 
 	return PersistentDatabase{
 		...snapshot.database
 		published_catalog:  snapshot
+		index_counts:       core.FifoCache[int]{capacity: snapshot.database.index_counts.capacity}
 		markdown_sources:   map[string]string{}
 		markdown_fts_texts: map[string]string{}
 	}

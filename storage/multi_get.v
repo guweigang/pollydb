@@ -27,7 +27,7 @@ pub fn Tree.multi_get_in_byte_store(root_cid string, keys [][]u8, mut store Node
 }
 
 fn multi_get_node(cid []u8, keys []LookupKey, mut store NodeByteStore, mut out []KVPair) ! {
-	layout := NodeLayout.from_bytes(store.get_bytes(cid)!)!
+	layout := read_node_layout(cid, mut store)!
 	mut idx := 0
 	if layout.kind == .leaf {
 		for k in keys {

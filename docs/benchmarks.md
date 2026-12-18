@@ -577,3 +577,54 @@ so its first query can reuse the region count. All times are microseconds.
 The rare case is deliberately skewed, with all matches at the end of the
 original scan. The common case retains the original access path and pays
 50 µs more at P50 for the extra planning work on this fixture.
+
+## Reusing immutable nodes across snapshots
+
+Each open persistent node store shares a FIFO of serialized nodes across
+its byte readers. It holds at most 1,024 entries and 2 MiB of CIDs plus
+payloads. Map and queue overhead and live scan frames are additional.
+Pending journal data takes precedence and bypasses the cache. Only successful
+file reads populate it. Separate store opens start empty. Public byte reads
+and query results own their buffers. Internal tree traversals use immutable
+views and can finish even after an entry is evicted.
+
+`PersistentNodeStore.read_cache_stats()` reports hits, misses, evictions,
+entry count, accounted bytes and both limits. Full tree loads through
+`NodeStore.get` bypass this byte cache. The commit store also retains one
+decoded persisted commit up to 64 KiB serialized, keyed by CID. Readers
+resolve the current branch head on each checkout.
+
+The fixture alternates 16 roots over 10,000 keys, changing only the last
+record between roots. It measures a fixed key followed by scattered keys
+in the unchanged portion of the tree. Each group warms up for 100 lookups
+and times 2,000 more. The cost-planning fixture repeats the two LIMIT 10
+queries from the previous section. Validation and fixture creation are
+outside both timers.
+
+Copy `scripts/snapshot_cache_bench.v` to the baseline checkout at `50580e0`
+and omit `-d cache_stats` there. Compile both programs per revision.
+
+```sh
+v -d cache_stats -o /tmp/snapshot-cache scripts/snapshot_cache_bench.v
+v -o /tmp/index-cost scripts/index_cost_bench.v
+/tmp/snapshot-cache
+/tmp/index-cost
+```
+
+Each pair is P50 / P95 in microseconds. Results use the medians of
+three process percentiles per revision on macOS arm64, default V builds.
+
+| Workload | `50580e0` | Updated |
+|---|---:|---:|
+| Fixed key across roots | 12.042 / 14.666 | 5.791 / 6.125 |
+| Scattered keys across roots | 11.417 / 12.375 | 5.667 / 6.666 |
+| Repeated rare tag page | 345 / 386 | 293 / 332 |
+| Repeated common tag page | 454 / 483 | 409 / 452 |
+
+The node fixture recorded 8,270 hits and 130 misses, including warm-up.
+All 130 entries fit in 1,047,568 accounted bytes and no eviction occurred.
+This measures a working set that fits in the cache. The planner now defers
+static fallback construction and builds bounds only for competing ranges
+under consideration. The repeated page timings include both optimizations.
+Median first-page time for the rare tag rose from 554 to 568 µs, while the
+first common tag page fell from 567 to 498 µs.

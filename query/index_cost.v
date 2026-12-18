@@ -15,19 +15,19 @@ fn range_predicates(request Request) []storage.IndexRangePredicate {
 	})
 }
 
-fn apply_index_choice(schema TableSchemaDef, request Request, fallback Plan, choice storage.IndexChoice) Plan {
-	if choice.selected < 0 { return fallback }
+fn apply_index_choice(schema TableSchemaDef, request Request, choice storage.IndexChoice) !Plan {
+	if choice.selected < 0 { return plan_validated_request(schema, request) }
 	selected := choice.ranges[choice.selected]
-	index := plan_index_by_name_query(schema, selected.index_name) or { return fallback }
+	index := plan_index_by_name_query(schema, selected.index_name) or { return plan_validated_request(schema, request) }
 	plan := plan_for_indexed_filter_request(request, QueryBestFilterIndexMatch{ index: index, filter: request.filters[selected.filter_position] })
 	return Plan{ ...plan, index_choice: choice }
 }
 
 fn session_cost_plan(session Session, mut db Database, spec QuerySpec, request Request) !Plan {
-	fallback := plan_request(spec, request)!
-	if request.filters.len < 2 { return fallback }
+	if request.filters.len < 2 { return plan_request(spec, request) }
+	validate_request_for_schema(spec.schema, request)!
 	choice := session.session.choose_index(mut db.db, request.table_name, range_predicates(request), request.select_columns, request.continuation_token)!
-	return apply_index_choice(spec.schema, request, fallback, choice)
+	return apply_index_choice(spec.schema, request, choice)
 }
 
 // Unlike a schema-only preview, this reads the session's snapshot.
@@ -38,8 +38,8 @@ pub fn preview_plan_with_costs(session Session, mut db Database, request Request
 }
 
 fn transaction_cost_plan(session Transaction, spec QuerySpec, request Request) !Plan {
-	fallback := plan_request(spec, request)!
-	if request.filters.len < 2 { return fallback }
+	if request.filters.len < 2 { return plan_request(spec, request) }
+	validate_request_for_schema(spec.schema, request)!
 	choice := session.tx.choose_index(request.table_name, range_predicates(request), request.select_columns, request.continuation_token)!
-	return apply_index_choice(spec.schema, request, fallback, choice)
+	return apply_index_choice(spec.schema, request, choice)
 }

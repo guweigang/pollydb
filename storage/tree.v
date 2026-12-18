@@ -1238,8 +1238,7 @@ pub fn Tree.lookup_in_byte_store(root_cid string, key []u8, mut node_store NodeB
 }
 
 pub fn Tree.total_count_in_byte_store(root_cid string, mut node_store NodeByteStore) !int {
-	node_data := node_store.get_bytes(root_cid.bytes())!
-	layout := NodeLayout.from_bytes(node_data)!
+	layout := read_node_layout(root_cid.bytes(), mut node_store)!
 	return layout.subtree_count()
 }
 
@@ -1248,8 +1247,7 @@ pub fn Tree.lookup_in_byte_store_with_stats(root_cid string, key []u8, mut node_
 	mut path_depth := 0
 	mut nodes_read := 0
 	for {
-		node_data := node_store.get_bytes(current_cid)!
-		layout := NodeLayout.from_bytes(node_data)!
+		layout := read_node_layout(current_cid, mut node_store)!
 		nodes_read++
 		path_depth++
 		if layout.kind == .leaf {
@@ -1284,7 +1282,7 @@ fn Tree.descend_byte_path(root_cid []u8, key []u8, rightmost bool, mut path []By
 	mut current_cid := root_cid.clone()
 	mut nodes_read := 0
 	for {
-		layout := NodeLayout.from_bytes(node_store.get_bytes(current_cid)!)!
+		layout := read_node_layout(current_cid, mut node_store)!
 		nodes_read++
 		if layout.kind == .leaf {
 			path << ByteStorePathStep{ layout: layout, selected_idx: -1 }
@@ -1530,8 +1528,7 @@ pub fn Tree.sum_i64_column_range_in_byte_store(root_cid string, start_key []u8, 
 }
 
 fn Tree.count_range_node_in_byte_store(current_cid []u8, start_key []u8, end_key []u8, subtree_upper []u8, mut node_store NodeByteStore) !int {
-	node_data := node_store.get_bytes(current_cid)!
-	layout := NodeLayout.from_bytes(node_data)!
+	layout := read_node_layout(current_cid, mut node_store)!
 	if layout.kind == .leaf {
 		first := layout.bound_index(start_key, false)
 		stop := if end_key.len == 0 { layout.item_count } else { layout.bound_index(end_key, false) }

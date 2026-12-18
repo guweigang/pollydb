@@ -32,10 +32,9 @@ struct IndexOption {
 	position int
 	score    int
 	covers   bool
-	bounds   IndexBatchCursor
 }
 
-fn index_options(spec TypedTableSpec, predicates []IndexRangePredicate, selection []string) ![]IndexOption {
+fn index_options(spec TypedTableSpec, predicates []IndexRangePredicate, selection []string) []IndexOption {
 	needed := core.query_fetch_columns(selection, predicates.map(it.column), '')
 	mut options := []IndexOption{}
 	for i, pred in predicates {
@@ -44,14 +43,11 @@ fn index_options(spec TypedTableSpec, predicates []IndexRangePredicate, selectio
 		if index.is_field_selector() || index.is_json_path() || index.is_embedding() || index.is_fts() || index.is_composite() {
 			continue
 		}
-		prefix := database_index_entry_prefix(spec.table.storage_name(), index.name)
-		bounds := new_index_batch(prefix, index, index.value_column(spec.table)!, IndexBatchRequest{ recheck: true, op: pred.op, value: pred.value, second: pred.second })!
 		options << IndexOption{
 			index:    index
 			position: i
 			score:    query_index_score(spec, index, filter, needed)
 			covers:   query_index_covers_selection(index, needed)
-			bounds:   bounds
 		}
 	}
 	return options
@@ -73,7 +69,7 @@ fn index_range_count(root string, start []u8, end []u8, mut store NodeByteStore,
 
 // Read only the two boundary paths. Interior subtrees contribute their
 // recorded item counts. LIMIT cannot cap the range before residual filters.
-fn choose_index_ranges(options []IndexOption, predicates []IndexRangePredicate, token string, roots []string, mut store NodeByteStore, mut cache core.FifoCache[int]) !IndexChoice {
+fn choose_index_ranges(spec TypedTableSpec, options []IndexOption, predicates []IndexRangePredicate, token string, roots []string, mut store NodeByteStore, mut cache core.FifoCache[int]) !IndexChoice {
 	mut ranges := []IndexRangeCost{}
 	mut selected := -1
 	mut best_score := -1
@@ -87,7 +83,9 @@ fn choose_index_ranges(options []IndexOption, predicates []IndexRangePredicate, 
 		if token.len > 0 && (anchor.column_name != pred.column || anchor.query_kind != pred.op) {
 			continue
 		}
-		bounds := option.bounds
+		index := option.index
+		prefix := database_index_entry_prefix(spec.table.storage_name(), index.name)
+		bounds := new_index_batch(prefix, index, index.value_column(spec.table)!, IndexBatchRequest{ recheck: true, op: pred.op, value: pred.value, second: pred.second })!
 		root := roots[i]
 		count := if bounds.done || root.len == 0 {
 			0
@@ -113,7 +111,7 @@ fn choose_index_ranges(options []IndexOption, predicates []IndexRangePredicate, 
 pub fn (session DatabaseSession) choose_index(mut db PersistentDatabase, table string, predicates []IndexRangePredicate, selection []string, token string) !IndexChoice {
 	if predicates.len < 2 { return IndexChoice{} }
 	spec := session.table_spec(table)!
-	options := index_options(spec, predicates, selection)!
+	options := index_options(spec, predicates, selection)
 	if options.len < 2 { return IndexChoice{} }
 	commit := if session.commit_cid != '' {
 		db.engine.commit_by_cid(session.commit_cid)!
@@ -124,7 +122,7 @@ pub fn (session DatabaseSession) choose_index(mut db PersistentDatabase, table s
 	for option in options {
 		roots << typed_index_reader_index_root_cid(commit, spec.table.storage_name(), option.index.name, commit.root_cid)
 	}
-	return choose_index_ranges(options, predicates, token, roots, mut db.engine.repository.node_store, mut db.index_counts)
+	return choose_index_ranges(spec, options, predicates, token, roots, mut db.engine.repository.node_store, mut db.index_counts)
 }
 
 struct TransactionRangeStore {
@@ -138,13 +136,14 @@ fn (mut store TransactionRangeStore) get_bytes(cid []u8) ![]u8 {
 
 pub fn (session TransactionSession) choose_index(table string, predicates []IndexRangePredicate, selection []string, token string) !IndexChoice {
 	if predicates.len < 2 { return IndexChoice{} }
-	options := index_options(session.table_spec(table)!, predicates, selection)!
+	spec := session.table_spec(table)!
+	options := index_options(spec, predicates, selection)
 	if options.len < 2 { return IndexChoice{} }
 	tree := session.working_set.transaction().current_tree()
 	mut store := TransactionRangeStore{ nodes: tree.nodes }
 	roots := []string{len: options.len, init: tree.root.cid}
 	mut cache := core.FifoCache[int]{}
-	return choose_index_ranges(options, predicates, token, roots, mut store, mut cache)
+	return choose_index_ranges(spec, options, predicates, token, roots, mut store, mut cache)
 }
 
 fn query_range_predicates(request QueryRequest) []IndexRangePredicate {
@@ -160,17 +159,17 @@ fn query_range_predicates(request QueryRequest) []IndexRangePredicate {
 	})
 }
 
-fn query_apply_index_choice(spec TypedTableSpec, request QueryRequest, fallback QueryPlan, choice IndexChoice) QueryPlan {
-	if choice.selected < 0 { return fallback }
+fn query_apply_index_choice(spec TypedTableSpec, request QueryRequest, choice IndexChoice) !QueryPlan {
+	if choice.selected < 0 { return plan_validated_query(spec, request) }
 	selected := choice.ranges[choice.selected]
-	index := query_index_by_name(spec, selected.index_name) or { return fallback }
+	index := query_index_by_name(spec, selected.index_name) or { return plan_validated_query(spec, request) }
 	plan := query_plan_for_indexed_filter_request(request, QueryBestFilterIndexMatch{ index: index, filter: request.filters[selected.filter_position] })
 	return QueryPlan{ ...plan, index_choice: choice }
 }
 
 fn (session TransactionSession) query_cost_plan(spec TypedTableSpec, request QueryRequest) !QueryPlan {
-	fallback := plan_query_request(spec, request)!
-	if request.filters.len < 2 { return fallback }
+	if request.filters.len < 2 { return plan_query_request(spec, request) }
+	validate_query_request(spec, request)!
 	choice := session.choose_index(request.table_name, query_range_predicates(request), request.select_columns, request.continuation_token)!
-	return query_apply_index_choice(spec, request, fallback, choice)
+	return query_apply_index_choice(spec, request, choice)
 }

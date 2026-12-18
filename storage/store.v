@@ -20,6 +20,7 @@ mut:
 pub struct PersistentNodeStore {
 mut:
 	complete_root         string
+	read_cache            ?&NodeReadCache
 	chunks                ChunkStore
 	journal_records       []u8
 	journaled_record_size int
@@ -51,6 +52,7 @@ pub fn MemoryNodeStore.new() MemoryNodeStore {
 
 pub fn PersistentNodeStore.open(path string) !PersistentNodeStore {
 	return PersistentNodeStore{
+		read_cache:            &NodeReadCache{}
 		chunks:                ChunkStore.open(path)!
 		journal_records:       []u8{}
 		journaled_record_size: 0
@@ -60,6 +62,7 @@ pub fn PersistentNodeStore.open(path string) !PersistentNodeStore {
 
 pub fn PersistentNodeStore.open_high_throughput(path string) !PersistentNodeStore {
 	return PersistentNodeStore{
+		read_cache:            &NodeReadCache{}
 		chunks:                ChunkStore.open_high_throughput(path)!
 		journal_records:       []u8{}
 		journaled_record_size: 0
@@ -91,11 +94,13 @@ pub fn (mut store MemoryNodeStore) put_tree(tree Tree) ! {
 
 pub fn (mut store PersistentNodeStore) close() {
 	store.flush_pending() or {}
+	store.read_cache = none
 	store.chunks.close()
 }
 
 pub fn (mut store PersistentNodeStore) close_without_checkpoint() {
 	store.flush_pending() or {}
+	store.read_cache = none
 	store.chunks.close_without_checkpoint()
 }
 
@@ -178,11 +183,21 @@ pub fn (mut store PersistentNodeStore) get(cid string) !Node {
 }
 
 pub fn (mut store PersistentNodeStore) get_bytes(cid []u8) ![]u8 {
+	return store.read_bytes_view(cid)!.clone()
+}
+
+fn (mut store PersistentNodeStore) read_bytes_view(cid []u8) ![]u8 {
 	key := cid.bytestr()
 	if key in store.pending {
-		return (store.pending[key] or { []u8{} }).clone()
+		return store.pending[key] or { []u8{} }
 	}
-	return store.chunks.get(cid)
+	// Journal overlays always take precedence. Only successful file reads
+	// are shared, so a miss never hides data published later.
+	mut cache := store.read_cache or { return store.chunks.get(cid) }
+	if data := cache.get(key) { return data }
+	data := store.chunks.get(cid)!
+	cache.put(key, data)
+	return data
 }
 
 pub fn (store PersistentNodeStore) has(cid string) bool {

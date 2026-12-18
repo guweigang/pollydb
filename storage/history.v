@@ -53,6 +53,7 @@ mut:
 
 pub struct PersistentCommitStore {
 mut:
+	recent                Commit
 	chunks                ChunkStore
 	journal_records       []u8
 	journaled_record_size int
@@ -115,11 +116,13 @@ pub fn (store MemoryCommitStore) has(cid string) bool {
 
 pub fn (mut store PersistentCommitStore) close() {
 	store.flush_pending() or {}
+	store.recent = Commit{}
 	store.chunks.close()
 }
 
 pub fn (mut store PersistentCommitStore) close_without_checkpoint() {
 	store.flush_pending() or {}
+	store.recent = Commit{}
 	store.chunks.close_without_checkpoint()
 }
 
@@ -188,8 +191,25 @@ pub fn (mut store PersistentCommitStore) get(cid string) !Commit {
 	if cid in store.pending {
 		return Commit.from_data(store.pending[cid] or { []u8{} })
 	}
+	// Planning and execution resolve the branch separately. Reuse only
+	// immutable persisted commits, never the mutable branch-to-CID mapping.
+	if cid != '' && store.recent.cid == cid {
+		return store.recent.copy_for_reader()
+	}
 	data := store.chunks.get(cid.bytes())!
-	return Commit.from_data(data)
+	commit := Commit.from_data(data)!
+	if data.len <= 65536 && commit.cid == cid {
+		store.recent = commit.copy_for_reader()
+	}
+	return commit
+}
+
+fn (commit Commit) copy_for_reader() Commit {
+	return Commit{
+		...commit
+		parent_cids: commit.parent_cids.clone()
+		virtual_roots: commit.virtual_roots.clone()
+	}
 }
 
 pub fn (store PersistentCommitStore) has(cid string) bool {

@@ -443,10 +443,10 @@ fn (session DatabaseSession) query_page_profiled(mut db PersistentDatabase, requ
 	}
 	spec := session.table_spec(request.table_name)!
 	mut plan_sw := time.new_stopwatch()
-	fallback := plan_query_request(spec, request)!
+	validate_query_request(spec, request)!
 	choice := session.choose_index(mut db, request.table_name, query_range_predicates(request),
 		request.select_columns, request.continuation_token)!
-	plan := query_apply_index_choice(spec, request, fallback, choice)
+	plan := query_apply_index_choice(spec, request, choice)!
 	plan_ms := plan_sw.elapsed().milliseconds()
 	mut normalize_sw := time.new_stopwatch()
 	normalized := query_request_with_continuation_token(request, plan)!
@@ -2845,6 +2845,10 @@ fn query_plan_order_strategy_name(direction QueryOrderDirection, projected bool)
 
 fn plan_query_request(spec TypedTableSpec, request QueryRequest) !QueryPlan {
 	validate_query_request(spec, request)!
+	return plan_validated_query(spec, request)
+}
+
+fn plan_validated_query(spec TypedTableSpec, request QueryRequest) !QueryPlan {
 	if request.order_by.column_name.len > 0 && request.filters.len == 0 {
 		return query_plan_for_order_only_request(spec, request)
 	}
