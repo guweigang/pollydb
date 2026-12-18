@@ -19,9 +19,9 @@ mut:
 
 fn (mut backend PollyBackend) open_scan(table vsql.Table, request vsql.ScanRequest) !vsql.ScanCursor {
 	spec := backend.spec(table)!
-	rows := backend.open_row_scan(table, spec, request)!
+	rows, columns := backend.open_row_scan(table, spec, request)!
 	return &PollyScanCursor{
-		columns: if rows is BatchedIndexScan { request.columns } else { []string{} }
+		columns: columns
 		backend: backend
 		table:   table
 		spec:    spec
@@ -51,7 +51,7 @@ fn (backend PollyBackend) scan_row(table vsql.Table, spec storage.TypedTableSpec
 	return vsql.BackendRow{ key: row.primary_key, values: values }
 }
 
-fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.TypedTableSpec, request vsql.ScanRequest) !PollyRowScan {
+fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.TypedTableSpec, request vsql.ScanRequest) !(PollyRowScan, []string) {
 	if selector := request.selector {
 		if index := backend.markdown_index(spec, selector) {
 			mut reader := backend.db.snapshot_index_reader_for_commit(backend.read_head,
@@ -75,7 +75,7 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 					seen[key] = true
 				}
 			}
-			return &SelectorRowScan{ rows: unique }
+			return &SelectorRowScan{ rows: unique }, []string{}
 		}
 	}
 	if chosen := backend.execution_index_scan(spec, request) {
@@ -89,18 +89,36 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 		} else {
 			backend.tx.index_batch_cursor(spec.name(), chosen.index.name, req)!
 		}
-		return &BatchedIndexScan{ cursor: cursor, size: if request.batch_hint > 0 && request.batch_hint < 64 { request.batch_hint } else { 64 } }
+		return &BatchedIndexScan{ cursor: cursor, size: if request.batch_hint > 0 && request.batch_hint < 64 { request.batch_hint } else { 64 } }, request.columns
 	}
 	if request.order.len > 0 {
 		return error('ordered index scan no longer available')
 	}
 	// A table scan can only apply the hint before SQL filtering if there is no predicate.
 	limit := if request.equality == none { request.limit } else { 0 }
+	mut columns := []string{}
+	mut native := []string{}
+	if request.columns.len > 0 {
+		for i, column in spec.table.columns {
+			name := table.columns[i].name.sub_entity_name
+			// Preserve errors from external references and SQL conversions
+			// even when those columns are omitted from the SELECT list.
+			if name in request.columns || column.typ == .markdown_
+				|| column.sql_fixed_kind != .none || column.sql_temporal_kind != .none {
+				columns << name
+				native << column.name
+			}
+		}
+	}
 	if backend.read_only {
 		mut reader := backend.read_session.table_reader(mut backend.db, spec.name())!
-		return reader.scan_cursor(limit)!
+		mut cursor := reader.scan_cursor(limit)!
+		if native.len > 0 { cursor.project(native)! }
+		return cursor, columns
 	}
-	return backend.tx.table_cursor(spec.name(), []u8{}, limit)!
+	mut cursor := backend.tx.table_cursor(spec.name(), []u8{}, limit)!
+	if native.len > 0 { cursor.project(native)! }
+	return cursor, columns
 }
 
 fn (mut backend PollyBackend) describe_scan(table vsql.Table, request vsql.ScanRequest) !string {

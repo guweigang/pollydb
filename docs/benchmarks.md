@@ -910,3 +910,29 @@ changed by less than 1% in either direction and the id recheck increased
 P95 by 3.2%. Composite fields have independent terminators and a hex
 encoding, so embedded binary delimiters do not affect decoding. Native
 indexes can also combine tuple fields with stored payload columns.
+
+### Projection during SQL table scans
+
+Build `v -cc tcc -o /tmp/sql-projection scripts/sql_projection_bench.v`.
+Run with `--table` for snapshot reads and `--table --transaction` for an
+open transaction. Copy the same driver to baseline `9a5009c`. Both modes
+use 512 rows with 2 KiB text and no secondary indexes. Padded physical
+keys preserve numeric order. The driver verifies IDs and the full-row
+control checks text length. Numbers are P50 / P95 in microseconds, taking
+the median of five alternating runs on macOS arm64 with three warmups
+and 31 timed executions per query per run.
+
+| Query | Snapshot before | Snapshot after | Transaction before | Transaction after |
+| --- | ---: | ---: | ---: | ---: |
+| Select id without a predicate | 15,013 / 17,993 | 8,626 / 10,600 | 15,039 / 17,258 | 8,494 / 10,539 |
+| Select id where score >= 11 | 14,489 / 16,074 | 11,678 / 13,275 | 14,276 / 16,113 | 11,806 / 13,970 |
+| Same, descending score, first 8 | 14,255 / 16,218 | 12,029 / 14,085 | 14,166 / 16,108 | 11,496 / 13,669 |
+| Same predicate plus flag = 1 | 15,378 / 17,045 | 14,616 / 15,912 | 15,682 / 19,307 | 13,769 / 15,692 |
+| Select all where score >= 11 | 20,076 / 22,754 | 20,173 / 22,808 | 19,959 / 24,240 | 19,637 / 23,597 |
+
+Table scans still visit the same rows and load their encoded leaf data.
+The cursor resolves the requested fields once, skips copies of unused
+text and binary data, and converts fewer values to SQL. Stored Markdown
+references and fixed-point and temporal conversions retain their
+checks. Predicates and sort keys increase the number of required fields.
+The full-row control changed by +0.5% and -1.6% at P50 respectively.

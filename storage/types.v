@@ -4747,6 +4747,10 @@ pub fn (codec TypedRowCodec) decode(data []u8) !TypedRowData {
 	if codec.table.sql_layout.slots.len > 0 {
 		return codec.decode_sql_layout_row(data, [])
 	}
+	return codec.decode_table_fields(data, [])
+}
+
+fn (codec TypedRowCodec) decode_table_fields(data []u8, fields []bool) !TypedRowData {
 	if data.len < 4 {
 		return error('typed row payload too short')
 	}
@@ -4756,7 +4760,8 @@ pub fn (codec TypedRowCodec) decode(data []u8) !TypedRowData {
 	}
 	mut cursor := 4
 	mut row := TypedRowData.new()
-	for column in codec.table.columns {
+	for i, column in codec.table.columns {
+		keep := fields.len == 0 || fields[i]
 		if cursor + 5 > data.len {
 			return error('typed row payload truncated')
 		}
@@ -4766,16 +4771,20 @@ pub fn (codec TypedRowCodec) decode(data []u8) !TypedRowData {
 		cursor += 4
 		if present == 0 {
 			if column.nullable {
-				row.set_null(column.name)
+				if keep { row.set_null(column.name) }
 				continue
 			}
 			return error('required column missing from payload: ${column.name}')
 		}
-		if cursor + value_len > data.len {
+		if value_len < 0 || value_len > data.len - cursor {
 			return error('typed row payload value overflow')
 		}
-		value := TypedValueEncoder.decode_value(data[cursor..cursor + value_len], column.typ)!
-		row.set(column.name, value)
+		// Scalar encodings still need validation. Unselected text and bytes
+		// can be skipped without allocating a copy of the payload.
+		if keep || column.typ !in [.string_, .bytes_, .enum_, .json_, .datetime_] {
+			value := TypedValueEncoder.decode_value(data[cursor..cursor + value_len], column.typ)!
+			if keep { row.set(column.name, value) }
+		}
 		cursor += value_len
 	}
 	if cursor != data.len {

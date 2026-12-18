@@ -117,10 +117,13 @@ fn (codec TypedRowCodec) encode_sql_layout_row(row TypedRowData, names []string)
 }
 
 fn (codec TypedRowCodec) decode_sql_layout_row(data []u8, names []string) !TypedRowData {
+	return codec.decode_selected_layout(data, codec.sql_layout_selection(names)!)
+}
+
+fn (codec TypedRowCodec) decode_selected_layout(data []u8, selected map[string]ColumnDef) !TypedRowData {
 	if data.len < 4 {
 		return error('typed row payload too short')
 	}
-	selected := codec.sql_layout_selection(names)!
 	layout := codec.table.sql_layout
 	count := int(read_u32_le(data[..4]))
 	if count < layout.minimum || count > layout.slots.len {

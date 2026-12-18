@@ -37,7 +37,7 @@ fn (mut probe BatchProbe) open_scan(table vsql.Table, request vsql.ScanRequest) 
 	probe.first = 0
 	probe.base_rows = 0
 	spec := probe.PollyBackend.spec(table)!
-	mut rows := probe.PollyBackend.open_row_scan(table, spec, request)!
+	mut rows, _ := probe.PollyBackend.open_row_scan(table, spec, request)!
 	if mut rows is BatchedIndexScan {
 		return &BatchProbeCursor{ probe: probe, scan: rows, table: table, spec: spec }
 	}

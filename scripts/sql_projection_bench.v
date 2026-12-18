@@ -20,6 +20,7 @@ fn benchmark() ! {
 		storage.ColumnDef.new('flag', .i64_, false)!,
 		storage.ColumnDef.new('body', .string_, false)!,
 	], ['id'])!
+	table_scan := '--table' in os.args
 	composite := '--composite' in os.args
 	key_only := composite || '--key-only' in os.args
 	index := if composite {
@@ -29,7 +30,8 @@ fn benchmark() ! {
 	} else {
 		storage.SchemaIndexDef.covering_projected('by_score', 'score', ['id'])!
 	}
-	db.register_table(storage.TypedTableSpec.new(table, [index])!)!
+	indexes := if table_scan { []storage.SchemaIndexDef{} } else { [index] }
+	db.register_table(storage.TypedTableSpec.new(table, indexes)!)!
 	native := db.open_session('main')!
 	mut writes := storage.TypedWriteSet.new()
 	for id in 1 .. 513 {
@@ -38,23 +40,27 @@ fn benchmark() ! {
 		row.set('score', i64(id + 10))
 		row.set('flag', i64(id % 2))
 		row.set('body', 'x'.repeat(2048))
-		writes.put('scores', 'native|${id}'.bytes(), row)
+		key := if table_scan { 'native|${id:03}' } else { 'native|${id}' }
+		writes.put('scores', key.bytes(), row)
 	}
 	native.apply_write_set(mut db, writes, storage.ChunkConfig.default(), storage.CommitMeta{ message: 'scores' })!
 	db.close()!
 	mut sql := pollysql.open(root, 'main', 'main')!
 	defer { sql.close() }
+	if '--transaction' in os.args { sql.query('BEGIN')! }
 	selected := if key_only { 'score' } else { 'id' }
 	control := if key_only { 'id' } else { '*' }
 	predicate := if composite { 'flag=1 AND score >= 11' } else { 'score >= 11' }
 	residual := if composite { 'id<256' } else { 'flag=1' }
 	count := if composite { 256 } else { 512 }
-	for query, expected in {
+	mut queries := {
 		'SELECT ${selected} FROM scores WHERE ${predicate}':                                             count
 		'SELECT ${selected} FROM scores WHERE ${predicate} ORDER BY score DESC FETCH FIRST 8 ROWS ONLY': 8
 		'SELECT ${selected} FROM scores WHERE ${predicate} AND ${residual}':                             count / 2
 		'SELECT ${control} FROM scores WHERE ${predicate}':                                              count
-	} {
+	}
+	if table_scan { queries['SELECT id FROM scores'] = count }
+	for query, expected in queries {
 		column := if query.starts_with('SELECT score') { 'SCORE' } else { 'ID' }
 		offset := if column == 'SCORE' { 10 } else { 0 }
 		mut stmt := sql.prepare(query)!
@@ -83,4 +89,5 @@ fn benchmark() ! {
 		samples.sort()
 		println('${query} p50=${samples[15]}us p95=${samples[29]}us')
 	}
+	if '--transaction' in os.args { sql.query('ROLLBACK')! }
 }

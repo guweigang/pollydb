@@ -293,6 +293,7 @@ pub struct TypedTableCursor {
 pub:
 	view TypedIndexedSchemaView
 mut:
+	projection TableProjection
 	cursor TableCursor
 }
 
@@ -6212,7 +6213,7 @@ pub fn (cursor TypedTableCursor) current() !TypedSchemaRow {
 	row := cursor.cursor.current()!
 	return TypedSchemaRow{
 		primary_key: row.primary_key
-		data:        cursor.view.schema.codec.decode(row.value)!
+		data:        cursor.projection.decode(cursor.view.schema.codec, row.value)!
 	}
 }
 
@@ -6220,7 +6221,7 @@ pub fn (mut cursor TypedTableCursor) peek() !TypedSchemaRow {
 	row := cursor.cursor.peek()!
 	return TypedSchemaRow{
 		primary_key: row.primary_key
-		data:        cursor.view.schema.codec.decode(row.value)!
+		data:        cursor.projection.decode(cursor.view.schema.codec, row.value)!
 	}
 }
 
@@ -6228,7 +6229,7 @@ pub fn (mut cursor TypedTableCursor) next() !TypedSchemaRow {
 	row := cursor.cursor.next()!
 	return TypedSchemaRow{
 		primary_key: row.primary_key
-		data:        cursor.view.schema.codec.decode(row.value)!
+		data:        cursor.projection.decode(cursor.view.schema.codec, row.value)!
 	}
 }
 
@@ -6242,7 +6243,7 @@ pub fn (mut cursor TypedTableCursor) collect(count int) ![]TypedSchemaRow {
 	for row in rows {
 		decoded << TypedSchemaRow{
 			primary_key: row.primary_key
-			data:        cursor.view.schema.codec.decode(row.value)!
+			data:        cursor.projection.decode(cursor.view.schema.codec, row.value)!
 		}
 	}
 	return decoded

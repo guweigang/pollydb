@@ -276,3 +276,54 @@ fn test_incomplete_nullable_index_never_drops_rows_from_order_by() ! {
 		if staged { sql.query('ROLLBACK')! }
 	}
 }
+
+@[heap]
+struct TableScanProbe {
+	PollyBackend
+mut:
+	selected []string
+}
+
+fn (mut probe TableScanProbe) open_scan(table vsql.Table, request vsql.ScanRequest) !vsql.ScanCursor {
+	cursor := probe.PollyBackend.open_scan(table, request)!
+	if cursor is PollyScanCursor {
+		probe.selected = cursor.columns.clone()
+	}
+	return cursor
+}
+
+fn test_table_projection_handles_historical_slots_and_hidden_sort_keys() ! {
+	root := os.join_path(os.temp_dir(), 'sql-table-projection-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut setup := create_database(root, CreateOptions{})!
+	setup.query_script("
+		CREATE TABLE samples (id BIGINT PRIMARY KEY, score BIGINT, title VARCHAR(100));
+		INSERT INTO samples VALUES (1,3,'one'),(2,8,'two'),(3,5,'three');
+		ALTER TABLE samples RENAME COLUMN title TO label;
+		ALTER TABLE samples ADD COLUMN status BIGINT DEFAULT 7;
+	")!
+	setup.close()
+	mut probe := &TableScanProbe{ PollyBackend: open_repository_backend(root, 'main', 'main', '', false)! }
+	mut sql := vsql.open_backend('POLLYDB', probe)!
+	defer { sql.close() }
+	probe.PollyBackend.connection = sql
+	for staged in [false, true] {
+		if staged {
+			sql.query('BEGIN')!
+			sql.query("UPDATE samples SET label='changed', status=9 WHERE id=2")!
+		}
+		mut rows := sql.query('SELECT label FROM samples FETCH FIRST 1 ROW ONLY')!
+		assert (rows.next() or { panic('missing first row') }).get_string('LABEL')! == 'one'
+		assert probe.selected == ['LABEL']
+		rows = sql.query('SELECT label FROM samples WHERE status>=7 ORDER BY score DESC FETCH FIRST 1 ROW ONLY')!
+		assert (rows.next() or { panic('missing ordered row') }).get_string('LABEL')! == if staged { 'changed' } else { 'two' }
+		assert probe.selected == ['SCORE', 'LABEL', 'STATUS']
+		rows = sql.query('SELECT status FROM samples WHERE id=1')!
+		assert (rows.next() or { panic('missing historical value') }).get_int('STATUS')! == 7
+		assert probe.selected == ['ID','STATUS']
+		rows = sql.query('SELECT * FROM samples WHERE id=2')!
+		assert (rows.next() or { panic('missing full row') }).get_int('STATUS')! == if staged { 9 } else { 7 }
+		assert probe.selected.len == 0
+		if staged { sql.query('ROLLBACK')! }
+	}
+}

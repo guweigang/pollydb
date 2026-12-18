@@ -26,8 +26,6 @@ fn (mut plan Plan) push_scan_columns(list SelectList, order []SortSpecification)
 		for bound in source.ranges {
 			if bound.column !in columns { columns << bound.column }
 		}
-	} else if order.len == 0 {
-		return
 	}
 	items := list as []DerivedColumn
 	for item in items {

@@ -61,6 +61,7 @@ pub struct BranchRowScanCursor {
 	codec        TypedRowCodec
 	indexed      bool
 mut:
+	projection TableProjection
 	cursor     ByteStorePrefixCursor
 	node_store PersistentNodeStore
 }
@@ -105,17 +106,24 @@ pub fn (mut cursor BranchRowScanCursor) next_row() !(TypedSchemaRow, bool) {
 	} else {
 		item.value
 	}
-	return TypedSchemaRow{ primary_key: key, data: cursor.codec.decode(payload)! }, true
+	return TypedSchemaRow{ primary_key: key, data: cursor.projection.decode(cursor.codec, payload)! }, true
+}
+
+// The decoder consumes the value before the next cursor advance. Keep
+// ownership of the returned key without cloning the full encoded row.
+fn (mut cursor TableCursor) next_for_decode() !TableRow {
+	item := cursor.cursor.next()!
+	return decode_table_row_raw(cursor.view, item)
 }
 
 pub fn (mut cursor TypedTableCursor) next_row() !(TypedSchemaRow, bool) {
-	row := cursor.cursor.next() or {
+	row := cursor.cursor.next_for_decode() or {
 		if err.msg() == 'iterator exhausted' {
 			return TypedSchemaRow{}, false
 		}
 		return err
 	}
-	return TypedSchemaRow{ primary_key: row.primary_key, data: cursor.view.schema.codec.decode(row.value)! }, true
+	return TypedSchemaRow{ primary_key: row.primary_key.clone(), data: cursor.projection.decode(cursor.view.schema.codec, row.value)! }, true
 }
 
 pub struct TransactionIndexScanCursor {
