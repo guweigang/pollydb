@@ -62,6 +62,9 @@ fn upload_checksum(data []u8) !string {
 }
 
 fn (repository S3MultipartRepository) upload_block(id string, block S3MultipartBlock) ![]u8 {
+	if blob_backend_id(repository.root) != '' {
+		return read_blob_block(repository.root, block.digest, block.size)
+	}
 	data := os.read_bytes(s3_multipart_staging_path(repository.root, id, block.digest))!
 	if data.len != block.size || upload_checksum(data)! != block.digest {
 		return error('invalid BLOB upload block')
@@ -71,17 +74,29 @@ fn (repository S3MultipartRepository) upload_block(id string, block S3MultipartB
 
 // Tickets remain reusable until expiry so a rolled back transaction can retry.
 pub fn (store BlobStore) bind_upload(branch string, ticket string) !BlobRef {
+	mut pins := BlobPins{}
+	defer { pins.release() }
+	return store.bind_pinned(branch, ticket, mut pins)
+}
+
+pub fn (store BlobStore) bind_pinned(branch string, ticket string, mut pins BlobPins) !BlobRef {
 	if ticket.len != 96 || !ticket.bytes().all(it.is_hex_digit()) {
 		return error('invalid BLOB ticket')
 	}
 	mut repository := S3MultipartRepository.new(store.root, none)
 	id := ticket[..32]
 	session, _ := repository.read_session(id)!
-	if session.state != 'sealed' || session.target.branch != branch || session.blob_secret != ticket[32..] || session.has_expired(time.utc().unix()) {
+	if session.blob_backend != blob_backend_id(store.root) || session.state != 'sealed' || session.target.branch != branch || session.blob_secret != ticket[32..] || session.has_expired(time.utc().unix()) {
 		return error('invalid or expired BLOB ticket')
 	}
 	parts, _ := session.object_manifest()!
 	manifest := BlobManifest{ ...parts, checksum: session.blob_checksum }
+	if session.blob_backend != '' {
+		for block in parts.blocks { pins.protect(block.digest) }
+		if session.has_expired(time.utc().unix()) { return error('expired BLOB ticket') }
+		// The upload already persisted the blocks and sealing verified their order.
+		return BlobRef{blob_manifest_prefix + store.put_block(json2.encode(manifest).bytes(), mut pins)!, parts.size}
+	}
 	// Sealing already verified immutable staging blocks. Link them into
 	// the store before syncing the manifest, without copying gigabytes.
 	os.mkdir_all(os.join_path(repository_layout_dir(store.root), blob_dir))!
@@ -100,7 +115,7 @@ pub fn (store BlobStore) bind_upload(branch string, ticket string) !BlobRef {
 		}
 		promoted[block.digest] = true
 	}
-	return BlobRef{blob_manifest_prefix + store.put_block(json2.encode(manifest).bytes())!, parts.size}
+	return BlobRef{blob_manifest_prefix + store.put_block(json2.encode(manifest).bytes(), mut pins)!, parts.size}
 }
 
 pub fn (store BlobStore) checksum(ref BlobRef) !string {

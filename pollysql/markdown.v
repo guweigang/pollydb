@@ -1,5 +1,6 @@
 module pollysql
 
+import encoding.hex
 import storage
 import vsql
 
@@ -19,12 +20,18 @@ fn open_sql_backend(mut backend PollyBackend) !&vsql.Connection {
 		})
 	}
 	if backend.local == none && backend.s3_repository == none {
-		connection.register_function('POLLY_BLOB_UPLOAD(VARCHAR) BLOB', fn [backend] (args []vsql.Value) !vsql.Value {
+		connection.register_function('POLLY_BLOB_DOWNLOAD(BLOB, VARCHAR) VARCHAR', fn [backend] (args []vsql.Value) !vsql.Value {
+			if args.any(it.is_null) { return vsql.new_null_value(.is_varchar) }
+			source := args[0].blob_source or { return error('expected a stored BLOB') }
+			ref := storage.decode_blob_ref(hex.decode(source.ref)!)!
+			return vsql.new_varchar_value(backend.db.blob_store().download_ticket(ref, args[1].string_value())!)
+		})!
+		connection.register_function('POLLY_BLOB_UPLOAD(VARCHAR) BLOB', fn [mut backend] (args []vsql.Value) !vsql.Value {
 			if args[0].is_null {
 				return vsql.new_null_value(.is_blob)
 			}
 			store := backend.db.blob_store()
-			ref := store.bind_upload(backend.branch, args[0].string_value()) or {
+			ref := store.bind_pinned(backend.branch, args[0].string_value(), mut backend.blob_pins) or {
 				return error_with_code('invalid or expired BLOB upload', vsql.sqlstate_to_int('22023'))
 			}
 			return stored_blob(store, ref)

@@ -25,6 +25,7 @@ mut:
 	tx             storage.TransactionSession
 	read_session   storage.DatabaseSession
 	shared_snapshot ?&PollyReadSnapshot
+	blob_pins      storage.BlobPins
 	active         bool
 	read_only      bool
 	read_head      string
@@ -189,6 +190,7 @@ fn (mut backend PollyBackend) open_session() ! {
 }
 
 fn (mut backend PollyBackend) rollback() {
+	backend.blob_pins.release()
 	if backend.active {
 		if backend.local == none {
 			backend.db.close_without_checkpoint()
@@ -459,7 +461,7 @@ fn (mut backend PollyBackend) storage_value(value vsql.Value, column storage.Col
 			if source := value.blob_source {
 				storage.ColumnValue(storage.decode_blob_ref(hex.decode(source.ref)!)!)
 			} else {
-				storage.ColumnValue(backend.db.blob_store().put(value.blob_bytes()!)!)
+				storage.ColumnValue(backend.db.blob_store().put_pinned(value.blob_bytes()!, mut backend.blob_pins)!)
 			}
 		}
 		.bytes_ { storage.ColumnValue(hex.decode(value.string_value())!) }

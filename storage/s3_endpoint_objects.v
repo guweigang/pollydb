@@ -198,8 +198,10 @@ fn (mut db PersistentDatabase) s3_endpoint_commit(branch string, input S3Endpoin
 		|| (input.if_match != '*' && input.if_match != s3_endpoint_object(current)!.etag))) {
 		return error_with_code('object precondition failed', 412)
 	}
+	mut pins := BlobPins{}
+	defer { pins.release() }
 	digest := if receipt == none {
-		db.blob_store().put(input.data)!.digest
+		db.blob_store().put_pinned(input.data, mut pins)!.digest
 	} else {
 		manifest_digest
 	}

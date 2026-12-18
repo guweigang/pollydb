@@ -68,3 +68,26 @@ fn test_blob_manifest_and_historical_reference() ! {
 		assert false
 	}
 }
+
+fn test_blob_download_ticket_binds_root_commit_and_reference() ! {
+	root := os.join_path(os.temp_dir(), 'blob-download-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	store := BlobStore.new(root)
+	ref := store.put([u8(1), 2, 3])!
+	cid := 'a'.repeat(64)
+	ticket := store.download_ticket(ref, cid)!
+	assert store.download_ref(ticket, cid)! == ref
+	if _ := store.download_ref(ticket, 'b'.repeat(64)) {
+		assert false
+	}
+	if _ := BlobStore.new(os.temp_dir()).download_ref(ticket, cid) {
+		assert false
+	}
+	if _ := store.download_ref('0' + ticket[1..], cid) {
+		assert false
+	}
+	expired := ref.encode()!.hex() + '.1'
+	if _ := store.download_ref(expired + '.' + store.download_mac(cid, expired), cid) {
+		assert false
+	}
+}

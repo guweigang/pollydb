@@ -89,26 +89,37 @@ pub fn (db PersistentDatabase) blob_store() BlobStore {
 	return BlobStore.new(db.root_dir)
 }
 
-fn (store BlobStore) put_block(data []u8) !string {
+fn (store BlobStore) put_block(data []u8, mut pins BlobPins) !string {
 	digest := sha256.sum(data).hex()
-	stage_blob(blob_path(store.root, digest), digest, data)!
+	if backend := blob_s3(store.root) {
+		pins.protect(digest)
+		backend.put(digest, data)!
+	} else {
+		stage_blob(blob_path(store.root, digest), digest, data)!
+	}
 	return digest
 }
 
 // Write immutable content before publishing a row. Large values share the
 // existing multipart manifest format and range reader with the S3 endpoint.
 pub fn (store BlobStore) put(data []u8) !BlobRef {
+	mut pins := BlobPins{}
+	defer { pins.release() }
+	return store.put_pinned(data, mut pins)
+}
+
+pub fn (store BlobStore) put_pinned(data []u8, mut pins BlobPins) !BlobRef {
 	if data.len <= blob_block_size {
-		return BlobRef{store.put_block(data)!, data.len}
+		return BlobRef{store.put_block(data, mut pins)!, data.len}
 	}
 	mut blocks := []S3MultipartBlock{}
 	for start := 0; start < data.len; {
 		size := if data.len - start > blob_block_size { blob_block_size } else { data.len - start }
-		blocks << S3MultipartBlock{store.put_block(data[start..start + size])!, size}
+		blocks << S3MultipartBlock{store.put_block(data[start..start + size], mut pins)!, size}
 		start += size
 	}
 	manifest := BlobManifest{ version: 1, size: data.len, blocks: blocks }
-	digest := store.put_block(json2.encode(manifest).bytes())!
+	digest := store.put_block(json2.encode(manifest).bytes(), mut pins)!
 	return BlobRef{blob_manifest_prefix + digest, data.len}
 }
 
@@ -124,7 +135,18 @@ fn read_blob_block(root string, digest string, size i64) ![]u8 {
 	if !valid_s3_digest(digest) {
 		return error('invalid object digest')
 	}
-	data := os.read_bytes(blob_path(root, digest))!
+	path := blob_path(root, digest)
+	// Pre-existing local objects are still authoritative for their digest.
+	// Online pruning can unlink the local file immediately before open.
+	data := os.read_bytes(path) or {
+		if os.exists(path) { return err }
+		backend := blob_s3(root) or { return error('missing local blob: ' + digest) }
+		remote := backend.read(digest)!
+		if size >= 0 && remote.len != size {
+			return error('invalid S3 blob length')
+		}
+		return remote
+	}
 	if (size >= 0 && data.len != size) || sha256.sum(data).hex() != digest {
 		return error('object blob failed integrity verification')
 	}

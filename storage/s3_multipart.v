@@ -66,6 +66,7 @@ pub:
 	content_type    string
 	initiated       i64
 	session_staging bool
+	blob_backend string
 mut:
 	blob_secret string
 	blob_checksum string
@@ -122,10 +123,23 @@ fn (mut repository S3MultipartRepository) read_session(id string) !(S3MultipartS
 	return session, etag
 }
 
+// Only resolve the target for the authenticated initiator. upload_file
+// checks the complete target and session state again before saving the part.
+pub fn (mut repository S3MultipartRepository) part_target(id string, actor string) !S3MultipartTarget {
+	session, _ := repository.read_session(id)!
+	if session.target.actor != actor || session.state != 'open' || session.has_expired(time.utc().unix()) {
+		return error_with_code('upload does not exist', 404)
+	}
+	return session.target
+}
+
 fn (mut repository S3MultipartRepository) load_session(id string, target S3MultipartTarget) !(S3MultipartSession, string) {
 	session, etag := repository.read_session(id)!
 	if session.target != target || session.state in ['aborted', 'expired'] || session.has_expired(time.utc().unix()) {
 		return error_with_code('upload does not exist', 404)
+	}
+	if session.blob_backend != blob_backend_id(repository.root) {
+		return error_with_code('multipart blob backend changed', 409)
 	}
 	return session, etag
 }
@@ -153,7 +167,7 @@ fn (mut repository S3MultipartRepository) save_session(session S3MultipartSessio
 
 pub fn (mut repository S3MultipartRepository) create(target S3MultipartTarget, content_type string, ttl i64) !string {
 	id := rand.uuid_v4().replace('-', '')
-	session := S3MultipartSession{ id: id, target: target, content_type: content_type, initiated: time.utc().unix(), session_staging: true, expires_at: time.utc().unix() + ttl, state: 'open' }
+	session := S3MultipartSession{ id: id, target: target, content_type: content_type, initiated: time.utc().unix(), session_staging: true, blob_backend: blob_backend_id(repository.root), expires_at: time.utc().unix() + ttl, state: 'open' }
 	if !repository.save_session(session, '')! {
 		return error('could not allocate unique upload ID')
 	}
@@ -207,6 +221,9 @@ fn (mut repository S3MultipartRepository) save_block(session S3MultipartSession,
 		} else {
 			remote.publisher.upload_object(mut remote.store, data)!
 		}
+	} else if backend := blob_s3(repository.root) {
+		// Acknowledge a part only after the immutable block is durable.
+		backend.put(digest, data)!
 	} else {
 		path := if session.session_staging {
 			s3_multipart_staging_path(repository.root, session.id, digest)
@@ -229,6 +246,8 @@ pub fn (mut repository S3MultipartRepository) upload_file(id string, target S3Mu
 	mut file := os.open(path)!
 	defer { file.close() }
 	mut blocks := []S3MultipartBlock{}
+	mut pins := BlobPins{}
+	defer { pins.release() }
 	mut staged := map[string]S3MultipartBlock{}
 	mut buffer := []u8{len: if size < s3_seed_part_size { size } else { s3_seed_part_size }}
 	for offset := 0; offset < size; offset += s3_seed_part_size {
@@ -237,6 +256,7 @@ pub fn (mut repository S3MultipartRepository) upload_file(id string, target S3Mu
 		io.read_exact(mut file, mut data)!
 		digest := sha256.sum(data).hex()
 		block := staged[digest] or {
+			if session.blob_backend != '' { pins.protect(digest) }
 			saved := repository.save_block(session, digest, data)!
 			staged[digest] = saved
 			saved
@@ -481,7 +501,7 @@ fn commit_s3_multipart(root string, default_branch string, session S3MultipartSe
 	if previous := db.catalog_metadata.multipart_receipts[session.id] {
 		return previous
 	}
-	if session.session_staging {
+	if session.session_staging && session.blob_backend == '' {
 		for block in manifest.blocks {
 			path := blob_path(root, block.digest)
 			if os.is_file(path) {
@@ -496,7 +516,12 @@ fn commit_s3_multipart(root string, default_branch string, session S3MultipartSe
 	}
 
 	head := db.branch(session.target.branch)!
-	stage_blob(blob_path(root, digest), digest, data)!
+	mut pins := BlobPins{}
+	defer { pins.release() }
+	if session.blob_backend != '' {
+		for block in manifest.blocks { pins.protect(block.digest) }
+	}
+	db.blob_store().put_block(data, mut pins)!
 	result := db.s3_endpoint_commit(session.target.branch, S3EndpointPut{
 		actor:        session.target.actor
 		key:          session.target.key
