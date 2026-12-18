@@ -651,8 +651,9 @@ using the default V build.
 The fixture places the matching area late in primary key order. Empty
 ranges benefit especially because the baseline checks every row. Full
 equality already used the index and previously materialized 256 rows.
-The cursor starts with eight candidates here and can read further batches
-when SQL rejects candidates or skips rows. These results cover warm integer
+At the time of this measurement the cursor requested 64 candidates per
+batch, even for a request for eight rows. The first-batch benchmark below
+measures the subsequent fix. These results cover warm integer
 literal queries and do not measure sorting or cold-cache workloads.
 
 ### ORDER BY on a composite index suffix
@@ -707,3 +708,28 @@ without first collecting all matches. Each query still inspects every
 candidate. Unbounded sorting retains all rows. The regression test checks
 retained row counts and stable peer order across twelve window sizes.
 These timings do not measure peak process memory.
+
+### First batch size for limited composite index scans
+
+Use the updated `scripts/ordered_scan_bench.v` in both trees, compiling
+with `v -o /tmp/ordered-scan scripts/ordered_scan_bench.v`. This uses the
+same 256-row fixture and timing procedure as the ORDER BY comparison
+above. All queries filter on area 1. Times are median P50 / P95 in
+microseconds from three alternating runs per version on macOS arm64.
+The driver checks exact result IDs. The separate backend probe in
+`pollysql/batch_hint_test.v` checks actual first-batch candidate counts.
+
+| Query | `40df28e` | FETCH-aware first batch |
+|---|---:|---:|
+| Ascending, take 1 | 2,626 / 4,108 | 1,389 / 3,968 |
+| Ascending, take 8 | 2,575 / 3,896 | 1,472 / 2,537 |
+| Descending, take 8 | 2,848 / 3,826 | 1,478 / 2,677 |
+| Descending range, skip 4 and take 8 | 3,002 / 3,918 | 1,751 / 2,862 |
+| Ascending, reject 90 candidates and take 1 | 5,669 / 8,102 | 5,542 / 7,466 |
+
+The SQL pipeline passes the evaluated OFFSET plus FETCH to the index
+cursor only when it consumes that LIMIT directly. The first batch remains
+capped at 64. In the last case the cursor needs seven batches of increasing
+size to find the first match. Its median latency changed little and the
+extra seeks may cost more on other workloads. An explicit sort still
+needs every candidate and receives no batch hint.

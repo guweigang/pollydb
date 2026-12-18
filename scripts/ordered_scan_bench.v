@@ -21,7 +21,8 @@ fn benchmark() ! {
 	sql.query('INSERT INTO parts VALUES ' + values.join(','))!
 	sql.query('CREATE INDEX pair_idx ON parts(area,number)')!
 	for clause, expected in {
-		'ORDER BY number ASC NULLS FIRST':                                            [
+		'ORDER BY number ASC NULLS FIRST FETCH FIRST 1 ROW ONLY':                                             [128]
+		'ORDER BY number ASC NULLS FIRST FETCH FIRST 8 ROWS ONLY':                                            [
 			128,
 			129,
 			130,
@@ -31,7 +32,7 @@ fn benchmark() ! {
 			134,
 			135,
 		]
-		'ORDER BY number DESC NULLS LAST':                                            [
+		'ORDER BY number DESC NULLS LAST FETCH FIRST 8 ROWS ONLY':                                            [
 			255,
 			254,
 			253,
@@ -41,7 +42,7 @@ fn benchmark() ! {
 			249,
 			248,
 		]
-		'AND number>=32 AND number<96 ORDER BY number DESC NULLS LAST OFFSET 4 ROWS': [
+		'AND number>=32 AND number<96 ORDER BY number DESC NULLS LAST OFFSET 4 ROWS FETCH FIRST 8 ROWS ONLY': [
 			219,
 			218,
 			217,
@@ -51,8 +52,9 @@ fn benchmark() ! {
 			213,
 			212,
 		]
+		'AND id>=218 ORDER BY number ASC NULLS FIRST FETCH FIRST 1 ROW ONLY':                                 [218]
 	} {
-		stmt := 'SELECT id FROM parts WHERE area=1 ' + clause + ' FETCH FIRST 8 ROWS ONLY'
+		stmt := 'SELECT id FROM parts WHERE area=1 ' + clause
 		mut samples := []i64{}
 		for i in 0 .. 24 {
 			timer := time.new_stopwatch()

@@ -134,7 +134,10 @@ fn scan_window(fetch ?ValueSpecification, offset ?ValueSpecification) int {
 		}
 		start = skip_value.int_value()
 	}
-	size := size_value.int_value()
+	return scan_window_size(start, size_value.int_value())
+}
+
+fn scan_window_size(start i64, size i64) int {
 	// Bound the hint without overflowing even when SQL literals are BIGINT.
 	if start < 0 || start > 2147483647 || size <= 0 || size > 2147483647 - start {
 		return 0
@@ -203,8 +206,11 @@ fn (plan Plan) compile_backend_scan(scan TableOperation) !&RowScanPipeline {
 			consumed++
 		}
 	}
+	// Only an adjacent LIMIT can size the first read. A residual predicate
+	// may require more batches, so keep this separate from the hard cap.
+	hint := if count := fetch { scan_window_size(skip, count) } else { 0 }
 	return &RowScanPipeline{
-		scan:        scan
+		scan:        TableOperation{ ...scan, batch_hint: hint }
 		condition:   condition
 		projections: projections
 		project:     project

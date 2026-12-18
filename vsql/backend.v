@@ -64,6 +64,7 @@ pub:
 	equalities []ScanEquality
 	ranges []ScanRange
 	order []ScanOrder
+	// Suggested first batch size including OFFSET. Never caps candidates.
 	batch_hint int
 	selector   ?ScanSelector
 	// Zero lets the backend return every matching row.
