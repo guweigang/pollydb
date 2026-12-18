@@ -40,14 +40,16 @@ concurrency:
 env:
   USEARCH_VERSION: v2.26.0
   RELEASE_TAG: ${{ inputs.release_tag }}
-  RELEASE_V_REVISION: 4f9b594405bf9466a3d44d0637765600b0c17f49
+  # Keep the V compiler and its bootstrap snapshot in sync across CI and releases.
+  VC_REVISION: 3514d2f0a91d0fb3c1ea44e6c9bf556853aea9b4
+  V_REVISION: 4f9b594405bf9466a3d44d0637765600b0c17f49
   RELEASE_VMARKDOWN_REVISION: 599fbc89eb45c9c89a2297b45cdd46bc72012134
 
 jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -95,12 +97,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/vlang/v.git "${RUNNER_TEMP}/v"
-          if [[ "${{ inputs.scope }}" == release-binaries ]]; then
-            git -C "${RUNNER_TEMP}/v" fetch --depth=1 origin "$RELEASE_V_REVISION"
-            git -C "${RUNNER_TEMP}/v" checkout --detach FETCH_HEAD
-          fi
-          if ! make -C "${RUNNER_TEMP}/v"; then
+          git init "${RUNNER_TEMP}/v"
+          git -C "${RUNNER_TEMP}/v" fetch --depth=1 https://github.com/vlang/v.git "$V_REVISION"
+          git -C "${RUNNER_TEMP}/v" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/v"
+          git init vc
+          git -C vc fetch --depth=1 https://github.com/vlang/vc.git "$VC_REVISION"
+          git -C vc checkout --detach FETCH_HEAD
+          make latest_tcc latest_legacy
+          if ! make local=1; then
             echo "V make failed after bootstrap; checking whether the compiler binary was produced" >&2
             test -x "${RUNNER_TEMP}/v/v"
           fi
@@ -119,13 +124,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $installRoot = Join-Path $env:RUNNER_TEMP 'vlang'
-          git clone --depth 1 https://github.com/vlang/v.git $installRoot
-          if ('${{ inputs.scope }}' -eq 'release-binaries') {
-            git -C $installRoot fetch --depth=1 origin $env:RELEASE_V_REVISION
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git -C $installRoot checkout --detach FETCH_HEAD
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          git init $installRoot
+          git -C $installRoot fetch --depth=1 https://github.com/vlang/v.git $env:V_REVISION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $installRoot checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $makev = Join-Path $installRoot 'makev.bat'
           $makevContent = Get-Content -Raw $makev
           if ($makevContent -notmatch '-lbcrypt') {
@@ -133,7 +136,12 @@ jobs:
             Set-Content -NoNewline -Path $makev -Value $makevContent
           }
           Push-Location $installRoot
-          cmd /c makev.bat -msvc
+          git init vc
+          git -C vc fetch --depth=1 https://github.com/vlang/vc.git $env:VC_REVISION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C vc checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmd /c makev.bat -msvc --local
           $vBuildExitCode = $LASTEXITCODE
           Pop-Location
           if ($vBuildExitCode -ne 0) { exit $vBuildExitCode }
@@ -183,8 +191,23 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         shell: bash
         run: |
-          brew install ninja sqlite xxhash
-          echo "PKG_CONFIG_PATH=$(brew --prefix sqlite)/lib/pkgconfig:$(brew --prefix xxhash)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          for formula in ninja sqlite; do
+            if [[ -z "$(brew list --versions "$formula")" ]]; then
+              brew install "$formula"
+            fi
+          done
+          xxhash_prefix="$RUNNER_TEMP/xxhash"
+          mkdir -p "$RUNNER_TEMP/xxhash-src" "$xxhash_prefix"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz -o "$RUNNER_TEMP/xxhash.tar.gz"
+          echo "5738270935e7c3d38a79b3adf7c9692566ce7895a25f67de43ad52ab504acd32  $RUNNER_TEMP/xxhash.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/xxhash.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/xxhash-src"
+          make -C "$RUNNER_TEMP/xxhash-src" PREFIX="$xxhash_prefix" DISPATCH=1 \
+            install_libxxhash install_libxxhash.includes install_libxxhash.pc
+          cp "$RUNNER_TEMP/xxhash-src/LICENSE" "$xxhash_prefix/LICENSE"
+          echo "POLLY_RELEASE_XXHASH_PREFIX=$xxhash_prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix sqlite)/lib/pkgconfig:$xxhash_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$xxhash_prefix/lib/pkgconfig" pkg-config --modversion libxxhash
 
       - name: Install native dependencies (Windows)
         if: runner.os == 'Windows'

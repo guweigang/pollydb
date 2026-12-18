@@ -64,7 +64,8 @@ def copy_notices(notices, system):
             if package != "bdw-gc" or subprocess.run(
                 ["brew", "list", "--versions", package], stdout=subprocess.DEVNULL
             ).returncode == 0:
-                copy_license_files(Path(output("brew", "--prefix", package).strip()), notices / package)
+                prefix = os.getenv("POLLY_RELEASE_XXHASH_PREFIX") if package == "xxhash" else None
+                copy_license_files(Path(prefix or output("brew", "--prefix", package).strip()), notices / package)
     else:
         for package in ("libsqlite3-0", "libxxhash0", "libgc1"):
             source = Path("/usr/share/doc") / package / "copyright"
