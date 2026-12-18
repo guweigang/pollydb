@@ -4761,8 +4761,8 @@ fn (mut database PersistentDatabase) apply_session_write_set(branch_name string,
 		}
 	}
 	stage_sw.restart()
-	commit_result := database.engine.commit_profiled_with_catalog(branch_name, normalized_tree, meta,
-		virtual_roots, publication)!
+	commit_result := database.engine.commit_profiled_from_base(branch_name, normalized_tree, meta,
+		virtual_roots, publication, base_tree)!
 	commit_us := stage_sw.elapsed().microseconds()
 	vector_progress('typed write fts ops=${normalized_write_set.len()}')
 	stage_sw.restart()
@@ -4773,7 +4773,11 @@ fn (mut database PersistentDatabase) apply_session_write_set(branch_name string,
 		update:             commit_result.update
 		transaction_update: TypedTransactionResult{
 			tx:      new_typed_transaction_with_specs(normalized_tree, specs)!
-			diff:    base_tree.diff_for_write(normalized_tree, cfg)
+			diff:    if cfg.enable_write_diff {
+				commit_result.transaction_update.diff
+			} else {
+				base_tree.diff_for_write(normalized_tree, cfg)
+			}
 			timings: transaction_update.timings
 		}
 		timings:            BranchTypedTransactionTimings{
@@ -4861,8 +4865,9 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_buffered_with_spe
 	mut virtual_roots := database.virtual_roots_for_new_data_root(branch_name, normalized_tree.root.cid)
 	base := database.engine.checkout(branch_name)!
 	virtual_roots << sql_index_proofs(base, normalized_tree.root.cid, specs, [], false, [])
-	update := database.engine.commit_to_branch_with_virtual_roots(branch_name, normalized_tree,
-		meta, virtual_roots)!
+	commit_result := database.engine.commit_profiled_from_base(branch_name, normalized_tree,
+		meta, virtual_roots, none, base_tree)!
+	update := commit_result.update
 	vector_progress('typed write buffered fts ops=${normalized_write_set.len()}')
 	database.apply_fts_write_set(branch_name, specs, normalized_write_set)!
 	vector_progress('typed write buffered done ops=${normalized_write_set.len()}')
@@ -4870,7 +4875,11 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_buffered_with_spe
 		update:             update
 		transaction_update: TypedTransactionResult{
 			tx:      new_typed_transaction_with_specs(normalized_tree, specs)!
-			diff:    base_tree.diff_for_write(normalized_tree, cfg)
+			diff:    if cfg.enable_write_diff {
+				commit_result.transaction_update.diff
+			} else {
+				base_tree.diff_for_write(normalized_tree, cfg)
+			}
 			timings: transaction_update.timings
 		}
 		timings:            BranchTypedTransactionTimings{}
@@ -4905,7 +4914,6 @@ fn (mut database PersistentDatabase) publish_database_working_set(mut set TypedW
 			working_tree, set.specs, changed_rows, cfg)!
 	}
 	set.replace_working_tree(normalized_tree)!
-	diff := set.staged_diff()
 	mut virtual_roots := database.virtual_roots_for_new_data_root(set.branch_name,
 		normalized_tree.root.cid)
 	if preserve_index_proofs || expected_source != none {
@@ -4917,7 +4925,7 @@ fn (mut database PersistentDatabase) publish_database_working_set(mut set TypedW
 		parents = merge_commit_parent_cids(parents, [source.commit_cid])
 	}
 	snapshot := Snapshot.new_with_virtual_roots(normalized_tree, parents, meta, virtual_roots)
-	snapshot.persist_to_persistent(mut database.engine.repository.node_store, mut
+	diff := snapshot.persist_delta(set.base_tree, mut database.engine.repository.node_store, mut
 		database.engine.repository.commit_store)!
 	mut publication := catalog
 	if candidate := catalog {
@@ -4961,8 +4969,8 @@ fn (mut database PersistentDatabase) commit_typed_split_working_set_mode(mut set
 		virtual_roots << sql_index_proofs(base, data_tree.root.cid, set.specs, [], false, [])
 	}
 	set.transaction().persist_split_roots(mut database.engine.repository.node_store)!
-	update := database.engine.commit_profiled_with_catalog(set.branch_name, data_tree, meta,
-		virtual_roots, catalog)!.update
+	update := database.engine.commit_profiled_from_base(set.branch_name, data_tree, meta,
+		virtual_roots, catalog, set.base_tree)!.update
 	if sync_back {
 		set.base_tree = update.snapshot.tree
 		set.base_commit_cid = update.snapshot.commit.cid
@@ -5240,7 +5248,11 @@ pub fn (session DatabaseSession) index_reader(mut database PersistentDatabase, t
 	if !found {
 		return error('typed schema index not found: ${index_name}')
 	}
-	commit := database.engine.checkout(session.branch_name)!
+	commit := if session.commit_cid != '' {
+		database.engine.commit_by_cid(session.commit_cid)!
+	} else {
+		database.engine.checkout(session.branch_name)!
+	}
 	root_cid := commit.root_cid
 	row_root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), root_cid)
 	index_root_cid := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
@@ -5345,20 +5357,12 @@ pub fn (session DatabaseSession) get_rows_projected(mut db PersistentDatabase, t
 	}
 	if session.commit_cid.len > 0 {
 		mut reader := db.snapshot_table_reader_for_commit(session.commit_cid, table_name)!
-		mut rows := []TypedSchemaRow{cap: primary_keys.len}
-		for primary_key in primary_keys {
-			row := reader.get_row(primary_key)!
-			rows << row
-		}
-		return rows
+		return read_primary_rows(reader.root_cid, reader.row_prefix, reader.codec, primary_keys,
+			columns, mut reader.node_store)
 	}
 	mut reader := session.table_reader(mut db, table_name)!
-	mut rows := []TypedSchemaRow{cap: primary_keys.len}
-	for primary_key in primary_keys {
-		row := reader.get_row_projected(primary_key, columns)!
-		rows << row
-	}
-	return rows
+	return read_primary_rows(reader.root_cid, reader.row_prefix, reader.codec, primary_keys,
+		columns, mut reader.node_store)
 }
 
 pub fn (session DatabaseSession) scan_table(mut db PersistentDatabase, table_name string, limit int) ![]TypedSchemaRow {
@@ -6779,19 +6783,8 @@ pub fn (mut reader BranchIndexReader) find_rows(value ColumnValue, limit int) ![
 	prefix << [u8(`|`)]
 	primary_keys := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: primary_keys.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	for primary_key in primary_keys {
-		rows << table_reader.get_row(primary_key)!
-	}
-	return rows
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		[]string{}, mut reader.node_store)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
@@ -6801,19 +6794,8 @@ pub fn (mut reader BranchIndexReader) find_rows_projected(value ColumnValue, lim
 	prefix << [u8(`|`)]
 	primary_keys := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: primary_keys.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	for primary_key in primary_keys {
-		rows << table_reader.get_row_projected(primary_key, columns)!
-	}
-	return rows
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		columns, mut reader.node_store)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
@@ -6822,23 +6804,16 @@ pub fn (mut reader BranchIndexReader) find_rows_prefix(value ColumnValue, limit 
 	prefix << encoded
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: suffixes.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
+	mut primary_keys := [][]u8{cap: suffixes.len}
 	for suffix in suffixes {
 		separator_idx := bytes_index_byte(suffix, `|`) or {
 			return error('invalid index key without primary-key separator')
 		}
 		primary_key := suffix[separator_idx + 1..].clone()
-		rows << table_reader.get_row(primary_key)!
+		primary_keys << primary_key
 	}
-	return rows
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		[]string{}, mut reader.node_store)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_prefix_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
@@ -6847,92 +6822,28 @@ pub fn (mut reader BranchIndexReader) find_rows_prefix_projected(value ColumnVal
 	prefix << encoded
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: suffixes.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
+	mut primary_keys := [][]u8{cap: suffixes.len}
 	for suffix in suffixes {
 		separator_idx := bytes_index_byte(suffix, `|`) or {
 			return error('invalid index key without primary-key separator')
 		}
 		primary_key := suffix[separator_idx + 1..].clone()
-		rows << table_reader.get_row_projected(primary_key, columns)!
+		primary_keys << primary_key
 	}
-	return rows
-}
-
-fn (mut reader BranchIndexReader) row_from_index_item_projected(item KVPair, columns []string) !TypedSchemaRow {
-	suffix := item.key[reader.index_prefix.len..]
-	separator_idx := bytes_index_byte(suffix, `|`) or {
-		return error('invalid index key without primary-key separator')
-	}
-	primary_key := suffix[separator_idx + 1..].clone()
-	if item.value.len > 0 && reader.index.can_cover_columns(columns) {
-		return TypedSchemaRow{
-			primary_key: primary_key
-			data:        reader.codec.decode_projected(item.value, columns)!
-		}
-	}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	if columns.len == 0 {
-		return table_reader.get_row(primary_key)
-	}
-	return table_reader.get_row_projected(primary_key, columns)
-}
-
-fn (mut reader BranchIndexReader) row_from_index_item(item KVPair) !TypedSchemaRow {
-	suffix := item.key[reader.index_prefix.len..]
-	separator_idx := bytes_index_byte(suffix, `|`) or {
-		return error('invalid index key without primary-key separator')
-	}
-	primary_key := suffix[separator_idx + 1..].clone()
-	if item.value.len > 0 && reader.index.stores_full_row() {
-		return TypedSchemaRow{
-			primary_key: primary_key
-			data:        reader.codec.decode(item.value)!
-		}
-	}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	return table_reader.get_row(primary_key)
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		columns, mut reader.node_store)
 }
 
 fn (mut reader BranchIndexReader) find_rows_projected_in_key_range(start_key []u8, end_key []u8, limit int, columns []string, reverse bool) ![]TypedSchemaRow {
 	items := Tree.ordered_scan_in_byte_store(reader.index_root_cid, start_key, end_key, limit,
 		reverse, mut reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: items.len}
-	for item in items {
-		rows << reader.row_from_index_item_projected(item, columns)!
-	}
-	return rows
+	return reader.rows_from_index_items(items, columns, 0)
 }
 
 fn (mut reader BranchIndexReader) find_rows_in_key_range(start_key []u8, end_key []u8, limit int, reverse bool) ![]TypedSchemaRow {
 	items := Tree.ordered_scan_in_byte_store(reader.index_root_cid, start_key, end_key, limit,
 		reverse, mut reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: items.len}
-	for item in items {
-		rows << reader.row_from_index_item(item)!
-	}
-	return rows
+	return reader.rows_from_index_items(items, []string{}, 0)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_ordered(start_value ColumnValue, has_start_value bool, start_primary_key []u8, limit int, reverse bool) ![]TypedSchemaRow {
@@ -7204,41 +7115,7 @@ pub fn (mut reader BranchIndexReader) find_rows_covering_ordered_projected_with_
 		start_primary_key, reverse)!
 	items, stats := Tree.ordered_scan_in_byte_store_with_stats(reader.index_root_cid, start_key,
 		end_key, limit, reverse, mut reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: items.len}
-	mut table_reader := BranchTableReader{
-		branch_name: reader.branch_name
-		spec:        reader.spec
-		root_cid:    reader.row_root_cid
-		codec:       reader.codec
-		row_prefix:  reader.row_prefix.clone()
-		node_store:  reader.node_store
-	}
-	for item in items {
-		suffix := item.key[reader.index_prefix.len..]
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
-		if item.value.len > 0 && reader.index.can_cover_columns(columns) {
-			rows << TypedSchemaRow{
-				primary_key: primary_key
-				data:        reader.codec.decode_projected(item.value, columns)!
-			}
-			continue
-		}
-		full_row := table_reader.get_row(primary_key)!
-		mut projected := TypedRowData.new()
-		for name in columns {
-			if full_row.data.has(name) {
-				projected.set(name, full_row.data.get(name)!)
-			}
-		}
-		rows << TypedSchemaRow{
-			primary_key: full_row.primary_key
-			data:        projected
-		}
-	}
-	return rows, stats
+	return reader.rows_from_index_items(items, columns, 0)!, stats
 }
 
 pub fn (mut reader SnapshotTableReader) get_row(primary_key []u8) !TypedSchemaRow {
@@ -7295,19 +7172,8 @@ pub fn (mut reader SnapshotIndexReader) find_rows(value ColumnValue, limit int) 
 	prefix << [u8(`|`)]
 	primary_keys := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: primary_keys.len}
-	mut table_reader := SnapshotTableReader{
-		commit_cid: reader.commit_cid
-		root_cid:   reader.row_root_cid
-		spec:       reader.spec
-		codec:      reader.codec
-		row_prefix: reader.row_prefix.clone()
-		node_store: reader.node_store
-	}
-	for primary_key in primary_keys {
-		rows << table_reader.get_row(primary_key)!
-	}
-	return rows
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		[]string{}, mut reader.node_store)
 }
 
 pub fn (mut reader SnapshotIndexReader) find_rows_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
@@ -7316,40 +7182,22 @@ pub fn (mut reader SnapshotIndexReader) find_rows_prefix(value ColumnValue, limi
 	prefix << encoded
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	mut rows := []TypedSchemaRow{cap: suffixes.len}
-	mut table_reader := SnapshotTableReader{
-		commit_cid: reader.commit_cid
-		root_cid:   reader.row_root_cid
-		spec:       reader.spec
-		codec:      reader.codec
-		row_prefix: reader.row_prefix.clone()
-		node_store: reader.node_store
-	}
+	mut primary_keys := [][]u8{cap: suffixes.len}
 	for suffix in suffixes {
 		separator_idx := bytes_index_byte(suffix, `|`) or {
 			return error('invalid index key without primary-key separator')
 		}
 		primary_key := suffix[separator_idx + 1..].clone()
-		rows << table_reader.get_row(primary_key)!
+		primary_keys << primary_key
 	}
-	return rows
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		[]string{}, mut reader.node_store)
 }
 
 pub fn (mut reader SnapshotIndexReader) find_rows_prefix_from(value ColumnValue, start_primary_key []u8, limit int) ![]TypedSchemaRow {
 	primary_keys := reader.prefix_primary_keys_from(value, start_primary_key, limit)!
-	mut rows := []TypedSchemaRow{cap: primary_keys.len}
-	mut table_reader := SnapshotTableReader{
-		commit_cid: reader.commit_cid
-		root_cid:   reader.row_root_cid
-		spec:       reader.spec
-		codec:      reader.codec
-		row_prefix: reader.row_prefix.clone()
-		node_store: reader.node_store
-	}
-	for primary_key in primary_keys {
-		rows << table_reader.get_row(primary_key)!
-	}
-	return rows
+	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
+		[]string{}, mut reader.node_store)
 }
 
 pub fn (mut reader SnapshotIndexReader) find_rows_covering(value ColumnValue, limit int) ![]TypedSchemaRow {

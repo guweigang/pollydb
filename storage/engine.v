@@ -242,11 +242,21 @@ pub fn (mut engine PersistentEngine) commit_to_branch_with_virtual_roots_profile
 }
 
 fn (mut engine PersistentEngine) commit_profiled_with_catalog(branch_name string, tree Tree, meta CommitMeta, virtual_roots []VirtualRootRef, catalog ?CatalogPublication) !BranchTypedTransactionResult {
+	return engine.commit_profiled_from_base(branch_name, tree, meta, virtual_roots, catalog, none)
+}
+
+fn (mut engine PersistentEngine) commit_profiled_from_base(branch_name string, tree Tree, meta CommitMeta, virtual_roots []VirtualRootRef, catalog ?CatalogPublication, base ?Tree) !BranchTypedTransactionResult {
 	parent_cids := engine.repository.repo.parent_cids_for_branch(branch_name)
 	snapshot := Snapshot.new_with_virtual_roots(tree, parent_cids, meta, virtual_roots)
 	mut sw := time.new_stopwatch()
-	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
-		engine.repository.commit_store)!
+	mut diff := TreeDiff{}
+	if previous := base {
+		diff = snapshot.persist_delta(previous, mut engine.repository.node_store, mut
+			engine.repository.commit_store)!
+	} else {
+		snapshot.persist_to_persistent(mut engine.repository.node_store, mut
+			engine.repository.commit_store)!
+	}
 	snapshot_persist_us := sw.elapsed().microseconds()
 	sw.restart()
 	branch := engine.publish_branch_with_catalog(branch_name, snapshot.commit.cid, catalog)!
@@ -256,7 +266,7 @@ fn (mut engine PersistentEngine) commit_profiled_with_catalog(branch_name string
 			branch:   branch
 			snapshot: snapshot
 		}
-		transaction_update: TypedTransactionResult{}
+		transaction_update: TypedTransactionResult{ diff: diff }
 		timings:            BranchTypedTransactionTimings{
 			snapshot_persist_us:  snapshot_persist_us
 			branch_head_us:       branch_head_us
@@ -358,7 +368,7 @@ pub fn (mut engine PersistentEngine) apply_typed_write_set_to_branch_with_virtua
 	snapshot := Snapshot.new_with_virtual_roots(transaction_update.tx.current_tree(),
 		engine.repository.repo.parent_cids_for_branch(branch_name), meta, virtual_roots)
 	sw.restart()
-	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
+	snapshot.persist_delta(tx.current_tree(), mut engine.repository.node_store, mut
 		engine.repository.commit_store)!
 	snapshot_persist_us := sw.elapsed().microseconds()
 	sw.restart()
@@ -394,7 +404,7 @@ pub fn (mut engine PersistentEngine) apply_typed_write_set_to_branch_buffered_wi
 	snapshot := Snapshot.new_with_virtual_roots(transaction_update.tx.current_tree(),
 		engine.repository.repo.parent_cids_for_branch(branch_name), meta, virtual_roots)
 	sw.restart()
-	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
+	snapshot.persist_delta(tx.current_tree(), mut engine.repository.node_store, mut
 		engine.repository.commit_store)!
 	snapshot_persist_us := sw.elapsed().microseconds()
 	sw.restart()
@@ -444,7 +454,7 @@ pub fn (mut engine PersistentEngine) commit_typed_working_set_with_virtual_roots
 	engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
 	snapshot := Snapshot.new_with_virtual_roots(set.transaction().current_tree(),
 		engine.repository.repo.parent_cids_for_branch(set.branch_name), meta, virtual_roots)
-	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
+	diff := snapshot.persist_delta(set.base_tree, mut engine.repository.node_store, mut
 		engine.repository.commit_store)!
 	branch := engine.advance_branch_head_with_backend(set.branch_name, snapshot.commit.cid)!
 	update := BranchUpdate{
@@ -456,7 +466,7 @@ pub fn (mut engine PersistentEngine) commit_typed_working_set_with_virtual_roots
 		update:             update
 		transaction_update: TypedTransactionResult{
 			tx:   set.transaction()
-			diff: set.staged_diff()
+			diff: diff
 		}
 	}
 }
@@ -467,11 +477,10 @@ pub fn (mut engine PersistentEngine) commit_typed_working_set_buffered(mut set T
 
 pub fn (mut engine PersistentEngine) commit_typed_working_set_buffered_with_virtual_roots(mut set TypedWorkingSet, meta CommitMeta, virtual_roots []VirtualRootRef) !BranchTypedWorkingSetResult {
 	engine.validate_working_set_base(set.branch_name, set.base_commit_cid)!
-	diff := set.staged_diff()
 	tx := set.transaction()
 	snapshot := Snapshot.new_with_virtual_roots(tx.current_tree(),
 		engine.repository.repo.parent_cids_for_branch(set.branch_name), meta, virtual_roots)
-	snapshot.persist_to_persistent(mut engine.repository.node_store, mut
+	diff := snapshot.persist_delta(set.base_tree, mut engine.repository.node_store, mut
 		engine.repository.commit_store)!
 	branch := engine.advance_branch_head_with_backend(set.branch_name, snapshot.commit.cid)!
 	update := BranchUpdate{

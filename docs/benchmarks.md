@@ -289,3 +289,51 @@ for n in 10000 50000; do
     done
 done
 ```
+
+## Delta persistence, MultiGet and filtered LIMIT
+
+The baseline is `69beb44`. Both builds used V 0.5.3 03f4255 with `-prod` on
+macOS arm64. Each cell shows **P50 / P95 in microseconds**, taking the median
+of each percentile across three fresh processes per build. Each process ran
+one warm-up and 21 timed iterations per operation.
+
+| Rows | Operation | Baseline (µs) | Updated (µs) |
+|---:|---|---:|---:|
+| 10,000 | Diff and stage one update | 27 / 32 | 21 / 24 |
+| 10,000 | 512 primary keys | 3,409 / 3,894 | 121 / 161 |
+| 10,000 | Filtered LIMIT 10 | 28,659 / 35,765 | 236 / 268 |
+| 100,000 | Diff and stage one update | 225 / 262 | 34 / 40 |
+| 100,000 | 512 primary keys | 3,134 / 5,282 | 138 / 149 |
+| 100,000 | Filtered LIMIT 10 | 322,917 / 843,636 | 222 / 234 |
+
+- **Persistence** measures diff computation and staging nodes in an open
+  persistent store, after building the next tree. It excludes tree loading,
+  mutation, branch publication, fsync and checkpoint time. The baseline
+  enumerates the full diff and tree. The new path checks the last complete
+  root in this store and stages the added CIDs from the Merkle delta. A
+  reopen or unmatched base falls back to full enumeration. Both versions
+  produced identical final roots and journal byte counts at each scale and
+  added three nodes per edit. The gain comes from less traversal.
+- **MultiGet** reads a fixed permutation of the first 512 keys from a
+  checkpointed store. Logical node reads per batch fell from 1,536 to 9
+  at both scales. This workload has high leaf locality. Widely scattered
+  keys will share fewer paths. The driver checks every returned key and value.
+- **Filtered LIMIT** measures a page through the query API on a covering
+  equality index. All rows share one bucket and every tenth row matches
+  the residual predicate. The driver checks the ten keys and `has_more`.
+  Two batches of 64 candidates supply 11 matches to the final pagination
+  step. The baseline passes all rows to that step. With fewer matches the
+  scan can exhaust the range. These timings exclude fixture creation.
+
+Copy `scripts/index_io_bench.v` into the same location in a clean baseline
+checkout. Compile the first executable there and the second in this checkout.
+
+```sh
+v -prod -o /tmp/pp-old scripts/index_io_bench.v
+v -prod -d batch_io -o /tmp/pp-new scripts/index_io_bench.v
+for n in 10000 100000; do
+    for version in old new new old old new; do
+        /tmp/pp-"$version" "$n" 21
+    done
+done
+```

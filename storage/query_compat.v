@@ -447,28 +447,16 @@ fn (session DatabaseSession) query_page_profiled(mut db PersistentDatabase, requ
 	normalized := query_request_with_continuation_token(request, plan)!
 	normalize_ms := normalize_sw.elapsed().milliseconds()
 	mut fetch_sw := time.new_stopwatch()
-	rows, begin_tx_ms, begin_checkout_ms, begin_tree_load_ms, begin_wrap_ms, view_ms, scan_ms, scan_nodes, scan_leaves, scan_items := execute_planned_query_fetch_profiled(session, mut
-		db, spec, plan.strategy, plan.index_name, plan.index_filter.column_name,
-		plan.index_filter.plugin_name, plan.index_filter.selector,
-		query_filter_op_name(plan.index_filter.op), plan.index_filter.value,
-		plan.index_filter.second_value, plan.index_filter.has_second_value,
-		plan.order_by.column_name, plan.order_by.direction == .desc, plan.post_filter_count,
-		plan.limit, normalized.select_columns, normalized.start_primary_key,
-		normalized.start_index_value, normalized.has_start_index_value)!
+	fetched := if plan.index_name.len > 0 {
+		query_rows_from_database_index_profiled(session, mut db, spec, plan, normalized)!
+	} else {
+		ProfiledQueryRows{
+			rows: query_rows_from_database_scan(session, mut db, spec, plan)!
+		}
+	}
 	fetch_ms := fetch_sw.elapsed().milliseconds()
 	return finalize_profiled_query_page(total_sw.elapsed().milliseconds(), db.root_dir, spec.table,
-		plan, normalized, plan_ms, normalize_ms, fetch_ms, ProfiledQueryRows{
-		rows:               rows.clone()
-		begin_tx_ms:        begin_tx_ms
-		begin_checkout_ms:  begin_checkout_ms
-		begin_tree_load_ms: begin_tree_load_ms
-		begin_wrap_ms:      begin_wrap_ms
-		view_ms:            view_ms
-		scan_ms:            scan_ms
-		scan_nodes:         scan_nodes
-		scan_leaves:        scan_leaves
-		scan_items:         scan_items
-	})
+		plan, normalized, plan_ms, normalize_ms, fetch_ms, fetched)
 }
 
 // Compatibility entrypoint. Prefer `query.preview_plan_in_transaction(...)` for new in-process callers.
@@ -521,28 +509,16 @@ fn (session TransactionSession) query_page_profiled(request QueryRequest) !Profi
 	normalized := query_request_with_continuation_token(request, plan)!
 	normalize_ms := normalize_sw.elapsed().milliseconds()
 	mut fetch_sw := time.new_stopwatch()
-	rows, begin_tx_ms, begin_checkout_ms, begin_tree_load_ms, begin_wrap_ms, view_ms, scan_ms, scan_nodes, scan_leaves, scan_items := execute_planned_query_fetch_profiled_in_transaction(session,
-		spec, plan.strategy, plan.index_name, plan.index_filter.column_name,
-		plan.index_filter.plugin_name, plan.index_filter.selector,
-		query_filter_op_name(plan.index_filter.op), plan.index_filter.value,
-		plan.index_filter.second_value, plan.index_filter.has_second_value,
-		plan.order_by.column_name, plan.order_by.direction == .desc, plan.post_filter_count,
-		plan.limit, normalized.select_columns, normalized.start_primary_key,
-		normalized.start_index_value, normalized.has_start_index_value)!
+	fetched := if plan.index_name.len > 0 {
+		query_rows_from_transaction_index_profiled(session, spec, plan, normalized)!
+	} else {
+		ProfiledQueryRows{
+			rows: query_rows_from_transaction_scan(session, spec, plan)!
+		}
+	}
 	fetch_ms := fetch_sw.elapsed().milliseconds()
-	return finalize_profiled_query_page(total_sw.elapsed().milliseconds(), session.root_dir,
-		spec.table, plan, normalized, plan_ms, normalize_ms, fetch_ms, ProfiledQueryRows{
-		rows:               rows.clone()
-		begin_tx_ms:        begin_tx_ms
-		begin_checkout_ms:  begin_checkout_ms
-		begin_tree_load_ms: begin_tree_load_ms
-		begin_wrap_ms:      begin_wrap_ms
-		view_ms:            view_ms
-		scan_ms:            scan_ms
-		scan_nodes:         scan_nodes
-		scan_leaves:        scan_leaves
-		scan_items:         scan_items
-	})
+	return finalize_profiled_query_page(total_sw.elapsed().milliseconds(), session.root_dir, spec.table,
+		plan, normalized, plan_ms, normalize_ms, fetch_ms, fetched)
 }
 
 fn profiled_query_page_from_general_fts(result GeneralFtsQueryResult, plan_ms i64, total_ms i64) ProfiledQueryCursorPage {
@@ -887,84 +863,6 @@ fn query_cursor_render_value(value ColumnValue) string {
 	}
 }
 
-fn execute_planned_query_fetch_profiled(session DatabaseSession, mut db PersistentDatabase, spec TypedTableSpec, strategy string, index_name string, index_filter_column_name string, index_filter_plugin_name string, index_filter_selector string, index_filter_op string, index_filter_value ColumnValue, index_filter_second_value ColumnValue, index_filter_has_second_value bool, order_by_column string, order_desc bool, post_filter_count int, limit int, select_columns []string, start_primary_key []u8, start_index_value ColumnValue, has_start_index_value bool) !([]TypedSchemaRow, i64, i64, i64, i64, i64, i64, int, int, int) {
-	plan := QueryPlan{
-		table_name:        spec.table.name
-		strategy:          strategy
-		index_name:        index_name
-		index_filter:      QueryFilter{
-			column_name:      index_filter_column_name
-			plugin_name:      index_filter_plugin_name
-			selector:         index_filter_selector
-			op:               query_filter_op_from_name(index_filter_op)
-			value:            clone_column_value(index_filter_value)
-			second_value:     clone_column_value(index_filter_second_value)
-			has_second_value: index_filter_has_second_value
-		}
-		order_by:          QueryOrder{
-			column_name: order_by_column
-			direction:   if order_desc { .desc } else { .asc }
-		}
-		post_filter_count: post_filter_count
-		limit:             limit
-	}
-	request := QueryRequest{
-		table_name:            spec.table.name
-		select_columns:        select_columns.clone()
-		start_primary_key:     start_primary_key.clone()
-		start_index_value:     clone_column_value(start_index_value)
-		has_start_index_value: has_start_index_value
-		limit:                 limit
-	}
-	profiled_rows := if plan.index_name.len > 0 {
-		query_rows_from_database_index_profiled(session, mut db, spec, plan, request)!
-	} else {
-		ProfiledQueryRows{
-			rows: query_rows_from_database_scan(session, mut db, spec, plan)!
-		}
-	}
-	return profiled_rows.rows.clone(), profiled_rows.begin_tx_ms, profiled_rows.begin_checkout_ms, profiled_rows.begin_tree_load_ms, profiled_rows.begin_wrap_ms, profiled_rows.view_ms, profiled_rows.scan_ms, profiled_rows.scan_nodes, profiled_rows.scan_leaves, profiled_rows.scan_items
-}
-
-fn execute_planned_query_fetch_profiled_in_transaction(session TransactionSession, spec TypedTableSpec, strategy string, index_name string, index_filter_column_name string, index_filter_plugin_name string, index_filter_selector string, index_filter_op string, index_filter_value ColumnValue, index_filter_second_value ColumnValue, index_filter_has_second_value bool, order_by_column string, order_desc bool, post_filter_count int, limit int, select_columns []string, start_primary_key []u8, start_index_value ColumnValue, has_start_index_value bool) !([]TypedSchemaRow, i64, i64, i64, i64, i64, i64, int, int, int) {
-	plan := QueryPlan{
-		table_name:        spec.table.name
-		strategy:          strategy
-		index_name:        index_name
-		index_filter:      QueryFilter{
-			column_name:      index_filter_column_name
-			plugin_name:      index_filter_plugin_name
-			selector:         index_filter_selector
-			op:               query_filter_op_from_name(index_filter_op)
-			value:            clone_column_value(index_filter_value)
-			second_value:     clone_column_value(index_filter_second_value)
-			has_second_value: index_filter_has_second_value
-		}
-		order_by:          QueryOrder{
-			column_name: order_by_column
-			direction:   if order_desc { .desc } else { .asc }
-		}
-		post_filter_count: post_filter_count
-		limit:             limit
-	}
-	request := QueryRequest{
-		table_name:            spec.table.name
-		select_columns:        select_columns.clone()
-		start_primary_key:     start_primary_key.clone()
-		start_index_value:     clone_column_value(start_index_value)
-		has_start_index_value: has_start_index_value
-		limit:                 limit
-	}
-	profiled_rows := if plan.index_name.len > 0 {
-		query_rows_from_transaction_index_profiled(session, spec, plan, request)!
-	} else {
-		ProfiledQueryRows{
-			rows: query_rows_from_transaction_scan(session, spec, plan)!
-		}
-	}
-	return profiled_rows.rows.clone(), profiled_rows.begin_tx_ms, profiled_rows.begin_checkout_ms, profiled_rows.begin_tree_load_ms, profiled_rows.begin_wrap_ms, profiled_rows.view_ms, profiled_rows.scan_ms, profiled_rows.scan_nodes, profiled_rows.scan_leaves, profiled_rows.scan_items
-}
-
 struct QueryIndexFetchSpec {
 	fetch_limit       int
 	push_projection   bool
@@ -973,6 +871,12 @@ struct QueryIndexFetchSpec {
 }
 
 fn query_rows_from_database_index_profiled(session DatabaseSession, mut db PersistentDatabase, spec TypedTableSpec, plan QueryPlan, request QueryRequest) !ProfiledQueryRows {
+	if batch := filtered_batch_request(spec, plan, request) {
+		mut sw := time.new_stopwatch()
+		mut reader := session.index_reader(mut db, plan.table_name, plan.index_name)!
+		mut scan := reader.batch_cursor(batch)!
+		return stream_filtered_rows(session.root_dir, spec, plan, request, mut scan, sw)
+	}
 	fetch := query_index_fetch_spec(spec, plan, request)
 	mut scan_sw := time.new_stopwatch()
 	mut rows := []TypedSchemaRow{}
@@ -1021,6 +925,11 @@ fn query_rows_from_database_scan(session DatabaseSession, mut db PersistentDatab
 }
 
 fn query_rows_from_transaction_index_profiled(session TransactionSession, spec TypedTableSpec, plan QueryPlan, request QueryRequest) !ProfiledQueryRows {
+	if batch := filtered_batch_request(spec, plan, request) {
+		mut sw := time.new_stopwatch()
+		mut scan := session.index_batch_cursor(plan.table_name, plan.index_name, batch)!
+		return stream_filtered_rows(session.root_dir, spec, plan, request, mut scan, sw)
+	}
 	fetch := query_index_fetch_spec(spec, plan, request)
 	mut view_sw := time.new_stopwatch()
 	view := session.working_set.transaction().indexed_view(plan.table_name)!

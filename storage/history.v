@@ -263,6 +263,12 @@ pub fn (snapshot Snapshot) persist_to_persistent(mut node_store PersistentNodeSt
 	commit_store.put(snapshot.commit)!
 }
 
+fn (snapshot Snapshot) persist_delta(base Tree, mut node_store PersistentNodeStore, mut commit_store PersistentCommitStore) !TreeDiff {
+	diff := node_store.put_delta(base, snapshot.tree)!
+	commit_store.put(snapshot.commit)!
+	return diff
+}
+
 pub fn (commit Commit) is_root() bool {
 	return commit.parent_cids.len == 0
 }

@@ -19,6 +19,7 @@ mut:
 
 pub struct PersistentNodeStore {
 mut:
+	complete_root         string
 	chunks                ChunkStore
 	journal_records       []u8
 	journaled_record_size int
@@ -190,6 +191,25 @@ pub fn (store PersistentNodeStore) has(cid string) bool {
 
 pub fn (mut store PersistentNodeStore) put_tree(tree Tree) ! {
 	tree.nodes.persist(mut store, false)!
+	store.complete_root = tree.root.cid
+}
+
+// Only a successful full write or a chain of such deltas proves that every
+// descendant exists here. A raw put(root), import or reopen is insufficient.
+// Compute the delta here so a disabled/partial write diff cannot omit nodes.
+pub fn (mut store PersistentNodeStore) put_delta(base Tree, next Tree) !TreeDiff {
+	diff := base.delta(next)
+	if base.root.cid == '' || store.complete_root != base.root.cid || !store.has(base.root.cid)
+		|| !diff.reused_subtrees_only {
+		store.put_tree(next)!
+		return diff
+	}
+	for cid in diff.added_cids {
+		node := next.nodes.get(cid) or { return error('missing delta node: ${cid}') }
+		store.put(node)!
+	}
+	store.complete_root = next.root.cid
+	return diff
 }
 
 pub fn (store PersistentNodeStore) pending_journal_records() []u8 {

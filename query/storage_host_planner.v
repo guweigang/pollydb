@@ -5,6 +5,12 @@ import storage
 import time
 
 fn fetch_query_rows_profiled_query(session storage.DatabaseSession, mut db storage.PersistentDatabase, schema TableSchemaDef, plan Plan, request Request) !QueryFetchedProfile {
+	if batch := filtered_batch_request(schema, plan, request) {
+		mut sw := time.new_stopwatch()
+		mut reader := session.index_reader(mut db, plan.table_name, plan.index_name)!
+		mut scan := reader.batch_cursor(batch)!
+		return stream_filtered_rows(session.root_dir, schema, plan, request, mut scan, sw)
+	}
 	fetch := query_index_fetch_spec_query(schema, plan, request)
 	mut scan_sw := time.new_stopwatch()
 	if query_plan_uses_ordered_index_scan_query(fetch) {
@@ -41,6 +47,11 @@ fn fetch_query_rows_profiled_query(session storage.DatabaseSession, mut db stora
 }
 
 fn fetch_query_rows_profiled_in_transaction_query(session storage.TransactionSession, schema TableSchemaDef, plan Plan, request Request) !QueryFetchedProfile {
+	if batch := filtered_batch_request(schema, plan, request) {
+		mut sw := time.new_stopwatch()
+		mut scan := session.index_batch_cursor(plan.table_name, plan.index_name, batch)!
+		return stream_filtered_rows(session.root_dir, schema, plan, request, mut scan, sw)
+	}
 	fetch := query_index_fetch_spec_query(schema, plan, request)
 	mut scan_sw := time.new_stopwatch()
 	if query_plan_uses_ordered_index_scan_query(fetch) {
