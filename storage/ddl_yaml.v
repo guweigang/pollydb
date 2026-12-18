@@ -796,6 +796,7 @@ fn yaml_column_type(name string) !ColumnType {
 		'f32', 'real' { .f32_ }
 		'f64', 'double' { .f64_ }
 		'string', 'text' { .string_ }
+		'blob' { .blob_ }
 		'bytes' { .bytes_ }
 		'enum' { .enum_ }
 		'json' { .json_ }

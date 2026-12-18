@@ -10,10 +10,9 @@ import rand
 import time
 
 pub const s3_multipart_max_part_size = 128 * 1024 * 1024
-pub const s3_multipart_max_object_size = i64(5) * 1024 * 1024 * 1024
+pub const s3_multipart_max_object_size = blob_max_size
 const s3_multipart_min_part_size = 5 * 1024 * 1024
 const s3_multipart_attempts = 16
-const s3_multipart_prefix = 'multipart:'
 
 pub struct S3MultipartTarget {
 pub:
@@ -60,12 +59,6 @@ pub:
 	expired    bool
 }
 
-struct S3MultipartManifest {
-	version int
-	size    i64
-	blocks  []S3MultipartBlock
-}
-
 pub struct S3MultipartSession {
 pub:
 	id              string
@@ -74,6 +67,8 @@ pub:
 	initiated       i64
 	session_staging bool
 mut:
+	blob_secret string
+	blob_checksum string
 	expires_at       i64
 	completing_until i64
 	state            string
@@ -143,7 +138,7 @@ fn (session S3MultipartSession) has_expired(now i64) bool {
 	} else {
 		i64(0)
 	}
-	return session.state == 'open' && expiry > 0 && expiry <= now
+	return session.state in ['open','sealed'] && expiry > 0 && expiry <= now
 }
 
 fn (mut repository S3MultipartRepository) save_session(session S3MultipartSession, etag string) !bool {
@@ -152,7 +147,7 @@ fn (mut repository S3MultipartRepository) save_session(session S3MultipartSessio
 		return remote.store.put(remote.multipart_session_key(session.id), data, etag)! == .written
 	}
 	path := repository.session_path(session.id)
-	stage_s3_endpoint_blob_session(path, data)!
+	write_blob_atomic(path, data)!
 	return true
 }
 
@@ -216,9 +211,9 @@ fn (mut repository S3MultipartRepository) save_block(session S3MultipartSession,
 		path := if session.session_staging {
 			s3_multipart_staging_path(repository.root, session.id, digest)
 		} else {
-			s3_endpoint_blob_path(repository.root, digest)
+			blob_path(repository.root, digest)
 		}
-		stage_s3_endpoint_blob(path, digest, data)!
+		stage_blob(path, digest, data)!
 	}
 	return S3MultipartBlock{ digest: digest, size: data.len }
 }
@@ -341,7 +336,7 @@ fn (session S3MultipartSession) select_parts(selection []S3MultipartSelection) !
 	return selected
 }
 
-fn (session S3MultipartSession) object_manifest() !(S3MultipartManifest, string) {
+fn (session S3MultipartSession) object_manifest() !(BlobManifest, string) {
 	mut blocks := []S3MultipartBlock{}
 	mut size := i64(0)
 	mut md5s := []u8{}
@@ -350,26 +345,8 @@ fn (session S3MultipartSession) object_manifest() !(S3MultipartManifest, string)
 		size += part.size
 		md5s << hex.decode(part.etag.trim('"'))!
 	}
-	manifest := S3MultipartManifest{ version: 1, size: size, blocks: blocks }
+	manifest := BlobManifest{ version: 1, size: size, blocks: blocks }
 	return manifest, md5.sum(md5s).hex() + '-' + session.selected.len.str()
-}
-
-fn decode_s3_multipart_manifest(data []u8) !S3MultipartManifest {
-	manifest := json2.decode[S3MultipartManifest](data.bytestr())!
-	if manifest.version != 1 || manifest.size < 0 || manifest.size > s3_multipart_max_object_size {
-		return error('invalid multipart manifest')
-	}
-	mut total := i64(0)
-	for block in manifest.blocks {
-		if !valid_s3_digest(block.digest) || block.size <= 0 || block.size > s3_seed_part_size {
-			return error('invalid multipart block')
-		}
-		total += block.size
-	}
-	if total != manifest.size {
-		return error('invalid multipart manifest length')
-	}
-	return manifest
 }
 
 fn catalog_with_multipart_receipt(data []u8, receipt S3MultipartReceipt) ![]u8 {
@@ -426,7 +403,7 @@ fn (mut repository S3MultipartRepository) completion_receipt(session S3Multipart
 	return s3_multipart_read_receipt(repository.root, session.target.branch, session.id)
 }
 
-fn (mut repository S3MultipartRepository) publish_multipart(session S3MultipartSession, receipt S3MultipartReceipt, manifest S3MultipartManifest, data []u8, digest string, etag string) !S3MultipartReceipt {
+fn (mut repository S3MultipartRepository) publish_multipart(session S3MultipartSession, receipt S3MultipartReceipt, manifest BlobManifest, data []u8, digest string, etag string) !S3MultipartReceipt {
 	if mut remote := repository.remote {
 		base := remote.publisher.read_snapshot(mut remote.store, none)!
 		branch := base.manifest.default_branch
@@ -443,9 +420,9 @@ fn (mut repository S3MultipartRepository) publish_multipart(session S3MultipartS
 				continue
 			}
 			known[block.digest] = true
-			path := s3_endpoint_blob_path(checkout, block.digest)
+			path := blob_path(checkout, block.digest)
 			if os.is_file(path) {
-				read_s3_endpoint_content(checkout, block.digest, block.size)!
+				read_blob_block(checkout, block.digest, block.size)!
 				continue
 			}
 			payload := if session.session_staging {
@@ -473,7 +450,7 @@ fn (mut repository S3MultipartRepository) publish_multipart(session S3MultipartS
 				}
 			}
 
-			stage_s3_endpoint_blob(path, block.digest, payload)!
+			stage_blob(path, block.digest, payload)!
 		}
 		result := commit_s3_multipart(checkout, branch, session, receipt, manifest, data, digest, etag)!
 		remote.publish_checkout_with_known_objects(checkout, base, map[string][]u8{}, known)!
@@ -498,7 +475,7 @@ fn s3_multipart_read_receipt(root string, branch string, id string) !S3Multipart
 	return S3MultipartReceipt{}
 }
 
-fn commit_s3_multipart(root string, default_branch string, session S3MultipartSession, receipt S3MultipartReceipt, manifest S3MultipartManifest, data []u8, digest string, etag string) !S3MultipartReceipt {
+fn commit_s3_multipart(root string, default_branch string, session S3MultipartSession, receipt S3MultipartReceipt, manifest BlobManifest, data []u8, digest string, etag string) !S3MultipartReceipt {
 	mut db := PersistentDatabase.open_with_journal(root, default_branch)!
 	defer { db.close_without_checkpoint() }
 	if previous := db.catalog_metadata.multipart_receipts[session.id] {
@@ -506,7 +483,7 @@ fn commit_s3_multipart(root string, default_branch string, session S3MultipartSe
 	}
 	if session.session_staging {
 		for block in manifest.blocks {
-			path := s3_endpoint_blob_path(root, block.digest)
+			path := blob_path(root, block.digest)
 			if os.is_file(path) {
 				continue
 			}
@@ -514,19 +491,19 @@ fn commit_s3_multipart(root string, default_branch string, session S3MultipartSe
 			if payload.len != block.size || sha256.sum(payload).hex() != block.digest {
 				return error('local staged multipart block is corrupt')
 			}
-			stage_s3_endpoint_blob(path, block.digest, payload)!
+			stage_blob(path, block.digest, payload)!
 		}
 	}
 
 	head := db.branch(session.target.branch)!
-	stage_s3_endpoint_blob(s3_endpoint_blob_path(root, digest), digest, data)!
+	stage_blob(blob_path(root, digest), digest, data)!
 	result := db.s3_endpoint_commit(session.target.branch, S3EndpointPut{
 		actor:        session.target.actor
 		key:          session.target.key
 		content_type: session.content_type
 		if_match:     session.completion.if_match
 		create_only:  session.completion.create_only
-	}, s3_multipart_prefix + digest, etag, manifest.size, receipt) or {
+	}, blob_manifest_prefix + digest, etag, manifest.size, receipt) or {
 		if err.code() != 412 {
 			return err
 		}

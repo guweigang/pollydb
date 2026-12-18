@@ -11,6 +11,7 @@ pub fn (column ColumnDef) sql_type() vsql.Type {
 		return temporal_sql_type(column)
 	}
 	typ := match column.typ {
+		.blob_ { vsql.SQLType.is_blob }
 		.bool_ { vsql.SQLType.is_boolean }
 		.f32_ { vsql.SQLType.is_real }
 		.f64_ { vsql.SQLType.is_double_precision }
@@ -66,6 +67,7 @@ pub fn (column ColumnDef) sql_scalar_value(value ColumnValue) !vsql.Value {
 			}
 		}
 		[]u8 { vsql.new_varchar_value(hex.encode(value)) }
+		BlobRef { error('SQL expression requires a loaded BLOB value') }
 		MarkdownRef { error('SQL expression requires a loaded Markdown value') }
 	}
 }

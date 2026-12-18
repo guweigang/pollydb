@@ -248,7 +248,11 @@ fn (mut plan S3SyncPlan) walk_s3_sync_nodes(mut source S3SyncSide, mut target S3
 					blob := s3_endpoint_sync_blob(object_codec, layout.value_view(i))!
 					plan.object_blobs[blob] = true
 				}
-				for id in s3_sync_markdown_refs(layout.value_view(i)) {
+				markdown, blobs := s3_sync_row_refs(layout.value_view(i))
+				for blob_ref in blobs {
+					plan.object_blobs[blob_ref] = true
+				}
+				for id in markdown {
 					plan.markdown_ids[id] = true
 				}
 			}

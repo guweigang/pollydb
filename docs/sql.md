@@ -494,6 +494,58 @@ paginated queries against another schema, set it as the current schema with
 `BEGIN` (or `START TRANSACTION`), `COMMIT`, and `ROLLBACK` apply to SQL DDL and
 data changes. Each write outside an explicit transaction commits on its own.
 
+## Binary objects on PollyTree
+
+```sql
+CREATE TABLE assets (id INTEGER PRIMARY KEY, payload BLOB);
+INSERT INTO assets VALUES (1, X'504B0304'), (2, X''), (3, NULL);
+SELECT id, OCTET_LENGTH(payload) AS bytes FROM assets ORDER BY id;
+UPDATE assets SET payload = X'00FF' WHERE id = 1;
+```
+
+The query returns lengths 4, 0 and NULL. Assignments also accept even-length
+hexadecimal strings with an optional `\x` prefix. PostgreSQL clients see
+`bytea` (OID 17) and can bind binary parameters. Text results use `\x`
+followed by lowercase hex. V callers can bind `vsql.new_blob_value(data)`
+and read `value.blob_bytes()!` after checking `value.is_null`.
+
+Each non-null field stores a 45-byte versioned reference with the byte length
+and SHA-256 of a block or manifest. The native `db.blob_store()` API provides
+`put`, `get`, `read_range` (end exclusive) and `plan_range` for streaming.
+SQL splits values over 8 MiB into blocks. Identical blocks share storage with
+S3 objects in `.pollydb/object-blobs/`. SQL rows and S3 keys have independent
+names and permissions. Existing native `bytes` columns remain inline.
+
+Back up the entire repository including `object-blobs`. Branches and history
+retain their own references. Rollbacks, overwrites and deletes can leave
+unreferenced blocks on disk. Multipart staging cleanup leaves published
+blocks intact. Use a BLOB-aware binary to open a catalog with BLOB columns.
+
+For local PollyTree repositories, finish a signed S3 multipart upload with
+the additional query parameter `polly-blob=stage`. For long transfers use
+`polly-blob=verify` and repeat the same signed completion with fresh
+request signatures while HTTP 202 is returned. The final XML response contains
+`Ticket`, `Size` and `Digest` (SHA-256). This seals the selected parts without
+publishing a key or advancing the branch. Treat the ticket as a secret and
+bind it as a parameter on the same database and branch.
+
+```sql
+UPDATE assets SET payload = POLLY_BLOB_UPLOAD(CAST($1 AS VARCHAR(96))) WHERE id = 1;
+```
+
+The ticket remains usable for transaction retries until the upload expires.
+The committed row survives staging cleanup. Length and range queries read
+metadata and requested blocks. Sealed uploads also cache the full SHA-256.
+Selecting the entire value still materializes its bytes. Use
+`POLLY_BLOB_HEX(payload, CAST(4294967296 AS BIGINT), CAST(131072 AS INTEGER))`
+for a bounded read of up to 128 KiB at the 4 GiB offset. The BLOB overload
+of `OCTET_LENGTH` returns BIGINT. Offsets accept INTEGER or BIGINT. The
+multipart limit is 5 GiB (5,368,709,120 bytes).
+
+BLOB columns require the PollyTree engine and cannot serve as
+primary or index keys. Literal defaults, CHECK expressions over BLOB content
+and ALTER COLUMN TYPE conversions involving BLOB are unsupported.
+
 ## Markdown and search
 
 For character projections, `markdown_selector(body, 'heading_text:2')`

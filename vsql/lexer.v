@@ -269,6 +269,13 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 			}
 		}
 
+		// Binary string literals contain pairs of hexadecimal digits.
+		if i + 1 < cs.len && cs[i] in [`x`, `X`] && cs[i + 1] == `'` {
+			digits, next := read_delimited_sql(cs, i + 1, `'`)!
+			i = next
+			tokens << Token{token_literal_string, YYSymType{ v: blob_from_hex(digits)! }, i}
+			continue
+		}
 		// Strings and delimited identifiers use doubled delimiters to escape.
 		if i + 1 < cs.len && cs[i] in [`e`, `E`] && cs[i + 1] == `'` {
 			word, next := read_sql_escape_string(cs, i + 1)!

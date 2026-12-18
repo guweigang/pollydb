@@ -433,6 +433,9 @@ fn decode_parameter(portal: &Portal<Arc<Prepared>>, index: usize, ty: &Type) -> 
             .parameter::<PgTemporal>(index, ty)?
             .map(|value| value.sql_text()),
         Type::BOOL => parse!(bool),
+        Type::BYTEA => portal
+            .parameter::<Vec<u8>>(index, ty)?
+            .map(|bytes| format!(r"\x{}", hex::encode(bytes))),
         Type::INT2 => parse!(i16),
         Type::INT4 => parse!(i32),
         Type::OID => parse!(u32),
@@ -469,6 +472,12 @@ fn encode_cell(encoder: &mut DataRowEncoder, field: &FieldInfo, cell: Cell) -> P
         };
     }
     match field.datatype() {
+        &Type::BYTEA => {
+            let digits = value.strip_prefix(r"\x").ok_or_else(|| {
+                error("ERROR", "22P02", "invalid BLOB result")
+            })?;
+            encoder.encode_field(&hex::decode(digits).map_err(api_error)?)
+        }
         &Type::BOOL => encoder.encode_field(&value.eq_ignore_ascii_case("true")),
         &Type::CHAR if field.format() == FieldFormat::Binary => match value.as_bytes() {
             [byte] => encoder.encode_field(&(*byte as i8)),

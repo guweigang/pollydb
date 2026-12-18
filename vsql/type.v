@@ -41,6 +41,7 @@ pub enum SQLType {
 	is_timestamp_with_time_zone    // TIMESTAMP WITH TIME ZONE
 	is_decimal                     // DECIMAL
 	is_numeric                     // NUMERIC
+	is_blob
 }
 
 // The SQL representation, such as ``TIME WITHOUT TIME ZONE``.
@@ -53,6 +54,7 @@ fn (t SQLType) str() string {
 		.is_integer { 'INTEGER' }
 		.is_real { 'REAL' }
 		.is_smallint { 'SMALLINT' }
+		.is_blob { 'BLOB' }
 		.is_varchar { 'CHARACTER VARYING' }
 		.is_date { 'DATE' }
 		.is_time_without_time_zone { 'TIME WITHOUT TIME ZONE' }
@@ -101,6 +103,7 @@ fn (t SQLType) is_datetime() bool {
 // required,
 fn (t SQLType) supertype() (i16, i16) {
 	return match t {
+		.is_blob { 6, 0 }
 		// Booleans are on their own.
 		.is_boolean {
 			0, 0
@@ -181,6 +184,7 @@ fn new_type(name string, size int, scale i16) Type {
 	name_without_size := name.split('(')[0]
 
 	return match name_without_size {
+		'BLOB' { Type{typ: .is_blob} }
 		'OID' { pg_oid_type }
 		'TEXT' { pg_text_type }
 		'BIGINT' {
@@ -241,6 +245,7 @@ fn (t Type) str() string {
 		return 'OID'
 	}
 	mut s := match t.typ {
+		.is_blob { 'BLOB' }
 		.is_bigint {
 			'BIGINT'
 		}
@@ -310,7 +315,7 @@ pub fn (t Type) uses_int() bool {
 		.is_boolean, .is_bigint, .is_smallint, .is_integer {
 			true
 		}
-		.is_varchar, .is_character, .is_double_precision, .is_real, .is_date,
+		.is_blob, .is_varchar, .is_character, .is_double_precision, .is_real, .is_date,
 		.is_time_with_time_zone, .is_time_without_time_zone, .is_timestamp_with_time_zone,
 		.is_timestamp_without_time_zone, .is_numeric, .is_decimal {
 			false
@@ -324,7 +329,7 @@ fn (t Type) uses_f64() bool {
 		.is_time_without_time_zone, .is_timestamp_with_time_zone, .is_timestamp_without_time_zone {
 			true
 		}
-		.is_boolean, .is_varchar, .is_character, .is_bigint, .is_smallint, .is_integer,
+		.is_boolean, .is_blob, .is_varchar, .is_character, .is_bigint, .is_smallint, .is_integer,
 		.is_numeric, .is_decimal {
 			false
 		}
@@ -338,7 +343,7 @@ pub fn (t Type) uses_string() bool {
 		.is_timestamp_with_time_zone, .is_timestamp_without_time_zone, .is_numeric, .is_decimal {
 			false
 		}
-		.is_varchar, .is_character {
+		.is_blob, .is_varchar, .is_character {
 			true
 		}
 	}
@@ -347,7 +352,7 @@ pub fn (t Type) uses_string() bool {
 fn (t Type) uses_time() bool {
 	return match t.typ {
 		.is_boolean, .is_double_precision, .is_bigint, .is_real, .is_smallint, .is_integer,
-		.is_varchar, .is_character, .is_numeric, .is_decimal {
+		.is_blob, .is_varchar, .is_character, .is_numeric, .is_decimal {
 			false
 		}
 		.is_date, .is_time_with_time_zone, .is_time_without_time_zone,
@@ -374,6 +379,7 @@ fn (t Type) number() u8 {
 		.is_timestamp_without_time_zone { 12 }
 		.is_decimal { 13 }
 		.is_numeric { 14 }
+		.is_blob { 15 }
 	}
 }
 
@@ -394,6 +400,7 @@ fn type_from_number(number u8, size int, scale i16) Type {
 		12 { 'TIMESTAMP(${size}) WITHOUT TIME ZONE' }
 		13 { numeric_type_str('DECIMAL', size, scale) }
 		14 { numeric_type_str('NUMERIC', size, scale) }
+		15 { 'BLOB' }
 		else { panic(number) }
 	}, size, scale)
 }

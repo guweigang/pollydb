@@ -18,8 +18,25 @@ fn open_sql_backend(mut backend PollyBackend) !&vsql.Connection {
 			backend.stage_branch_change(change)!
 		})
 	}
+	if backend.local == none && backend.s3_repository == none {
+		connection.register_function('POLLY_BLOB_UPLOAD(VARCHAR) BLOB', fn [backend] (args []vsql.Value) !vsql.Value {
+			if args[0].is_null {
+				return vsql.new_null_value(.is_blob)
+			}
+			store := backend.db.blob_store()
+			ref := store.bind_upload(backend.branch, args[0].string_value()) or {
+				return error_with_code('invalid or expired BLOB upload', vsql.sqlstate_to_int('22023'))
+			}
+			return stored_blob(store, ref)
+		})!
+	}
+	connection.register_function('POLLY_BLOB_SHA256(BLOB) VARCHAR', sql_blob_sha256)!
+	connection.register_function('POLLY_BLOB_HEX(BLOB, INTEGER, INTEGER) VARCHAR', sql_blob_hex)!
+	connection.register_function('POLLY_BLOB_HEX(BLOB, BIGINT, INTEGER) VARCHAR', sql_blob_hex)!
 	connection.register_function('MARKDOWN_SELECTOR(VARCHAR, VARCHAR) VARCHAR', sql_markdown_selector)!
 	connection.register_function('MARKDOWN_METRIC(VARCHAR, VARCHAR) BIGINT', sql_markdown_metric)!
+	connection.register_function('MARKDOWN_VALUES(VARCHAR, VARCHAR) VARCHAR', sql_markdown_values)!
+	connection.register_function('POLLY_JSON_NODE(VARCHAR, VARCHAR) VARCHAR', sql_json_node)!
 	return connection
 }
 

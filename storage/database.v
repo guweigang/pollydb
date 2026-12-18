@@ -798,6 +798,7 @@ fn format_merge_conflict_row(database &PersistentDatabase, codec TypedRowCodec, 
 			continue
 		}
 		rendered := match value {
+			BlobRef { 'blob:${value.digest} (${value.size} bytes)' }
 			MarkdownRef {
 				base_value := if base_row.has(column.name) {
 					base_row.get(column.name) or { ColumnValue(NullValue{}) }
@@ -1770,6 +1771,7 @@ fn column_type_to_u8(typ ColumnType) u8 {
 		.markdown_ { 8 }
 		.f32_ { 9 }
 		.f64_ { 10 }
+		.blob_ { 11 }
 	}
 }
 
@@ -1800,6 +1802,7 @@ fn column_type_from_u8(value u8) !ColumnType {
 		8 { .markdown_ }
 		9 { .f32_ }
 		10 { .f64_ }
+		11 { .blob_ }
 		else { error('invalid column type tag: ${value}') }
 	}
 }

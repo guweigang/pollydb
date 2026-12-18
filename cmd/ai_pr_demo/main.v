@@ -235,6 +235,7 @@ fn render_value(value storage.ColumnValue) string {
 		f64 { value.str() }
 		bool { if value { 'true' } else { 'false' } }
 		storage.NullValue { '' }
+		storage.BlobRef { 'blob:${value.digest}' }
 		storage.MarkdownRef { 'markdown:${value.doc_root_id}' }
 		[]u8 { 'hex:${value.hex()}' }
 	}

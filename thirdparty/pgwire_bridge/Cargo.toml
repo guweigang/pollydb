@@ -14,6 +14,7 @@ ring = "0.17"
 subtle = "2"
 tar = "0.4"
 bytes = "1"
+hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 postgres-types = "0.2"

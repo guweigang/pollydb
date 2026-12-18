@@ -1394,6 +1394,7 @@ fn sidecar_decode_index_query_value(raw string, column ColumnDef) !ColumnValue {
 		.bytes_ {
 			ColumnValue(raw.bytes())
 		}
+		.blob_ { return error('BLOB index lookup is unsupported') }
 		.markdown_ {
 			return error('markdown ref values are not supported for sidecar index lookup')
 		}
@@ -1402,6 +1403,7 @@ fn sidecar_decode_index_query_value(raw string, column ColumnDef) !ColumnValue {
 
 fn sidecar_render_column_value(value ColumnValue) string {
 	return match value {
+		BlobRef { 'blob:${value.digest}' }
 		MarkdownRef {
 			'markdown:${value.doc_root_id}'
 		}
@@ -1435,6 +1437,7 @@ fn sidecar_column_type_name(typ ColumnType) string {
 		.f32_ { 'f32' }
 		.f64_ { 'f64' }
 		.string_ { 'string' }
+		.blob_ { 'blob' }
 		.bytes_ { 'bytes' }
 		.enum_ { 'enum' }
 		.json_ { 'json' }

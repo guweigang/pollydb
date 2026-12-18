@@ -4,7 +4,8 @@ data_type:
   predefined_type { $$.v = $1.v as Type }
 
 predefined_type:
-  character_string_type { $$.v = $1.v as Type }
+  BLOB { $$.v = Type{typ: .is_blob} }
+| character_string_type { $$.v = $1.v as Type }
 | numeric_type { $$.v = $1.v as Type }
 | boolean_type { $$.v = $1.v as Type }
 | datetime_type { $$.v = $1.v as Type }

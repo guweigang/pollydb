@@ -19,6 +19,7 @@ pub enum ColumnType {
 	markdown_
 	f32_
 	f64_
+	blob_
 }
 
 pub enum ColumnAggregate {
@@ -47,7 +48,7 @@ pub fn (ref MarkdownRef) is_zero() bool {
 	return ref.doc_root_id.len == 0 && ref.source_hash.len == 0 && ref.source_len == 0
 }
 
-pub type ColumnValue = MarkdownRef | NullValue | bool | f64 | i64 | string | []u8
+pub type ColumnValue = BlobRef | MarkdownRef | NullValue | bool | f64 | i64 | string | []u8
 
 pub struct JsonPathUpdate {
 pub:
@@ -895,6 +896,9 @@ pub fn TypedTableSpec.new(table TableDef, indexes []SchemaIndexDef) !TypedTableS
 	for index in indexes {
 		if !table.has_column(index.column) {
 			return error('typed table spec index column not in table: ${index.column}')
+		}
+		if table.column(index.column)!.typ == .blob_ {
+			return sql_constraint_error('0A000', 'BLOB columns cannot be indexed')
 		}
 		if index.is_composite() {
 			validate_sql_composite_index(table, index)!
@@ -3754,7 +3758,7 @@ fn apply_split_index_mutation_batch(base_tree Tree, table_name string, codec Typ
 fn is_fixed_width_column(column ColumnDef) bool {
 	return match column.typ {
 		.bool_, .i64_, .f32_, .f64_ { true }
-		.string_, .bytes_, .enum_, .json_, .datetime_, .markdown_ { false }
+		.string_, .bytes_, .enum_, .json_, .datetime_, .markdown_, .blob_ { false }
 	}
 }
 
@@ -4680,6 +4684,9 @@ fn estimated_encoded_value_len(value ColumnValue, typ ColumnType) int {
 				else { 0 }
 			}
 		}
+		.blob_ {
+			blob_ref_size
+		}
 		.markdown_ {
 			match value {
 				MarkdownRef { 18 + value.doc_root_id.len + value.source_hash.len }
@@ -4719,6 +4726,12 @@ fn write_encoded_value(mut out ByteWriter, value ColumnValue, typ ColumnType) ! 
 		.bytes_ {
 			if value is []u8 {
 				out.write_bytes(value)
+				return
+			}
+		}
+		.blob_ {
+			if value is BlobRef {
+				out.write_bytes(value.encode()!)
 				return
 			}
 		}
@@ -4954,6 +4967,12 @@ fn validate_column_value_type(column ColumnDef, value ColumnValue) ! {
 			}
 			time.parse_rfc3339(value as string)!
 		}
+		.blob_ {
+			if value !is BlobRef {
+				return error('column ${column.name} expects a BlobRef')
+			}
+			value.validate()!
+		}
 		.markdown_ {
 			if value !is MarkdownRef {
 				return error('column ${column.name} expects MarkdownRef')
@@ -5039,6 +5058,11 @@ pub fn TypedValueEncoder.encode_value(value ColumnValue, typ ColumnType) ![]u8 {
 				return value.clone()
 			}
 		}
+		.blob_ {
+			if value is BlobRef {
+				return value.encode()!
+			}
+		}
 		.markdown_ {
 			if value is MarkdownRef {
 				return value.encode()
@@ -5092,6 +5116,9 @@ pub fn TypedValueEncoder.decode_value(data []u8, typ ColumnType) !ColumnValue {
 		}
 		.bytes_ {
 			return ColumnValue(data.clone())
+		}
+		.blob_ {
+			return ColumnValue(decode_blob_ref(data)!)
 		}
 		.markdown_ {
 			return ColumnValue(decode_markdown_ref(data)!)
@@ -5159,6 +5186,9 @@ fn encode_index_value_without_validation(value ColumnValue, column ColumnDef) ![
 				return out
 			}
 		}
+		.blob_ {
+			return error('BLOB columns cannot be indexed')
+		}
 		.markdown_ {
 			if value is MarkdownRef {
 				encoded := value.encode()
@@ -5219,6 +5249,7 @@ pub fn TypedValueEncoder.encode_index_prefix(value ColumnValue, column ColumnDef
 
 fn clone_column_value(value ColumnValue) ColumnValue {
 	return match value {
+		BlobRef { value }
 		MarkdownRef { value }
 		NullValue { NullValue{} }
 		bool { value }
@@ -5231,6 +5262,7 @@ fn clone_column_value(value ColumnValue) ColumnValue {
 
 fn column_values_equal(left ColumnValue, right ColumnValue) bool {
 	return match left {
+		BlobRef { right is BlobRef && left == right }
 		MarkdownRef { right is MarkdownRef && left == right }
 		NullValue { right is NullValue }
 		bool { right is bool && left == right }

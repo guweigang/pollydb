@@ -63,7 +63,13 @@ struct SnapshotTableReference {
 }
 
 fn new_snapshot_table_operation(reference SnapshotTableReference, alias Correlation, params map[string]Value, mut conn Connection) !TableFunctionOperation {
-	table := conn.resolve_schema_identifier(reference.table)!
+	resolved := conn.resolve_schema_identifier(reference.table)!
+	// Match ordinary SELECT for pre-existing quoted lowercase table names.
+	table := if conn.pg_identifiers && resolved.catalog_name == conn.current_catalog {
+		conn.pg_catalog_relation_name(conn.catalog(), resolved)!
+	} else {
+		resolved
+	}
 	mut compiler := Compiler{ conn: conn, params: params }
 	commit := reference.commit.compile(mut compiler)!.run(mut conn, Row{}, params)!
 	if commit.is_null || !commit.typ.uses_string() {

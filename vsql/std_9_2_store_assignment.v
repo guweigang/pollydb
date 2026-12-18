@@ -72,6 +72,11 @@ fn cast(mut conn Connection, msg string, v Value, t Type) !Value {
 
 	// - 3.b. Otherwise, Case:
 	match t.typ {
+		.is_blob {
+			if v.typ.typ == .is_blob { return v }
+			if !v.typ.uses_string() { return error_with_code('expected hexadecimal BLOB', sqlstate_to_int('42804')) }
+			return parse_blob_value(v.string_value())
+		}
 		.is_character {
 			// - 3.b.i. If the declared type of T is fixed-length character string
 			// with length in characters L and the length in characters of V is equal

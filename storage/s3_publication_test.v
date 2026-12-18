@@ -192,3 +192,44 @@ fn test_s3_v1_repository_mounts_and_upgrades_on_checkout_publication() ! {
 	defer { recovered.close() or {} }
 	assert recovered.head()!.commit_cid == update.snapshot.commit.cid
 }
+
+fn test_s3_sync_preserves_historical_native_blobs_without_s3_keys() ! {
+	temp := os.join_path(os.vtmp_dir(), 'polly-sync-blob-${rand.uuid_v4()}')
+	defer { os.rmdir_all(temp) or {} }
+	root := os.join_path(temp, 'repo')
+	mut db := PersistentDatabase.init(root, 'main')!
+	db.register_table(TypedTableSpec.new(TableDef.new('assets', [
+		ColumnDef.new('id', .i64_, false)!,
+		ColumnDef.new('content', .blob_, true)!,
+	], ['id'])!, [])!)!
+	db.close()!
+	mut target := TestS3PublicationStore{}
+	id := import_s3_repository(mut target, 'assets', root)!
+	mut writer := PersistentDatabase.open(root, 'main')!
+	session := writer.open_session('main')!
+	mut row := TypedRowData.new()
+	row.set('id', i64(1))
+	mut refs := []BlobRef{}
+	for data in ['first'.bytes(), 'next'.bytes()] {
+		ref := writer.blob_store().put(data)!
+		refs << ref
+		row.set('content', ref)
+		session.put_row(mut writer, 'assets', '1'.bytes(), row, ChunkConfig.default(), CommitMeta{})!
+	}
+	writer.close()!
+	mut source := TestS3PublicationStore{}
+	import_s3_repository(mut source, 'assets', root)!
+	result := sync_s3_branch(mut source, mut target, S3BranchSyncOptions{
+		source_database: 'assets'
+		target_database: 'assets'
+		source_branch: 'main'
+		target_branch: 'main'
+		allow_create_target: true
+	})!
+	assert result.status == 'applied'
+	mut remote := S3MountedRepository.new(id, os.join_path(temp, 'cache'), target)!
+	_, checkout := remote.refresh(none)!
+	store := BlobStore.new(checkout)
+	assert store.get(refs[0])! == 'first'.bytes()
+	assert store.get(refs[1])! == 'next'.bytes()
+}
