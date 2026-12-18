@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PollyDB 批量改价审核</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header class="top"><div class="wrap top-inner">
+    <div class="brand"><img src="./logo.png" alt="" width="28" height="28"> PollyDB <span>价格管理</span></div>
+    <button type="button" id="reset" class="secondary" disabled>重置演示</button>
+  </div></header>
+
+  <main class="wrap">
+    <header class="page-heading">
+      <div class="kicker">发布审核 <span aria-hidden="true">/</span> 中国区直营价表</div>
+      <h1>周末大促 · 批量改价</h1>
+      <p id="story">运营提交了大促价表。审核期间，采购因成本上涨更新了线上价。</p>
+    </header>
+    <p id="status" class="notice" role="status">正在读取 PollyDB 审核结果…</p>
+
+    <div id="review" hidden>
+      <div class="workspace">
+        <section aria-labelledby="queue-heading">
+          <div class="section-heading">
+            <div><h2 id="queue-heading">需要你决定的报价</h2><p id="queue-caption"></p></div>
+            <span class="tag" id="remaining"></span>
+          </div>
+          <div id="rows" class="rows"></div>
+        </section>
+        <aside aria-labelledby="impact-heading">
+          <h2 id="impact-heading">保留的线上调价</h2>
+          <p class="risk" id="risk"></p>
+          <div class="kept-head"><span>SKU</span><span>保持这个线上价</span></div>
+          <ul id="preserved"></ul>
+          <dl class="impact" id="metrics"></dl>
+          <details id="versions-detail"><summary>查看 PollyDB 版本</summary><dl id="versions" class="versions"></dl></details>
+        </aside>
+        <footer class="action-bar">
+          <p id="progress" aria-live="polite"></p>
+          <button id="publish" class="primary" type="button" disabled>发布大促价</button>
+        </footer>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
