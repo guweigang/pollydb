@@ -64,97 +64,10 @@ fn (o &OrderOperation) columns() Columns {
 }
 
 fn (mut o OrderOperation) execute(rows []Row) ![]Row {
-	// TODO(elliotchance): I know this is a horribly inefficient way to handle
-	//  sorting. I did it this way because at the time V didn't allow closures
-	//  on M1 macs (which would be required to pass in a sort function).
-	//  Definitely improve this in the future, especially since sorting of the
-	//  top N rows can usually be done much more efficiently than sorting the
-	//  whole set.
-
-	// This sorting implementation uses a linked list which is very simple but
-	// very expensive at O(n^2).
-
-	mut head := &RowLink(unsafe { nil })
-	for row in rows {
-		// First item is assigned to head.
-		if unsafe { head == 0 } {
-			head = &RowLink{
-				row: row
-			}
-			continue
-		}
-
-		// If the item is less than the head we unshift it. This cannot be
-		// easily done in the next step without us needing to keep the previous
-		// pointer as well.
-		head_cmp := row_cmp(mut o.conn, o.params, row, head.row, o.order, o.tables)!
-		if head_cmp < 0 {
-			head = &RowLink{
-				row:  row
-				next: head
-			}
-			continue
-		}
-
-		// Find the place to insert.
-		mut cursor := head
-		mut inserted := false
-		for unsafe { cursor.next != 0 } {
-			cmp := row_cmp(mut o.conn, o.params, row, cursor.next.row, o.order, o.tables)!
-			if cmp < 0 {
-				cursor.next = &RowLink{
-					row:  row
-					next: cursor.next
-				}
-				inserted = true
-				break
-			}
-			cursor = cursor.next
-		}
-
-		// Or, add it to the tail.
-		if !inserted {
-			cursor.next = &RowLink{
-				row: row
-			}
-		}
-	}
-
-	if unsafe { head == 0 } {
-		return []Row{}
-	}
-
-	return head.rows()
+	return o.sorted(rows, none, 0, max_i64)
 }
 
-@[heap]
-struct RowLink {
-	row Row
-mut:
-	next &RowLink = unsafe { 0 }
-}
-
-fn (l &RowLink) rows() []Row {
-	mut rows := []Row{}
-	mut cursor := unsafe { l }
-
-	for unsafe { cursor.next != 0 } {
-		rows << cursor.row
-		cursor = cursor.next
-	}
-
-	rows << cursor.row
-
-	return rows
-}
-
-fn row_cmp(mut conn Connection, params map[string]Value, r1 Row, r2 Row, specs []SortSpecification, tables map[string]Table) !int {
-	mut c := Compiler{
-		conn:   conn
-		params: params
-		tables: tables
-	}
-
+fn compare_order_keys(a OrderedRow, b OrderedRow, specs []SortSpecification) !int {
 	// ISO/IEC 9075-2:2016(E), 10.10, <sort specification list>:
 	//
 	// General Rules
@@ -228,10 +141,9 @@ fn row_cmp(mut conn Connection, params map[string]Value, r1 Row, r2 Row, specs [
 	//    i) Two rows that are not distinct with respect to the
 	//       <sort specification>s are said to be peers of each other. The
 	//       relative ordering of peers is implementation-dependent.
-	for spec in specs {
-		key := spec.key_expr().compile(mut c)!
-		left := key.run(mut conn, r1, params)!
-		right := key.run(mut conn, r2, params)!
+	for i, spec in specs {
+		left := a.keys[i]
+		right := b.keys[i]
 
 		if left.is_null && right.is_null {
 			continue
@@ -259,7 +171,8 @@ fn row_cmp(mut conn Connection, params map[string]Value, r1 Row, r2 Row, specs [
 		return if spec.is_asc { 1 } else { -1 }
 	}
 
-	return 0
+	// Retain input order for peers even at the cutoff.
+	return if a.position < b.position { -1 } else if a.position > b.position { 1 } else { 0 }
 }
 
 // A LimitOperation stops after a specified number of rows have been received.

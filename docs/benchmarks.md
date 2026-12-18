@@ -681,3 +681,29 @@ the large difference between the two baseline times. The ordered cursor
 can stream in either direction and stops when SQL has enough matches.
 Mixed directions on varying keys and incompatible NULL placement still
 require sorting.
+
+### SQL Top-N without a matching index
+
+Build `v -o /tmp/top-n scripts/top_n_bench.v` and run `/tmp/top-n`. Copy
+the driver into baseline `7535448` for comparison. Each process inserts
+128 rows with a unique score given by `(id * 37) % 128`. No secondary
+index is present. The driver verifies all returned IDs in order against
+an independent permutation. Each cell gives the median P50 / P95 in
+microseconds over three alternating runs per version on macOS arm64
+using the default V build. Each run times SQL execution and consumption
+of the results for 21 samples after three warm-ups per query.
+
+| Sort and window | `7535448` | Heap |
+|---|---:|---:|
+| Score ascending, first 8 | 46,218 / 50,660 | 2,619 / 3,122 |
+| Score descending, skip 16 and take 8 | 44,494 / 57,763 | 2,718 / 3,711 |
+| Score ascending, all rows | 44,283 / 63,194 | 3,618 / 4,474 |
+| ID descending, first 8 | 32,257 / 55,190 | 2,810 / 4,053 |
+
+The executor compiles sort expressions once and evaluates each key once
+per candidate. A max-heap retains at most OFFSET + FETCH rows for a
+bounded query. The direct backend path feeds filtered rows to the heap
+without first collecting all matches. Each query still inspects every
+candidate. Unbounded sorting retains all rows. The regression test checks
+retained row counts and stable peer order across twelve window sizes.
+These timings do not measure peak process memory.

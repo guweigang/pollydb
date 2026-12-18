@@ -37,3 +37,30 @@ fn test_simple_fetch_bounds_scan_before_projection() ! {
 		assert scan.scan_limit == expected, input
 	}
 }
+
+fn test_top_n_heap_matches_stable_reference_for_all_window_sizes() ! {
+	mut conn := open_memory()!
+	stmt := conn.prepare('SELECT 1 ORDER BY 1 ASC')!.stmt as QueryExpression
+	mut reference := []int{}
+	for rank in 0 .. 11 {
+		for id in 0 .. 193 {
+			if (id * 17) % 11 == rank {
+				reference << id
+			}
+		}
+	}
+	for keep in [0, 1, 2, 3, 8, 17, 18, 63, 64, 192, 193, 194] {
+		mut heap := OrderHeap{ specs: stmt.order, keep: keep }
+		for id in 0 .. 193 {
+			row := new_row({'ID': new_integer_value(id)})
+			heap.offer(OrderedRow{row, [new_integer_value((id * 17) % 11)], i64(id)})!
+			assert heap.items.len <= keep
+		}
+		mut ids := []int{}
+		for row in heap.finish(keep / 3)! {
+			ids << row.get_int('ID')!
+		}
+		end := if keep > reference.len { reference.len } else { keep }
+		assert ids == reference[keep / 3..end], keep.str()
+	}
+}

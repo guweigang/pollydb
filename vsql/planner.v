@@ -523,18 +523,35 @@ fn (mut o Plan) execute(_ []Row) ![]Row {
 	if source := o.backend_source() {
 		mut pipeline := o.compile_backend_scan(source)!
 		consumed = pipeline.consumed
-		for {
-			row, found := pipeline.next()!
-			if !found {
-				break
+		mut ordered := false
+		if consumed < o.operations.len {
+			mut operation := o.operations[consumed]
+			if mut operation is OrderOperation {
+				offset, keep, next := o.order_window(consumed)!
+				rows = operation.sorted([], pipeline, offset, keep)!
+				consumed = next
+				ordered = true
 			}
-			rows << row
+		}
+		if !ordered {
+			for {
+				row, found := pipeline.next()!
+				if !found { break }
+				rows << row
+			}
 		}
 	}
 
-	for i in consumed .. o.operations.len {
-		mut operation := o.operations[i]
-		rows = operation.execute(rows)!
+	for consumed < o.operations.len {
+		mut operation := o.operations[consumed]
+		if mut operation is OrderOperation {
+			offset, keep, next := o.order_window(consumed)!
+			rows = operation.sorted(rows, none, offset, keep)!
+			consumed = next
+		} else {
+			rows = operation.execute(rows)!
+			consumed++
+		}
 	}
 
 	return rows

@@ -187,3 +187,49 @@ fn test_sql_equality_scan_waits_for_branch_index_backfill() ! {
 	assert !db.open_session('main')!.equality_index_ready(mut db, spec, index)!
 	db.close()!
 }
+
+fn test_unindexed_top_n_preserves_peers_filters_and_dynamic_limits() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-top-n-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut sql := create_database(root, CreateOptions{})!
+	defer {
+		sql.close()
+	}
+	sql.query_script('
+		CREATE TABLE scores (id BIGINT PRIMARY KEY, score BIGINT);
+		INSERT INTO scores VALUES (1,20),(2,NULL),(3,10),(4,20),(5,30),(6,20),(7,NULL),(8,40);
+	')!
+	base := 'SELECT id,score+1 AS points FROM scores WHERE id<8 ORDER BY '
+	for clause, expected in {
+		'points DESC NULLS LAST OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY': [1,4]
+		'points ASC NULLS FIRST, id DESC FETCH FIRST 4 ROWS ONLY': [7,2,3,6]
+		'points DESC NULLS FIRST OFFSET 2 ROWS': [5,1,4,6,3]
+		'id FETCH FIRST 0 ROWS ONLY': []int{}
+		'id OFFSET 10 ROWS FETCH FIRST 2 ROWS ONLY': []int{}
+		'id DESC FETCH FIRST 9223372036854775807 ROWS ONLY': [7,6,5,4,3,2,1]
+		'id OFFSET 9223372036854775807 ROWS FETCH FIRST 2 ROWS ONLY': []int{}
+	} {
+		mut rows := sql.query(base + clause)!
+		mut ids := []int{}
+		for row in rows {
+			ids << row.get_int('ID')!
+		}
+		assert ids == expected, clause
+	}
+	mut prepared := sql.prepare(base + 'score DESC NULLS LAST, id DESC OFFSET :skip_count ROWS FETCH FIRST :take_count ROWS ONLY')!
+	for skip, expected in [[5,6], [6,4], [4,1], [1,3], [3,7], [7,2], [2], []int{}] {
+		mut cursor := prepared.query_cursor({
+			'skip_count': vsql.new_integer_value(skip)
+			'take_count': vsql.new_integer_value(2)
+		})!
+		mut ids := []int{}
+		for {
+			row, found := cursor.next()!
+			if !found { break }
+			ids << row.get_int('ID')!
+		}
+		assert ids == expected
+	}
+}
