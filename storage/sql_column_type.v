@@ -109,7 +109,7 @@ pub fn (mut session TransactionSession) stage_sql_set_type(database PersistentDa
 	old := spec.table.column(column.name)!
 	session.validate_view_table_drop(name)!
 	guard_sql_column_change(database, spec, old, true)!
-	if old.typ in [.markdown_, .enum_] || old.default_current_timestamp || old.auto_update_current_timestamp {
+	if column.typ == .blob_ || old.typ in [.blob_, .markdown_, .enum_] || old.default_current_timestamp || old.auto_update_current_timestamp {
 		return sql_constraint_error('0A000', 'column ${old.name} has a native storage or timestamp policy')
 	}
 	for index in spec.indexes {
@@ -154,6 +154,9 @@ pub fn (mut session TransactionSession) stage_sql_set_type(database PersistentDa
 		program := change.compile_expression()!
 		references := program.column_names()
 		bound := inputs.filter(it.alias in references)
+		if bound.any(it.column.typ == .blob_) {
+			return sql_constraint_error('0A000', 'USING cannot read BLOB content')
+		}
 		if bound.any(it.column.typ == .markdown_) {
 			return sql_constraint_error('0A000', 'USING cannot read Markdown content')
 		}

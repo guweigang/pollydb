@@ -14,6 +14,7 @@ pub enum ColumnType {
 	markdown_
 	f32_
 	f64_
+	blob_
 }
 
 pub enum ColumnAggregate {
@@ -38,6 +39,7 @@ fn query_column_type(typ storage.ColumnType) ColumnType {
 		.enum_ { .enum_ }
 		.json_ { .json_ }
 		.datetime_ { .datetime_ }
+		.blob_ { .blob_ }
 		.markdown_ { .markdown_ }
 	}
 }
@@ -53,6 +55,7 @@ fn storage_column_type(typ ColumnType) storage.ColumnType {
 		.enum_ { .enum_ }
 		.json_ { .json_ }
 		.datetime_ { .datetime_ }
+		.blob_ { .blob_ }
 		.markdown_ { .markdown_ }
 	}
 }
@@ -228,7 +231,7 @@ pub struct QueryValue {
 	value QueryScalarValue
 }
 
-type QueryScalarValue = MarkdownRef | NullValue | []u8 | bool | f64 | i64 | string
+type QueryScalarValue = storage.BlobRef | MarkdownRef | NullValue | []u8 | bool | f64 | i64 | string
 
 fn query_value_from_storage(value storage.ColumnValue) QueryValue {
 	return QueryValue{
@@ -332,6 +335,7 @@ pub fn (value QueryValue) as_markdown_ref() !MarkdownRef {
 pub fn (value QueryValue) display_string() string {
 	stored := value.storage_value()
 	return match stored {
+		storage.BlobRef { 'blob:${stored.digest}' }
 		storage.MarkdownRef {
 			'md:${stored.doc_root_id}'
 		}
@@ -410,6 +414,7 @@ fn query_scalar_values_equal(left QueryScalarValue, right QueryScalarValue) bool
 				else { false }
 			}
 		}
+		storage.BlobRef { right is storage.BlobRef && left == right }
 		MarkdownRef {
 			match right {
 				MarkdownRef { left.doc_root_id == right.doc_root_id }
@@ -514,6 +519,7 @@ fn compare_query_scalar_values(left QueryScalarValue, right QueryScalarValue) in
 				else { 0 }
 			}
 		}
+		storage.BlobRef { if right is storage.BlobRef { compare_key_bytes_query_values(left.digest.bytes(), right.digest.bytes()) } else { 0 } }
 		MarkdownRef {
 			match right {
 				MarkdownRef {
@@ -562,6 +568,7 @@ fn query_scalar_values_use_same_kind(left QueryScalarValue, right QueryScalarVal
 		f64 { right is f64 }
 		string { right is string }
 		[]u8 { right is []u8 }
+		storage.BlobRef { right is storage.BlobRef }
 		MarkdownRef { right is MarkdownRef }
 		NullValue { right is NullValue }
 	}
@@ -569,6 +576,7 @@ fn query_scalar_values_use_same_kind(left QueryScalarValue, right QueryScalarVal
 
 fn query_scalar_value_type(value QueryScalarValue) !ColumnType {
 	return match value {
+		storage.BlobRef { .blob_ }
 		MarkdownRef { .markdown_ }
 		NullValue { return error('query filters do not support null values') }
 		bool { .bool_ }
@@ -1683,6 +1691,7 @@ pub:
 
 fn query_scalar_value_from_storage(value storage.ColumnValue) QueryScalarValue {
 	return match value {
+		storage.BlobRef { value }
 		storage.MarkdownRef { query_markdown_ref_from_storage(value) }
 		storage.NullValue { NullValue{} }
 		bool { value }
@@ -1695,6 +1704,7 @@ fn query_scalar_value_from_storage(value storage.ColumnValue) QueryScalarValue {
 
 fn storage_value_from_query_scalar(value QueryScalarValue) storage.ColumnValue {
 	return match value {
+		storage.BlobRef { storage.ColumnValue(value) }
 		MarkdownRef { storage.ColumnValue(storage_markdown_ref_query(value)) }
 		NullValue { storage.ColumnValue(storage.NullValue{}) }
 		bool { storage.ColumnValue(value) }
@@ -1707,6 +1717,7 @@ fn storage_value_from_query_scalar(value QueryScalarValue) storage.ColumnValue {
 
 fn clone_query_scalar_value(value QueryScalarValue) QueryScalarValue {
 	return match value {
+		storage.BlobRef { QueryScalarValue(value) }
 		MarkdownRef {
 			QueryScalarValue(MarkdownRef{
 				version:     value.version

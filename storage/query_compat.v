@@ -839,6 +839,7 @@ fn decode_query_cursor_value(raw string, filter QueryFilter) !ColumnValue {
 		.string_, .enum_, .json_, .datetime_ {
 			ColumnValue(raw)
 		}
+		.blob_ { return error('BLOB cursor values are unsupported') }
 		.markdown_ {
 			return error('markdown cursor values are not supported')
 		}
@@ -847,6 +848,7 @@ fn decode_query_cursor_value(raw string, filter QueryFilter) !ColumnValue {
 
 fn query_cursor_render_value(value ColumnValue) string {
 	return match value {
+		BlobRef { 'blob:${value.digest}' }
 		MarkdownRef {
 			'markdown:${value.doc_root_id}'
 		}
@@ -2739,6 +2741,7 @@ fn query_values_use_same_kind(left ColumnValue, right ColumnValue) bool {
 				return true
 			}
 		}
+		BlobRef { return right is BlobRef }
 		MarkdownRef {
 			if right is MarkdownRef {
 				return true
@@ -2922,6 +2925,7 @@ fn query_filters_equal(left QueryFilter, right QueryFilter) bool {
 
 fn query_value_type(value ColumnValue) !ColumnType {
 	return match value {
+		BlobRef { .blob_ }
 		MarkdownRef { .markdown_ }
 		NullValue { return error('query filters do not support null values') }
 		bool { .bool_ }
@@ -3004,6 +3008,7 @@ fn query_compare_column_values(left ColumnValue, right ColumnValue) int {
 				else { 0 }
 			}
 		}
+		BlobRef { if right is BlobRef { compare_key_bytes(left.digest.bytes(), right.digest.bytes()) } else { 0 } }
 		MarkdownRef {
 			match right {
 				MarkdownRef {

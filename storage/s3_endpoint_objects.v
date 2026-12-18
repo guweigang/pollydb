@@ -2,12 +2,9 @@ module storage
 
 import crypto.md5
 import crypto.sha256
-import io
-import os
 import time
 
 pub const s3_endpoint_table_name = '_polly_s3_objects'
-const s3_endpoint_blob_dir = 'object-blobs'
 
 pub struct S3EndpointObject {
 pub:
@@ -55,7 +52,7 @@ fn s3_endpoint_object(row TypedSchemaRow) !S3EndpointObject {
 	size := row.data.get('size')!
 	modified := row.data.get('modified')!
 	if key is string && blob is string && etag is string && content_type is string
-		&& size is i64 && modified is i64 && s3_endpoint_valid_reference(blob)
+		&& size is i64 && modified is i64 && valid_blob_reference(blob)
 		&& key == row.primary_key.bytestr() && s3_endpoint_valid_etag(etag)
 		&& size >= 0 && !content_type.contains_any('\r\n') {
 		return S3EndpointObject{key, blob, '"' + etag + '"', content_type, size, modified}
@@ -107,110 +104,34 @@ pub fn (mut db PersistentDatabase) s3_endpoint_scan(cid string, start string, li
 	return rows.map(s3_endpoint_object(it)!)
 }
 
-fn s3_endpoint_blob_path(root string, digest string) string {
-	return os.join_path(repository_layout_dir(root), s3_endpoint_blob_dir, digest)
-}
-
-fn s3_endpoint_valid_reference(reference string) bool {
-	return valid_s3_digest(reference) || (reference.starts_with(s3_multipart_prefix)
-		&& valid_s3_digest(reference[s3_multipart_prefix.len..]))
-}
-
 fn s3_endpoint_valid_etag(etag string) bool {
 	parts := etag.split('-')
 	return parts.len in [1, 2] && parts[0].len == 32 && parts[0].bytes().all(it.is_hex_digit())
 		&& (parts.len == 1 || (parts[1].int() in 1 .. 10001 && parts[1].bytes().all(it.is_digit())))
 }
 
-fn read_s3_endpoint_content(root string, digest string, size i64) ![]u8 {
-	if !valid_s3_digest(digest) {
-		return error('invalid object digest')
-	}
-	data := os.read_bytes(s3_endpoint_blob_path(root, digest))!
-	if (size >= 0 && data.len != size) || sha256.sum(data).hex() != digest {
-		return error('object blob failed integrity verification')
-	}
-	return data
-}
-
 pub fn read_s3_endpoint_blob(root string, object S3EndpointObject) ![]u8 {
 	return read_s3_endpoint_range(root, object, 0, object.size)
 }
 
-struct S3EndpointReadChunk {
-	digest string
-	size   i64
-	start  int
-	end    int
-}
-
+// Keep the existing endpoint API while the native store owns range planning.
 pub struct S3EndpointReadPlan {
-	root   string
-	chunks []S3EndpointReadChunk
+	BlobReadPlan
 }
 
 pub fn plan_s3_endpoint_range(root string, object S3EndpointObject, start i64, end i64) !S3EndpointReadPlan {
-	if start < 0 || end < start || end > object.size {
-		return error('invalid object range')
-	}
-	if !object.digest.starts_with(s3_multipart_prefix) {
-		return S3EndpointReadPlan{
-			root:   root
-			chunks: [S3EndpointReadChunk{object.digest, object.size, int(start), int(end)}]
-		}
-	}
-	digest := object.digest[s3_multipart_prefix.len..]
-	manifest := decode_s3_multipart_manifest(read_s3_endpoint_content(root, digest, -1)!)!
-	if manifest.size != object.size {
-		return error('multipart object size does not match its manifest')
-	}
-	mut chunks := []S3EndpointReadChunk{}
-	mut offset := i64(0)
-	for block in manifest.blocks {
-		limit := offset + block.size
-		if offset < end && limit > start {
-			a := if start > offset { int(start - offset) } else { 0 }
-			b := if end < limit { int(end - offset) } else { block.size }
-			chunks << S3EndpointReadChunk{block.digest, i64(block.size), a, b}
-		}
-		offset = limit
-		if offset >= end {
-			break
-		}
-	}
-	return S3EndpointReadPlan{ root: root, chunks: chunks }
-}
-
-pub fn (plan S3EndpointReadPlan) write_to(mut writer io.Writer) ! {
-	for chunk in plan.chunks {
-		data := read_s3_endpoint_content(plan.root, chunk.digest, chunk.size)!
-		mut offset := chunk.start
-		for offset < chunk.end {
-			written := writer.write(data[offset..chunk.end])!
-			if written <= 0 {
-				return error('short write while returning S3 object')
-			}
-			offset += written
-		}
-	}
+	return S3EndpointReadPlan{BlobStore.new(root).plan_range(BlobRef{object.digest, object.size}, start, end)!}
 }
 
 pub fn read_s3_endpoint_range(root string, object S3EndpointObject, start i64, end i64) ![]u8 {
-	plan := plan_s3_endpoint_range(root, object, start, end)!
-	mut result := []u8{cap: int(end - start)}
-	for chunk in plan.chunks {
-		data := read_s3_endpoint_content(root, chunk.digest, chunk.size)!
-		result << data[chunk.start..chunk.end]
-	}
-	return result
+	return BlobStore.new(root).read_range(BlobRef{object.digest, object.size}, start, end)
 }
 
 pub fn (mut db PersistentDatabase) s3_endpoint_put(branch string, input S3EndpointPut) !S3EndpointPutResult {
 	if input.data.len > s3_seed_part_size {
 		return error_with_code('object exceeds upload limit', 413)
 	}
-	digest := sha256.sum(input.data).hex()
-	return db.s3_endpoint_commit(branch, input, digest, md5.sum(input.data).hex(),
+	return db.s3_endpoint_commit(branch, input, '', md5.sum(input.data).hex(),
 		i64(input.data.len), none)
 }
 
@@ -258,7 +179,7 @@ fn s3_endpoint_working_row(tx TransactionSession, key string) !TypedSchemaRow {
 	}
 }
 
-fn (mut db PersistentDatabase) s3_endpoint_commit(branch string, input S3EndpointPut, digest string, etag string, size i64, receipt ?S3MultipartReceipt) !S3EndpointPutResult {
+fn (mut db PersistentDatabase) s3_endpoint_commit(branch string, input S3EndpointPut, manifest_digest string, etag string, size i64, receipt ?S3MultipartReceipt) !S3EndpointPutResult {
 	if !db.has_branch(branch) {
 		return error_with_code('branch not found', 404)
 	}
@@ -277,8 +198,10 @@ fn (mut db PersistentDatabase) s3_endpoint_commit(branch string, input S3Endpoin
 		|| (input.if_match != '*' && input.if_match != s3_endpoint_object(current)!.etag))) {
 		return error_with_code('object precondition failed', 412)
 	}
-	if receipt == none {
-		stage_s3_endpoint_blob(s3_endpoint_blob_path(db.root_dir, digest), digest, input.data)!
+	digest := if receipt == none {
+		db.blob_store().put(input.data)!.digest
+	} else {
+		manifest_digest
 	}
 	modified := time.utc().unix()
 	mut row := TypedRowData.new()
@@ -302,32 +225,11 @@ fn (mut db PersistentDatabase) s3_endpoint_commit(branch string, input S3Endpoin
 	}
 }
 
-fn stage_s3_endpoint_blob(path string, digest string, data []u8) ! {
-	if !os.is_file(path) {
-		stage_s3_endpoint_blob_session(path, data)!
-	} else if sha256.sum(os.read_bytes(path)!).hex() != digest {
-		return error('existing object blob failed integrity verification')
-	}
-}
-
-fn stage_s3_endpoint_blob_session(path string, data []u8) ! {
-	atomic_write_bytes(path, data)!
-	// Sync the link to the immutable file and to its directory before publishing the commit.
-	$if darwin || linux {
-		directory := os.dir(path)
-		for parent in [directory, os.dir(directory)] {
-			mut file := os.open(parent)!
-			defer { file.close() }
-			chunk_store_fsync_fd(file.fd)!
-		}
-	}
-}
-
 // Decode only rows belonging to the reserved object directory during CID sync.
 fn s3_endpoint_sync_blob(codec TypedRowCodec, encoded []u8) !string {
 	row := codec.decode_projected(encoded, ['blob'])!
 	value := row.get('blob')!
-	if value is string && s3_endpoint_valid_reference(value) {
+	if value is string && valid_blob_reference(value) {
 		return value
 	}
 	return error('invalid S3 object blob field')
@@ -351,9 +253,9 @@ fn (mut plan S3SyncPlan) copy_s3_endpoint_blobs(mut source S3SyncSide, mut targe
 	}
 	mut digests := map[string]bool{}
 	for reference in plan.object_blobs.keys().sorted() {
-		if reference.starts_with(s3_multipart_prefix) {
-			digest := reference[s3_multipart_prefix.len..]
-			file := available['${s3_endpoint_blob_dir}/${digest}'] or {
+		if reference.starts_with(blob_manifest_prefix) {
+			digest := reference[blob_manifest_prefix.len..]
+			file := available['${blob_dir}/${digest}'] or {
 				return error('missing multipart manifest ${digest}')
 			}
 			if file.parts != [digest] {
@@ -361,7 +263,7 @@ fn (mut plan S3SyncPlan) copy_s3_endpoint_blobs(mut source S3SyncSide, mut targe
 			}
 			data := plan.stage_s3_sidecar_file(mut source, mut target, file, mut existing,
 				mut known_parts, mut target_files, true)!
-			manifest := decode_s3_multipart_manifest(data)!
+			manifest := decode_blob_manifest(data)!
 			for block in manifest.blocks {
 				digests[block.digest] = true
 			}
@@ -370,7 +272,7 @@ fn (mut plan S3SyncPlan) copy_s3_endpoint_blobs(mut source S3SyncSide, mut targe
 		}
 	}
 	for digest in digests.keys().sorted() {
-		path := '${s3_endpoint_blob_dir}/${digest}'
+		path := '${blob_dir}/${digest}'
 		file := available[path] or { return error('missing S3 endpoint object ${digest}') }
 		expected := if file.size == 0 { []string{} } else { [digest] }
 		if file.parts != expected || (file.size == 0 && digest != sha256.sum([]u8{}).hex()) {

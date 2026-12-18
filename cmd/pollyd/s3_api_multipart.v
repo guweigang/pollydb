@@ -34,7 +34,7 @@ fn s3_api_multipart_operation(method http.Method, query map[string]string) S3Mul
 			}
 		}
 		.post {
-			if query.len == 1 { .complete } else { .none }
+			if query.len == 1 || (query.len == 2 && query['polly-blob'] in ['stage','verify']) { .complete } else { .none }
 		}
 		.delete {
 			if query.len == 1 { .abort } else { .none }
@@ -118,6 +118,15 @@ fn s3_api_multipart(req http.Request, operation S3MultipartOperation, query map[
 		.complete {
 			completion := s3_api_parse_completion(req) or {
 				return s3_api_error(req, .bad_request, 'MalformedXML', 'Invalid multipart completion')
+			}
+			if 'polly-blob' in query {
+				upload := if query['polly-blob'] == 'verify' {
+					repository.poll_blob(id, target, completion) or { return s3_api_multipart_error(req, err) }
+				} else {
+					repository.seal_blob(id, target, completion) or { return s3_api_multipart_error(req, err) }
+				}
+				if upload.ticket == '' { return s3_api_xml(.accepted, '<Verifying/>') }
+				return s3_api_xml(.ok, '<BlobUpload><Ticket>${upload.ticket}</Ticket><Digest>${upload.checksum}</Digest><Size>${upload.size}</Size></BlobUpload>')
 			}
 			result := repository.complete(id, target, completion) or {
 				return s3_api_multipart_error(req, err)

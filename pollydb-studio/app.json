@@ -1,0 +1,18 @@
+{
+    "schema_version": 1,
+    "id": "846203a2-dbb5-4b0a-9580-ffbb2dff4bfb",
+    "name": "pollydb-studio",
+    "display_name": "pollydb-studio",
+    "version": "0.1.0",
+    "description": "",
+    "author": "",
+    "license": "",
+    "homepage": "",
+    "repository": "",
+    "keywords": [],
+    "icon": "",
+    "entry": "component.toml",
+    "variables": {},
+    "credentials": {},
+    "credential_templates": {}
+}

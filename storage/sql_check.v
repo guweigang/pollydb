@@ -17,6 +17,9 @@ pub fn new_sql_check(table TableDef, name string, expression string, aliases []s
 	mut bound := []string{cap: references.len}
 	for alias in references {
 		column := table.columns[aliases.index(alias)]
+		if column.typ == .blob_ {
+			return sql_constraint_error('0A000', 'CHECK cannot read BLOB content')
+		}
 		if column.typ == .markdown_ {
 			return sql_constraint_error('0A000', 'CHECK cannot read Markdown content')
 		}

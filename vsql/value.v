@@ -26,6 +26,7 @@ pub fn (b Boolean) str() string {
 // A single value. It contains it's type information in ``typ``.
 pub struct Value {
 pub mut:
+	blob_source ?BlobSource
 	// TODO(elliotchance): Make these non-mutable.
 	// The type of this Value.
 	typ Type
@@ -455,6 +456,9 @@ fn (v Value) as_numeric() !Numeric {
 }
 
 fn (v Value) pstr(params map[string]Value) string {
+	if v.typ.typ == .is_blob && !v.is_null {
+		return "X'${v.string_value()[2..]}'"
+	}
 	if v.typ.typ != .is_numeric && (v.typ.uses_string() || v.typ.uses_time()) {
 		return "'${v.str()}'"
 	}
@@ -482,7 +486,7 @@ pub fn (v Value) str() string {
 		.is_bigint, .is_integer, .is_smallint {
 			v.int_value().str()
 		}
-		.is_varchar, .is_character {
+		.is_blob, .is_varchar, .is_character {
 			v.string_value()
 		}
 		.is_date, .is_time_with_time_zone, .is_time_without_time_zone,
@@ -519,6 +523,10 @@ pub fn (v Value) f64_value() f64 {
 }
 
 pub fn (v Value) string_value() string {
+	if source := v.blob_source {
+		data := source.read(0,source.size) or {return '[BLOB unavailable]'}
+		return r'\x' + data.hex()
+	}
 	unsafe {
 		return v.v.string_value
 	}

@@ -347,6 +347,7 @@ fn decode_query_cursor_value(raw string, filter Filter) !QueryValue {
 		.string_, .enum_, .json_, .datetime_ {
 			QueryValue.string_value(raw)
 		}
+		.blob_ { return error('BLOB cursor values are unsupported') }
 		.markdown_ {
 			return error('markdown cursor values are not supported')
 		}
@@ -356,6 +357,7 @@ fn decode_query_cursor_value(raw string, filter Filter) !QueryValue {
 fn query_cursor_render_value(value QueryValue) string {
 	stored := value.value
 	return match stored {
+		storage.BlobRef { 'blob:${stored.digest}' }
 		MarkdownRef {
 			'markdown:${stored.doc_root_id}'
 		}

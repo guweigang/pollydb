@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "dependencies": {
+    "@uppy/core": "6.4.0",
+    "@uppy/dashboard": "6.0.4",
+    "@uppy/locales": "5.3.3",
+    "p-queue": "10.0.0"
+  },
+  "name": "pollydb-studio-uploads"
+}

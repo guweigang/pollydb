@@ -933,7 +933,7 @@ and 31 timed executions per query per run.
 Table scans still visit the same rows and load their encoded leaf data.
 The cursor resolves the requested fields once, skips copies of unused
 text and binary data, and converts fewer values to SQL. Stored Markdown
-references and fixed-point and temporal conversions retain their
+and BLOB references and fixed-point and temporal conversions retain their
 checks. Predicates and sort keys increase the number of required fields.
 The full-row control changed by +0.5% and -1.6% at P50 respectively.
 

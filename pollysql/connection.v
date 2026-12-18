@@ -425,6 +425,9 @@ fn (backend PollyBackend) spec(table vsql.Table) !storage.TypedTableSpec {
 }
 
 fn (backend PollyBackend) sql_value(value storage.ColumnValue, column storage.ColumnDef) !vsql.Value {
+	if value is storage.BlobRef {
+		return stored_blob(backend.db.blob_store(),value)!
+	}
 	if value is storage.MarkdownRef {
 		return vsql.new_varchar_value(backend.db.load_markdown(value)!)
 	}
@@ -451,6 +454,13 @@ fn (mut backend PollyBackend) storage_value(value vsql.Value, column storage.Col
 				return error_with_code(err.msg(), vsql.sqlstate_to_int('22003'))
 			}
 			storage.ColumnValue(normalized)
+		}
+		.blob_ {
+			if source := value.blob_source {
+				storage.ColumnValue(storage.decode_blob_ref(hex.decode(source.ref)!)!)
+			} else {
+				storage.ColumnValue(backend.db.blob_store().put(value.blob_bytes()!)!)
+			}
 		}
 		.bytes_ { storage.ColumnValue(hex.decode(value.string_value())!) }
 		.markdown_ { storage.ColumnValue(backend.db.ingest_markdown(value.string_value())!) }
@@ -583,6 +593,8 @@ fn (mut backend PollyBackend) convert_write_row(table vsql.Table, spec storage.T
 			converted := backend.sql_value(existing, col)!
 			equal := if existing is f64 && !value.is_null {
 				existing == value.f64_value()
+			} else if existing is storage.BlobRef && !value.is_null {
+				sql_blob_sha256([converted])!.string_value() == sql_blob_sha256([value])!.string_value()
 			} else {
 				converted.is_null == value.is_null && converted.str() == value.str()
 			}
@@ -716,6 +728,7 @@ fn native_column_definition(col vsql.Column, primary bool) !storage.ColumnDef {
 	temporal_kind := temporal_storage_kind(col.typ.typ)
 	fixed_kind := fixed_storage_kind(col.typ.typ)
 	typ := match col.typ.typ {
+		.is_blob { storage.ColumnType.blob_ }
 		.is_boolean { storage.ColumnType.bool_ }
 		.is_bigint, .is_integer, .is_smallint { storage.ColumnType.i64_ }
 		.is_real { storage.ColumnType.f32_ }

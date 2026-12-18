@@ -4,6 +4,8 @@
 
 PollyTree is the home of `pollydb`, a versioned typed database and query engine for structured rows, large text fields, and markdown-backed content.
 
+PollyDB is a project by [BullSoft (布尔软件)](https://www.bullsoft.org).
+
 ## What is here
 
 - `storage/`: the `pollydb` storage engine, typed schema layer, query layer, and tree/chunk infrastructure

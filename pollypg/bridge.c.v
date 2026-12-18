@@ -515,6 +515,7 @@ fn (mut session PgwireSession) prepare(mut db vsql.Connection, request PgwireReq
 fn pgwire_sql_type(oid int) !vsql.SQLType {
 	return match oid {
 		0, 19, 25, 1043 { .is_varchar }
+		17 { .is_blob }
 		16 { .is_boolean }
 		20, 26 { .is_bigint }
 		21 { .is_smallint }
@@ -538,6 +539,7 @@ fn pgwire_value(oid int, cell PgwireCell) !vsql.Value {
 		return vsql.new_null_value(typ)
 	}
 	return match typ {
+		.is_blob { vsql.parse_blob_value(cell.value)! }
 		.is_boolean { vsql.new_boolean_value(cell.value == 'true') }
 		.is_smallint { vsql.new_smallint_value(i16(strconv.parse_int(cell.value, 10, 16)!)) }
 		.is_integer { vsql.new_integer_value(int(strconv.parse_int(cell.value, 10, 32)!)) }
@@ -604,10 +606,16 @@ fn pgwire_result(mut result vsql.Result, prepared ?vsql.PreparedStmt) !PgwireRep
 }
 
 fn pgwire_result_cell(value vsql.Value, oid int) !PgwireCell {
+	// The text protocol expands bytes into two hex characters each.
+	if oid == 17 && !value.is_null && value.blob_size() > (max_int - 2) / 2 {
+		return error('BLOB too large for one result cell, use POLLY_BLOB_HEX with a BIGINT offset')
+	}
 	return PgwireCell{
 		is_null: value.is_null
 		value:   if value.is_null {
 			''
+		} else if oid == 17 && value.blob_source != none {
+			r'\x' + value.blob_bytes()!.hex()
 		} else if oid == 1700 {
 			value.fixed_point_text()
 		} else if oid in [1082, 1083, 1114, 1184, 1266] {
@@ -628,6 +636,7 @@ fn pg_wire_oid(typ vsql.Type) int {
 
 fn pg_type_oid(typ vsql.SQLType) int {
 	return match typ {
+		.is_blob { 17 }
 		.is_boolean { 16 }
 		.is_bigint { 20 }
 		.is_smallint { 21 }

@@ -103,7 +103,7 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 			name := table.columns[i].name.sub_entity_name
 			// Preserve errors from external references and SQL conversions
 			// even when those columns are omitted from the SELECT list.
-			if name in request.columns || column.typ == .markdown_
+			if name in request.columns || column.typ in [.markdown_, .blob_]
 				|| column.sql_fixed_kind != .none || column.sql_temporal_kind != .none {
 				columns << name
 				native << column.name

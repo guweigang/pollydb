@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>多组 pollyd + S3 部署指南 | PollyDB</title>
+  <meta name="description" content="两组 pollyd 各自使用本组 S3，通过 Polly-Link 进行单向同步。">
+  <link rel="canonical" href="https://pollydb.com/s3-group-deployment.html">
+  <link rel="alternate" hreflang="zh-CN" href="https://pollydb.com/s3-group-deployment.html">
+  <link rel="alternate" hreflang="en" href="https://pollydb.com/s3-group-deployment-en.html">
+  <link rel="icon" href="assets/favicon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="site-header dark">
+    <div class="shell header-inner">
+      <a class="brand" href="index.html"><img src="assets/pollydb-mark.png" width="42" height="42" alt="">PollyDB</a>
+      <nav aria-label="网站导航"><a href="index.html#s3-group-sync">部署架构</a></nav>
+      <div class="header-actions"><a class="language-link" href="s3-group-deployment-en.html" hreflang="en" lang="en">English</a></div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="dark guide-hero">
+      <div class="shell">
+        <p class="eyebrow">POLLYTREE ON S3</p>
+        <h1>多组 pollyd + S3 部署指南</h1>
+        <p>部署两个独立 S3 仓库。两端 pollyd 通过 Polly-Link 同步，各自使用本组的 S3。</p>
+      </div>
+    </div>
+    <div class="shell guide-layout">
+      <nav class="guide-nav" aria-label="本页目录"><a href="#requirements">准备环境</a><a href="#mounts">配置两组 pollyd</a><a href="#bootstrap">初始化并启动</a><a href="#sync">组间同步</a></nav>
+      <div class="guide-content">
+        <section class="guide-step" id="requirements" aria-labelledby="requirements-title"><h2 id="requirements-title">准备环境</h2><p>最低可用版本为 <strong>PollyDB v0.0.4</strong>。两组节点使用 v0.0.4 或更新版本的 <code>pollyd</code>，发起同步的运维机使用 v0.0.4 或更新版本的 <code>polly</code>。本指南使用 Polly-Link 路由版本 2。 <a class="text-link" href="index.html#download">下载预编译包</a>。</p><p>准备两个 S3 前缀或存储实例，两组分别部署自己的 S3 凭证。每组可先启动一台节点，再按组内配置扩容。当前组间快进适用于无 SQL sequence 的仓库。</p></section>
+<section class="guide-step" id="mounts" aria-labelledby="mounts-title"><h2 id="mounts-title">配置两组 pollyd</h2><p>每组节点都把对应配置保存到 <code>/etc/pollyd/pollyd.toml</code>。把示例桶名和区域替换成实际值，并在后面的同步路由中使用同样的值。每个节点需要可写的本地 Meta 和缓存目录。</p><div class="guide-pair"><div class="codebox"><div class="code-head"><span>A 组 · /etc/pollyd/pollyd.toml</span><button type="button" data-copy>复制</button></div><pre><code>pg_port = 5432
+http_addr = &quot;127.0.0.1:19191&quot;
+
+[s3]
+uri = &quot;s3://polly-prod/group-a&quot;
+region = &quot;ap-southeast-1&quot;
+databases = [&quot;orders&quot;]
+cache_dir = &quot;/var/cache/pollyd/s3&quot;</code></pre></div><div class="codebox"><div class="code-head"><span>B 组 · /etc/pollyd/pollyd.toml</span><button type="button" data-copy>复制</button></div><pre><code>pg_port = 5432
+http_addr = &quot;127.0.0.1:19191&quot;
+
+[s3]
+uri = &quot;s3://polly-prod/group-b&quot;
+region = &quot;ap-southeast-1&quot;
+databases = [&quot;orders&quot;]
+cache_dir = &quot;/var/cache/pollyd/s3&quot;</code></pre></div></div><p>给每个节点的导入和服务进程注入本组前缀的 S3 读写凭证，环境变量为 <code>AWS_ACCESS_KEY_ID</code>、<code>AWS_SECRET_ACCESS_KEY</code>，临时凭证还需要 <code>AWS_SESSION_TOKEN</code>。</p></section>
+<section class="guide-step" id="bootstrap" aria-labelledby="bootstrap-title"><h2 id="bootstrap-title">初始化并启动</h2><p>在导入机器上创建一次示例种子仓库。<code>/srv/polly</code> 须可写。已有本地库时，可改用一份停止写入后的源快照。</p><div class="codebox"><div class="code-head"><span>创建共同的种子快照</span><button type="button" data-copy>复制</button></div><pre><code>seed_dir=/srv/polly/orders
+polly init &quot;$seed_dir&quot;
+polly sql &quot;$seed_dir&quot; \
+  &quot;CREATE TABLE sync_probe (id BIGINT PRIMARY KEY, note VARCHAR(128));&quot;</code></pre></div><p>将同一份种子目录提供给两组的导入机器。使用各组自己的 TOML 和凭证，每组执行一次导入。两组的 <code>main</code> 会从同一个提交出发。</p><div class="codebox"><div class="code-head"><span>每组分别导入一次</span><button type="button" data-copy>复制</button></div><pre><code>pollyd s3-import --config /etc/pollyd/pollyd.toml \
+  --database orders --from /srv/polly/orders</code></pre></div><p>在每个节点上启动 <code>pollyd</code>。第一次使用新的 Meta 目录时，从密钥文件初始化管理员；以后重启只需要保留相同的 Meta 目录并执行启动命令。PostgreSQL 示例在各节点本机运行。</p><div class="codebox"><div class="code-head"><span>每个节点 · 初始化并启动</span><button type="button" data-copy>复制</button></div><pre><code>export POLLYTREE_META_DIR=/var/lib/pollyd/meta
+pollyd auth-bootstrap admin &lt; /run/secrets/pollyd-admin-password
+pollyd --config /etc/pollyd/pollyd.toml</code></pre></div></section>
+<section class="guide-step" id="sync" aria-labelledby="sync-title"><h2 id="sync-title">组间同步</h2><p>两组启动后，各选择一台 <code>pollyd</code> 负责同步。为两个同步端配置 HTTPS 的 Polly-Link 地址，分别为拥有 <code>orders</code> 管理权限的服务账号签发 bearer token。<a class="text-link" href="https://github.com/guweigang/pollydb/blob/HEAD/docs/authorization.md">查看签发 token 的 SQL</a>。将下面的路由文件放到两个同步节点和运维机的 <code>/etc/polly/polly-sync.toml</code>。</p><div class="codebox"><div class="code-head"><span>/etc/polly/polly-sync.toml</span><button type="button" data-copy>复制</button></div><pre><code>version = 2
+
+[repositories.group_a]
+url = "https://polly-a.example.com"
+database = "orders"
+token_env = "POLLY_A_TOKEN"
+
+[repositories.group_b]
+url = "https://polly-b.example.com"
+database = "orders"
+token_env = "POLLY_B_TOKEN"
+
+[routes.orders_main]
+source = "group_a"
+source_branch = "main"
+target = "group_b"
+target_branch = "main"
+allow_create_target_branch = false</code></pre></div><p>在 A、B 同步节点各自配置的 <code>[s3]</code> 下增加以下两项，然后重启。A 的环境变量 <code>POLLY_B_TOKEN</code> 指向 B 的 Polly-Link token，B 的 <code>POLLY_A_TOKEN</code> 指向 A 的 token。两端继续使用本组的 S3 凭证。</p><div class="guide-pair"><div class="codebox"><div class="code-head"><span>A 组</span><button type="button" data-copy>复制</button></div><pre><code>peer_config = "/etc/polly/polly-sync.toml"
+peer_name = "group_a"</code></pre></div><div class="codebox"><div class="code-head"><span>B 组</span><button type="button" data-copy>复制</button></div><pre><code>peer_config = "/etc/polly/polly-sync.toml"
+peer_name = "group_b"</code></pre></div></div><p>在 A 的 <code>orders/main</code> 提交一次数据写入。运维机发起 PUSH 时提供 <code>POLLY_A_TOKEN</code>；发起 PULL 时提供 <code>POLLY_B_TOKEN</code>。PUSH 由 A 通知 B，PULL 直接请求 B，两种操作的数据方向都是 A 到 B。</p><div class="guide-pair"><div class="codebox"><div class="code-head"><span>PUSH</span><button type="button" data-copy>复制</button></div><pre><code>polly sync push --config /etc/polly/polly-sync.toml --route orders_main</code></pre></div><div class="codebox"><div class="code-head"><span>PULL</span><button type="button" data-copy>复制</button></div><pre><code>polly sync pull --config /etc/polly/polly-sync.toml --route orders_main</code></pre></div></div><p>同步成功返回 <code>applied</code>。在 B 组的一个新事务中读取数据，并比较两组 <code>main</code> 的提交 ID。重复同步同一提交应返回 <code>up_to_date</code>。分叉会返回 <code>40001</code> 并保留 B 的提交。</p></section>
+      </div>
+    </div>
+  </main>
+  <footer class="dark"><div class="shell footer-inner"><a class="text-link" href="index.html#s3-group-sync">部署架构</a><a class="text-link" href="https://www.bullsoft.org">布尔软件</a></div></footer>
+  <div class="sr-only" id="copy-message" role="status" aria-live="polite"></div>
+</body>
+</html>

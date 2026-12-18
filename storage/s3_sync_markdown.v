@@ -4,37 +4,43 @@ import crypto.sha256
 
 // Typed rows frame each encoded value with a presence flag and its length.
 // Inspect the encoded fields so historical rows do not need the current schema.
-fn s3_sync_markdown_refs(data []u8) []string {
+fn s3_sync_row_refs(data []u8) ([]string, []string) {
 	if id := s3_sync_markdown_id(data) {
-		return [id]
+		return [id], []string{}
 	}
 	if data.len < 4 {
-		return []
+		return []string{}, []string{}
 	}
 	count := int(read_u32_le(data[..4]))
 	if count < 0 || count > (data.len - 4) / 5 {
-		return []
+		return []string{}, []string{}
 	}
 	mut cursor := 4
 	mut refs := []string{}
+	mut blobs := []string{}
 	for _ in 0 .. count {
 		if data.len - cursor < 5 {
-			return []
+			return []string{}, []string{}
 		}
 		present := data[cursor]
 		length := int(read_u32_le(data[cursor + 1..cursor + 5]))
 		cursor += 5
 		if present > 1 || length < 0 || length > data.len - cursor || (present == 0 && length != 0) {
-			return []
+			return []string{}, []string{}
 		}
 		if present == 1 {
-			if id := s3_sync_markdown_id(data[cursor..cursor + length]) {
+			if length == blob_ref_size {
+				if ref := decode_blob_ref(data[cursor..cursor + length]) {
+					blobs << ref.digest
+				}
+			} else if id := s3_sync_markdown_id(data[cursor..cursor + length]) {
 				refs << id
 			}
 		}
 		cursor += length
 	}
-	return if cursor == data.len { refs } else { []string{} }
+	if cursor != data.len { return []string{}, []string{} }
+	return refs, blobs
 }
 
 fn s3_sync_markdown_id(data []u8) ?string {

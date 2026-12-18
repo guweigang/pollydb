@@ -13,7 +13,7 @@ fn validate_sql_composite_index(table TableDef, index SchemaIndexDef) ! {
 		if name in seen {
 			return sql_constraint_error('42701', 'duplicate composite index column: ${name}')
 		}
-		if column.typ in [.markdown_, .json_] {
+		if column.typ in [.markdown_, .json_, .blob_] {
 			return sql_constraint_error('0A000', 'composite index requires scalar columns: ${name}')
 		}
 		seen[name] = true

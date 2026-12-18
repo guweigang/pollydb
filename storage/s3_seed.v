@@ -6,11 +6,11 @@ import os
 import rand
 
 const s3_cid_index_version = 2
-const s3_seed_part_size = 8 * 1024 * 1024
+const s3_seed_part_size = blob_block_size
 const s3_seed_files = ['repo.meta', 'nodes.chunk', 'commits.chunk', 'branch_heads.journal',
 	'checkpoint.journal', 'catalog.meta', 'refs.json']
 const s3_seed_directories = ['markdown/chunks', 'markdown/docs', 'markdown/manifests',
-	'markdown/sources', 'markdown/occurrences', 'sequence-counters', s3_endpoint_blob_dir]
+	'markdown/sources', 'markdown/occurrences', 'sequence-counters', blob_dir]
 
 struct S3SeedFile {
 	path  string

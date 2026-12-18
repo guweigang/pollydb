@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "dependencies": {
+    "@svar-ui/react-filemanager": "2.6.0",
+    "lucide-static": "0.468.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@svar-ui/react-core": "2.6.0",
+    "@svar-ui/core-locales": "2.6.0",
+    "@svar-ui/filemanager-locales": "2.6.0"
+  },
+  "name": "pollydb-studio-file-manager"
+}

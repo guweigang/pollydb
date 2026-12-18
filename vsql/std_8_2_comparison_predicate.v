@@ -300,7 +300,10 @@ fn compare(xv Value, yv Value) !CompareResult {
 	//    length in octets of Y. X is equal to Y if and only if Lx = Ly and if
 	//    Xi = Yi for all i.
 	//
-	// Not applicable.
+	// Canonical lower-case hex preserves unsigned byte ordering and prefixes.
+	if xv.typ.typ == .is_blob && yv.typ.typ == .is_blob {
+		return compare_blob(xv,yv)!
+	}
 
 	// 5) The comparison of two binary string values X and Y, neither of which is
 	//    a binary large object string value, is determined as follows:

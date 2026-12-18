@@ -2096,6 +2096,7 @@ fn format_column_type(column storage.ColumnDef) string {
 		}
 		.f32_ { 'f32' }
 		.f64_ { 'f64' }
+		.blob_ { 'blob' }
 		.bytes_ { 'bytes' }
 		.enum_ { 'enum(${column.enum_values.join('|')})' }
 		.json_ { 'json' }
@@ -2283,6 +2284,7 @@ fn parse_column_type(value string) !storage.ColumnType {
 		'f32', 'real' { .f32_ }
 		'f64', 'double' { .f64_ }
 		'string' { .string_ }
+		'blob' { .blob_ }
 		'bytes' { .bytes_ }
 		'json' { .json_ }
 		'datetime' { .datetime_ }
@@ -2694,7 +2696,7 @@ fn parse_typed_value(column storage.ColumnDef, raw string) !storage.ColumnValue 
 		.string_ {
 			raw
 		}
-		.bytes_ {
+		.blob_, .bytes_ {
 			parse_bytes_value(raw)!
 		}
 		.enum_, .json_ {
@@ -2717,7 +2719,7 @@ fn parse_typed_value(column storage.ColumnDef, raw string) !storage.ColumnValue 
 fn parse_json_scalar_value(type_name string, raw string) !storage.ColumnValue {
 	column := storage.ColumnDef.new('json_path', parse_column_type(type_name)!, true)!
 	match column.typ {
-		.bytes_, .enum_, .json_, .datetime_, .f32_, .f64_ {
+		.blob_, .bytes_, .enum_, .json_, .datetime_, .f32_, .f64_ {
 			return error('json path updates only support bool, i64, string, or null')
 		}
 		else {}
@@ -2791,12 +2793,16 @@ fn build_typed_row(spec storage.TypedTableSpec, field_values_csv string) !storag
 fn ingest_external_columns(mut db storage.PersistentDatabase, spec storage.TypedTableSpec, row storage.TypedRowData) !storage.TypedRowData {
 	mut next_row := row.clone()
 	for column in spec.table.columns {
-		if column.typ != .markdown_ || !next_row.has(column.name) {
+		if column.typ !in [.blob_, .markdown_] || !next_row.has(column.name) {
 			continue
 		}
 		value := next_row.get(column.name)!
 		match value {
-			storage.NullValue, storage.MarkdownRef {}
+			storage.NullValue, storage.MarkdownRef, storage.BlobRef {}
+			[]u8 {
+				if column.typ != .blob_ { return error('unexpected binary field') }
+				next_row.set(column.name, db.blob_store().put(value)!)
+			}
 			string {
 				stored := storage.ingest_external_field_value(mut db, column, value)!
 				next_row.set(column.name, stored)
@@ -2877,6 +2883,7 @@ fn format_column_value(value storage.ColumnValue) string {
 		[]u8 {
 			'hex:${value.hex()}'
 		}
+		storage.BlobRef { 'blob:${value.digest} (${value.size} bytes)' }
 		storage.MarkdownRef {
 			'markdown:${value.doc_root_id}'
 		}

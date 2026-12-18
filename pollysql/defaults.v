@@ -5,6 +5,12 @@ import time
 import vsql
 
 fn (mut backend PollyBackend) native_column_default(column storage.ColumnDef, value vsql.ColumnDefault) !storage.ColumnDef {
+	if column.typ == .blob_ && backend.local != none {
+		return error_with_code('BLOB requires the PollyTree engine', vsql.sqlstate_to_int('0A000'))
+	}
+	if value.kind == .literal && column.typ == .blob_ {
+		return error_with_code('BLOB literal defaults are unsupported', vsql.sqlstate_to_int('0A000'))
+	}
 	if value.kind == .literal {
 		return column.with_sql_literal_default(backend.storage_value(value.value, column)!)
 	}
