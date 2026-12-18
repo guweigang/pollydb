@@ -57,29 +57,36 @@ fn main() {
 		tree = next
 	}
 	report('persist', mut writes, 'nodes=${tree.nodes.len} added=${added} journal_bytes=${source.store.pending_journal_records().len} root=${tree.root.cid}')
-	mut keys := [][]u8{}
-	for i in 0 .. 512 { keys << items[(i * 137) % 512].key }
-	mut reads := []i64{}
-	for i in 0 .. rounds + 1 {
+	for scattered in [false, true] {
+		mut keys := [][]u8{}
+		mut expected := []storage.KVPair{}
+		for i in 0 .. 512 {
+			slot := (i * 137) % 512
+			// Leave the edited row out of both fixtures.
+			offset := if scattered { slot * (n / 512) } else { slot }
+			pos := if offset == n / 2 { offset + 1 } else { offset }
+			expected << items[pos]
+			keys << items[pos].key
+		}
+		// Count separately. Wrapping the store bypasses its borrowed layout
+		// fast path and would add a full node copy to every timed read.
 		source.reads = 0
-		sw := time.new_stopwatch()
-		mut result := []storage.KVPair{cap: keys.len}
-		$if batch_io ? {
-			result = storage.Tree.multi_get_in_byte_store(tree.root.cid, keys, mut source)!
-		} $else {
-			for key in keys {
-				result << storage.Tree.lookup_in_byte_store(tree.root.cid, key, mut source)!
+		assert lookup_batch(tree.root.cid, keys, mut source)! == expected
+		mut reads := []i64{}
+		for i in 0 .. rounds + 1 {
+			sw := time.new_stopwatch()
+			result := lookup_batch(tree.root.cid, keys, mut source.store)!
+			elapsed := sw.elapsed().microseconds()
+			if i > 0 { reads << elapsed }
+			for j, item in result {
+				assert item == expected[j]
 			}
+			assert result.len == keys.len
 		}
-		elapsed := sw.elapsed().microseconds()
-		if i > 0 { reads << elapsed }
-		for j, item in result {
-			assert item == items[(j * 137) % 512]
-		}
-		assert result.len == keys.len
+		report(if scattered { 'scattered' } else { 'lookup' }, mut reads, 'keys=${keys.len} node_reads=${source.reads}')
 	}
-	report('lookup', mut reads, 'keys=${keys.len} node_reads=${source.reads}')
 	source.store.close()
+	if (os.args[3] or { '' }) == 'lookup-only' { return }
 	db_dir := os.join_path(dir, 'db')
 	mut db := storage.PersistentDatabase.init(db_dir, 'main')!
 	table := storage.TableDef.new('events', [
@@ -129,4 +136,16 @@ fn main() {
 		}
 	}
 	report('limit', mut pages, 'fetched=${fetched}${detail}')
+}
+
+fn lookup_batch(root string, keys [][]u8, mut source storage.NodeByteStore) ![]storage.KVPair {
+	$if batch_io ? {
+		return storage.Tree.multi_get_in_byte_store(root, keys, mut source)
+	} $else {
+		mut result := []storage.KVPair{cap: keys.len}
+		for key in keys {
+			result << storage.Tree.lookup_in_byte_store(root, key, mut source)!
+		}
+		return result
+	}
 }

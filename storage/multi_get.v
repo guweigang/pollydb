@@ -28,8 +28,17 @@ pub fn Tree.multi_get_in_byte_store(root_cid string, keys [][]u8, mut store Node
 
 fn multi_get_node(cid []u8, keys []LookupKey, mut store NodeByteStore, mut out []KVPair) ! {
 	layout := read_node_layout(cid, mut store)!
+	// Density is local to each node. A large batch at the root may split
+	// into single probes in wide leaves. Keep the merge scan for dense runs.
+	sparse := keys.len <= layout.item_count / 16
 	mut idx := 0
 	if layout.kind == .leaf {
+		if sparse {
+			for k in keys {
+				out[k.pos] = layout.find_leaf_item(k.key)!
+			}
+			return
+		}
 		for k in keys {
 			for idx < layout.item_count && compare_key_bytes(layout.key_view(idx), k.key) < 0 {
 				idx++
@@ -44,8 +53,12 @@ fn multi_get_node(cid []u8, keys []LookupKey, mut store NodeByteStore, mut out [
 	if layout.item_count == 0 { return error('internal node has no children: ${cid.bytestr()}') }
 	mut start := 0
 	for start < keys.len {
-		for idx + 1 < layout.item_count && compare_key_bytes(layout.key_view(idx + 1), keys[start].key) <= 0 {
-			idx++
+		if sparse {
+			idx = layout.choose_child_index_for_key(keys[start].key)
+		} else {
+			for idx + 1 < layout.item_count && compare_key_bytes(layout.key_view(idx + 1), keys[start].key) <= 0 {
+				idx++
+			}
 		}
 		mut end := start + 1
 		if idx + 1 == layout.item_count {

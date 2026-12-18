@@ -127,3 +127,36 @@ fn test_snapshot_batches_survive_disabled_write_diff_and_compat_limit() ! {
 	assert tx.query_page(request)!.rows == current.rows
 	assert tx.query_page_profiled(request)!.timings.index_scan == stats
 }
+
+fn test_multi_get_sparse_wide_nodes_and_dense_leaf_share_paths() ! {
+	// Each 16-byte record makes the fixed cut land every 256 keys.
+	cfg := ChunkConfig{ min_size: 4096, max_size: 4096 }
+	mut items := []KVPair{}
+	for i in 0 .. 16384 {
+		items << KVPair{ key: '${i:06}'.bytes(), value: [u8(i >> 8), u8(i)] }
+	}
+	tree := Tree.build_sorted(items, cfg)!
+	root := tree.root_node()!
+	assert root.level == 1
+	assert root.child_refs()!.len == 64
+	mut store := BatchCountingStore{ store: MemoryNodeStore.new() }
+	store.store.put_tree(tree)!
+	expected := [items.last(), items[256], items[255], items[256]]
+	rows := Tree.multi_get_in_byte_store(tree.root.cid, expected.map(it.key), mut store)!
+	assert rows == expected
+	assert store.reads.len == 4
+	for _, count in store.reads { assert count == 1 }
+	assert rows[1].value.data != rows[3].value.data
+	assert rows[1].key.data != rows[3].key.data
+	store.reads.clear()
+	mut mixed := items[32..96].clone()
+	mixed << items.last()
+	assert Tree.multi_get_in_byte_store(tree.root.cid, mixed.map(it.key), mut store)! == mixed
+	assert store.reads.len == 3
+	for _, count in store.reads { assert count == 1 }
+	Tree.multi_get_in_byte_store(tree.root.cid, [items[256].key, '000255a'.bytes()], mut store) or {
+		assert err.msg().contains('key not found')
+		return
+	}
+	assert false
+}

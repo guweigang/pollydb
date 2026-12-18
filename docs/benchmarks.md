@@ -1045,3 +1045,35 @@ The editor now follows the next leaf from the existing path and resumes
 the open chunk's hash and byte count. It still processes all affected
 leaves until boundaries align. Workloads with short propagation have
 less opportunity to benefit.
+
+### MultiGet with scattered primary keys
+
+Use the updated `scripts/index_io_bench.v` on both `20d94f4` and the new
+tree. Compile both with `v -prod -d batch_io -o /tmp/lookup scripts/index_io_bench.v`
+and run `/tmp/lookup 20000 201 lookup-only`, varying the row count as below.
+This mode still stages the edits but skips the SQL-like query fixture.
+The driver counts node reads separately so the timed path can use the
+persistent store's immutable byte views directly. Earlier measurements
+included a counting wrapper that copied each node.
+
+Each batch reads 512 keys in permuted order. Local keys occupy the first
+512 rows. Scattered keys use a stride of floor(rows / 512), skipping the
+edited row. Results below are medians across five alternating runs on
+macOS arm64, V 0.5.3 03f4255. Each process warmed up once and measured
+201 batches per pattern. Times are P50 / P95 in µs.
+
+| Rows | Pattern | Node reads per batch, both | Before | After |
+| ---: | --- | ---: | ---: | ---: |
+| 10,000 | Local | 9 | 167 / 261 | 167 / 261 |
+| 10,000 | Scattered | 121 | 465 / 677 | 355 / 510 |
+| 20,000 | Local | 9 | 184 / 278 | 184 / 273 |
+| 20,000 | Scattered | 245 | 699 / 1,027 | 400 / 709 |
+| 100,000 | Local | 9 | 204 / 281 | 169 / 225 |
+| 100,000 | Scattered | 524 | 4,584 / 9,176 | 3,981 / 9,051 |
+
+Each visited node independently uses binary search at up to one lookup
+per 16 entries and a forward scan otherwise. The threshold is a heuristic.
+Local batches mostly exercise the same dense scan, so their timing changes
+should be interpreted cautiously. The largest scattered working set exceeds
+the default 2 MiB cache and its P95 changed little. This optimization
+reduces comparisons, leaving node I/O unchanged.
