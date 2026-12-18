@@ -477,11 +477,15 @@ fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Conne
 		return plan
 	}
 	plan.push_scan_limit(stmt)
+	if stmt.order.len == 0 && stmt.body is QuerySpecification {
+		plan.push_scan_columns(stmt.body.exprs, [])!
+	}
 
 	if stmt.order.len > 0 {
 		if stmt.body is QuerySpecification {
 			projection := new_expr_operation(mut conn, params, stmt.body.exprs, tables)!
 			order := bind_select_order(stmt.order, projection, conn.pg_sort_order)!
+			plan.push_scan_columns(stmt.body.exprs, order)!
 			if !plan.try_ordered_scan(order)! {
 				plan.operations << new_order_operation(order, params, conn, plan.columns(), tables)
 			}

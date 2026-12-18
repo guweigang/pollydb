@@ -243,7 +243,7 @@ fn (mut pipeline RowScanPipeline) next() !(Row, bool) {
 				pipeline.remaining = 0
 				break
 			}
-			row := stored.sql_row(pipeline.scan.table)!
+			row := stored.scan_row(pipeline.scan.table, pipeline.scan.scan_columns)!
 			if predicate := pipeline.condition {
 				if !is_true_predicate(predicate.run(mut pipeline.scan.conn, row, pipeline.scan.params)!)! {
 					continue

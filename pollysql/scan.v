@@ -9,6 +9,7 @@ mut:
 }
 
 struct PollyScanCursor {
+	columns []string
 	backend &PollyBackend
 	table   vsql.Table
 	spec    storage.TypedTableSpec
@@ -20,6 +21,7 @@ fn (mut backend PollyBackend) open_scan(table vsql.Table, request vsql.ScanReque
 	spec := backend.spec(table)!
 	rows := backend.open_row_scan(table, spec, request)!
 	return &PollyScanCursor{
+		columns: if rows is BatchedIndexScan { request.columns } else { []string{} }
 		backend: backend
 		table:   table
 		spec:    spec
@@ -32,13 +34,19 @@ fn (mut cursor PollyScanCursor) next() !(vsql.BackendRow, bool) {
 	if !found {
 		return vsql.BackendRow{}, false
 	}
-	return cursor.backend.backend_row(cursor.table, cursor.spec, row)!, true
+	return cursor.backend.scan_row(cursor.table, cursor.spec, row, cursor.columns)!, true
 }
 
 fn (backend PollyBackend) backend_row(table vsql.Table, spec storage.TypedTableSpec, row storage.TypedSchemaRow) !vsql.BackendRow {
+	return backend.scan_row(table, spec, row, [])
+}
+
+fn (backend PollyBackend) scan_row(table vsql.Table, spec storage.TypedTableSpec, row storage.TypedSchemaRow, columns []string) !vsql.BackendRow {
 	mut values := map[string]vsql.Value{}
 	for index, column in spec.table.columns {
-		values[table.columns[index].name.sub_entity_name] = backend.sql_value(row.data.get(column.name)!, column)!
+		name := table.columns[index].name.sub_entity_name
+		if columns.len > 0 && name !in columns { continue }
+		values[name] = backend.sql_value(row.data.get(column.name)!, column)!
 	}
 	return vsql.BackendRow{ key: row.primary_key, values: values }
 }

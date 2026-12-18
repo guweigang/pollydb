@@ -54,7 +54,7 @@ fn (mut plan Plan) try_ordered_scan(order []SortSpecification) !bool {
 	}
 	mut catalog := source.conn.catalogs[source.table_name.catalog_name] or { return false }
 	if mut backend := catalog.backend {
-		request := ScanRequest{ equalities: source.equalities, ranges: source.ranges, order: keys }
+		request := ScanRequest{ columns: source.scan_columns, equalities: source.equalities, ranges: source.ranges, order: keys }
 		mut choice := ?OrderedScanChoice(none)
 		mut note := ''
 		if mut backend is OrderedScanPlanner {

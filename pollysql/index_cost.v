@@ -26,9 +26,7 @@ fn (mut backend PollyBackend) choose_sql_scan(spec storage.TypedTableSpec, candi
 				continue
 			}
 		}
-		// SQL requests complete rows. Keys and projected payloads both
-		// need a primary lookup until the SQL projection is pushed down.
-		work := if candidate.index.stores_full_row() { i64(count) } else { i64(count) * 2 }
+		work := if candidate.index.can_cover_columns(candidate.batch.columns) { i64(count) } else { i64(count) * 2 }
 		if work < best_work || (work == best_work && candidate.rank > candidates[best].rank) {
 			best = i
 			best_work = work
@@ -41,6 +39,6 @@ fn (mut backend PollyBackend) choose_sql_scan(spec storage.TypedTableSpec, candi
 
 fn (scan SqlIndexScan) cost_note() string {
 	if scan.entries < 0 { return '' }
-	lookups := if scan.index.stores_full_row() { 0 } else { scan.entries }
+	lookups := if scan.index.can_cover_columns(scan.batch.columns) { 0 } else { scan.entries }
 	return ' ENTRIES ${scan.entries} BASE LOOKUPS ${lookups}'
 }

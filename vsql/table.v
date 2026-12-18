@@ -132,6 +132,7 @@ struct TableOperation {
 	equality            ?ScanEquality
 	equalities          []ScanEquality
 	ranges              []ScanRange
+	scan_columns        []string
 	scan_order          []ScanOrder
 	ordered_plan        ?OrderedScanChoice
 	selector            ?ScanSelector
@@ -179,14 +180,19 @@ fn (mut o TableOperation) open_backend_cursor() !ScanCursor {
 		return error('unknown catalog: ${o.table_name.catalog_name}')
 	}
 	if mut backend := catalog.backend {
-		return backend.open_scan(o.table, ScanRequest{ equality: o.equality, equalities: o.equalities, ranges: o.ranges, order: o.scan_order, ordered_plan: o.ordered_plan, batch_hint: o.batch_hint, selector: o.selector, limit: o.scan_limit })
+		return backend.open_scan(o.table, ScanRequest{ columns: o.scan_columns, equality: o.equality, equalities: o.equalities, ranges: o.ranges, order: o.scan_order, ordered_plan: o.ordered_plan, batch_hint: o.batch_hint, selector: o.selector, limit: o.scan_limit })
 	}
 	return error('table has no external storage backend')
 }
 
 fn (stored BackendRow) sql_row(table Table) !Row {
+	return stored.scan_row(table, [])
+}
+
+fn (stored BackendRow) scan_row(table Table, columns []string) !Row {
 	mut data := map[string]Value{}
 	for col in table.columns {
+		if columns.len > 0 && col.name.sub_entity_name !in columns { continue }
 		data[col.name.id()] = stored.values[col.name.sub_entity_name] or {
 			return error('storage backend omitted column ${col.name}')
 		}
@@ -223,7 +229,7 @@ fn (mut o TableOperation) execute(_ []Row) ![]Row {
 				if !found {
 					break
 				}
-				rows << stored.sql_row(o.table)!
+				rows << stored.scan_row(o.table, o.scan_columns)!
 			}
 		} else {
 			rows = catalog.storage.read_rows(o.table_name)!

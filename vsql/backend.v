@@ -60,6 +60,8 @@ mut:
 
 pub struct ScanRequest {
 pub:
+	// Required SQL columns, including rechecks and sort keys. Empty means all.
+	columns []string
 	equality   ?ScanEquality
 	equalities []ScanEquality
 	ranges []ScanRange

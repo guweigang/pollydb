@@ -837,3 +837,29 @@ The second query already had a selective composite prefix, so the extra
 planning cost increased its P50 by 352 µs. The last query has just one
 eligible index and bypasses range counting. These measurements use warm
 reads and skewed keys. Ordered scans compare only order-compatible paths.
+
+### SQL projection through covering indexes
+
+Run `v -o /tmp/sql-projection scripts/sql_projection_bench.v` and then
+`/tmp/sql-projection`. For the baseline, copy the same driver to `405a4d5`.
+The fixture uses 512 rows with a 2 KiB text column. The index key carries
+`score` and its projected payload stores only `id`. Each prepared query
+checks the returned IDs. The full-row control also checks text length.
+The table shows the median of five alternating baseline and patched runs
+on macOS arm64, in microseconds. Each run discards three warmups and
+measures 31 executions including result consumption.
+
+| Query over score >= 11 | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Select id, 512 rows | 19,480 | 11,424 | 21,917 | 13,342 |
+| Select id, descending score, first 8 | 1,380 | 1,251 | 1,514 | 1,335 |
+| Select id, recheck flag = 1, 256 matches | 19,642 | 18,673 | 21,895 | 20,477 |
+| Select all columns, 512 rows | 23,859 | 23,154 | 28,793 | 25,322 |
+
+The first two queries can read the result and recheck the predicate from
+the index alone. The flag predicate still requires primary reads, though
+it can skip conversion of the text column. The full-row control follows
+the original path and small differences can reflect run-to-run variation.
+The optimization applies to single-table index scans with direct column
+references and fully recognized integer comparisons. Complex expressions
+and unrecognized predicates keep the full row.

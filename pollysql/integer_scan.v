@@ -99,6 +99,17 @@ fn (mut backend PollyBackend) sql_index_scan(spec storage.TypedTableSpec, reques
 			rank: score
 		}
 	}
+	if candidates.len > 0 && request.columns.len > 0 {
+		mut columns := []string{}
+		for name in request.columns {
+			pos := labels.index(name)
+			if pos < 0 || pos >= names.len { return none }
+			columns << names[pos]
+		}
+		for mut candidate in candidates {
+			candidate = SqlIndexScan{ ...candidate, batch: storage.IndexBatchRequest{ ...candidate.batch, columns: columns } }
+		}
+	}
 	return backend.choose_sql_scan(spec, candidates)
 }
 

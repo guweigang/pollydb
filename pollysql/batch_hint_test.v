@@ -11,6 +11,8 @@ import vsql
 struct BatchProbe {
 	PollyBackend
 mut:
+	columns []string
+	base_rows int
 	hint  int
 	first int
 	descriptions int
@@ -30,6 +32,7 @@ fn (mut probe BatchProbe) plan_ordered_scan(table vsql.Table, request vsql.ScanR
 
 fn (mut probe BatchProbe) open_scan(table vsql.Table, request vsql.ScanRequest) !vsql.ScanCursor {
 	if request.ordered_plan != none { probe.received_plans++ }
+	probe.columns = request.columns
 	probe.hint = request.batch_hint
 	probe.first = 0
 	spec := probe.PollyBackend.spec(table)!
@@ -54,7 +57,8 @@ fn (mut cursor BatchProbeCursor) next() !(vsql.BackendRow, bool) {
 	if cursor.probe.first == 0 {
 		cursor.probe.first = cursor.scan.cursor.profile(0, 0, 0, 0).candidate_rows
 	}
-	return cursor.probe.PollyBackend.backend_row(cursor.table, cursor.spec, row)!, true
+	cursor.probe.base_rows = cursor.scan.cursor.profile(0, 0, 0, 0).base_rows
+	return cursor.probe.PollyBackend.scan_row(cursor.table, cursor.spec, row, cursor.probe.columns)!, true
 }
 
 fn test_composite_scan_fetch_sizes_actual_first_batch() ! {
@@ -300,4 +304,71 @@ fn test_competing_sql_indexes_follow_bound_ranges_and_current_transaction() ! {
 	mut restored := stmt.query({'needle':vsql.new_integer_value(1)})!
 	assert (restored.next() or { panic('missing restored match') }).get_int('ID')! == 158
 	assert probe.first == 1
+}
+
+fn test_index_projection_preserves_filter_and_sort_dependencies() ! {
+	root := os.join_path(os.temp_dir(), 'sql-cover-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('scores', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('score', .i64_, false)!,
+		storage.ColumnDef.new('flag', .i64_, false)!,
+		storage.ColumnDef.new('body', .string_, false)!,
+	], ['id'])!
+	index := storage.SchemaIndexDef.covering_projected('by_score', 'score', ['id'])!
+	by_id := storage.SchemaIndexDef.new('by_id', 'id')!
+	db.register_table(storage.TypedTableSpec.new(table, [by_id, index])!)!
+	native := db.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for id in 1 .. 7 {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i64(id))
+		row.set('score', i64(id + 10))
+		row.set('flag', i64(id % 2))
+		row.set('body', 'native ${id}')
+		writes.put('scores', 'native|${id}'.bytes(), row)
+	}
+	native.apply_write_set(mut db, writes, storage.ChunkConfig.default(), storage.CommitMeta{ message: 'scores' })!
+	db.close()!
+	mut probe := &BatchProbe{ PollyBackend: open_repository_backend(root, 'main', 'main', '', false)! }
+	mut sql := vsql.open_backend('POLLYDB', probe)!
+	defer { sql.close() }
+	probe.PollyBackend.connection = sql
+	for select_list, expected in {
+		'id': 'by_score ENTRIES 6 BASE LOOKUPS 0'
+		'*': 'by_id ENTRIES 6 BASE LOOKUPS 6'
+	} {
+		mut explanation := sql.query('EXPLAIN SELECT ' + select_list + ' FROM scores WHERE id>=1 AND score>=11')!
+		mut found := false
+		for row in explanation {
+			if row.get_string('EXPLAIN')!.contains(expected) { found = true }
+		}
+		assert found
+	}
+	mut stmt := sql.prepare('SELECT id AS result_id FROM scores WHERE score>=:lo ORDER BY score DESC FETCH FIRST 2 ROWS ONLY')!
+	for staged in [false, true] {
+		if staged { sql.query('BEGIN')! }
+		mut rows := stmt.query({'lo': vsql.new_integer_value(12)})!
+		mut ids := []int{}
+		for row in rows { ids << row.get_int('RESULT_ID')! }
+		assert ids == [6, 5]
+		assert probe.first == 2 && probe.base_rows == 0
+		assert probe.columns.len == 2 && 'ID' in probe.columns && 'SCORE' in probe.columns
+		rows = sql.query('SELECT id FROM scores WHERE score>=11 AND flag=1 ORDER BY score')!
+		ids.clear()
+		for row in rows { ids << row.get_int('ID')! }
+		assert ids == [1,3,5]
+		assert 'FLAG' in probe.columns && probe.base_rows == 6
+		rows = sql.query('SELECT id FROM scores WHERE score>=11 ORDER BY flag DESC, id FETCH FIRST 1 ROW ONLY')!
+		assert (rows.next() or { panic('missing sorted row') }).get_int('ID')! == 1
+		assert 'FLAG' in probe.columns && probe.base_rows == 6
+		rows = sql.query('SELECT id FROM scores WHERE score>=11 AND flag<>1 ORDER BY score')!
+		assert (rows.next() or { panic('missing filtered row') }).get_int('ID')! == 2
+		assert probe.columns.len == 0 && probe.base_rows == 6
+		rows = sql.query('SELECT * FROM scores WHERE score=14')!
+		assert (rows.next() or { panic('missing full row') }).get_string('BODY')! == 'native 4'
+		assert probe.columns.len == 0 && probe.base_rows == 1
+		if staged { sql.query('ROLLBACK')! }
+	}
 }
