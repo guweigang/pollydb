@@ -936,3 +936,30 @@ text and binary data, and converts fewer values to SQL. Stored Markdown
 references and fixed-point and temporal conversions retain their
 checks. Predicates and sort keys increase the number of required fields.
 The full-row control changed by +0.5% and -1.6% at P50 respectively.
+
+### SQL primary-key checks during INSERT and ON CONFLICT
+
+Build `v -cc tcc -o /tmp/sql-primary scripts/sql_primary_write_bench.v` and
+run `/tmp/sql-primary`. Copy the same driver to baseline `d89051c`. A fresh
+database starts with 1,024 integer primary keys at their SQL physical
+addresses and a 512-byte text column. Each case runs 34 prepared statements
+in the same explicit transaction and checks RETURNING results. The first
+three statements per case are excluded from steady-state percentiles.
+The transaction is rolled back. Timings exclude commit and durable I/O.
+
+| Statement | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| INSERT new key | 9,304 | 1,589 | 29,587 | 23,026 |
+| ON CONFLICT DO NOTHING, existing key | 7,043 | 549 | 8,649 | 610 |
+| ON CONFLICT DO NOTHING, new key | 16,495 | 1,749 | 37,532 | 21,873 |
+
+Values are microseconds, taking the median of five alternating runs on
+macOS arm64. The first INSERT in each run includes the initial full scan
+and took a median 11,042 µs before and 7,774 µs after. Subsequent inserts
+reuse the verified key mapping only while the table definition and tree
+root match. The connection remembers one table and root, with no row map.
+Inserts at fresh logical keys extend the proof. A changed root or schema
+requires verification again. Native rows with opaque addresses fall back
+to ownership maps and may require a second scan after a mismatch.
+Secondary unique constraints and normalized conflict targets keep token
+checks. These results measure primary-key checks on canonical tables.

@@ -42,14 +42,31 @@ fn (mut backend PollyBackend) resolve_insert_conflicts(table vsql.Table, changes
 		return changes
 	}
 	mut owners := map[string]UpsertOwner{}
-	mut cursor := backend.tx.table_cursor(spec.name(), []u8{}, 0)!
-	for {
-		stored, found := cursor.next_row()!
-		if !found {
-			break
+	mut direct := false
+	mut view := storage.TableView{}
+	mut probed := map[string]bool{}
+	// The conflict token and physical key must agree on equality.
+	// CHAR padding, temporal and numeric normalization need the token map.
+	if keys.len == 1 && keys[0].len > 0 && keys[0].map(it.name) == spec.table.primary_key
+		&& keys[0].all(it.typ in [.i64_, .bool_, .string_, .bytes_] && !it.fixed_characters
+			&& it.sql_temporal_kind == .none && it.sql_fixed_kind == .none) {
+		view, direct = backend.primary_lookup(spec)!
+	}
+	if !direct {
+		mut columns := []string{}
+		for key in keys {
+			for col in key {
+				if col.name !in columns { columns << col.name }
+			}
 		}
-		for token in upsert_tokens(stored.data, keys)! {
-			owners[token] = UpsertOwner{ key: stored.primary_key, ambiguous: token in owners }
+		mut cursor := backend.tx.table_cursor(spec.name(), []u8{}, 0)!
+		cursor.project(columns)!
+		for {
+			stored, found := cursor.next_row()!
+			if !found { break }
+			for token in upsert_tokens(stored.data, keys)! {
+				owners[token] = UpsertOwner{ key: stored.primary_key, ambiguous: token in owners }
+			}
 		}
 	}
 
@@ -60,6 +77,9 @@ fn (mut backend PollyBackend) resolve_insert_conflicts(table vsql.Table, changes
 		proposed, _ := backend.convert_write_row(table, spec, change.row.values, none, timestamp)!
 		_ = codec.encode(proposed)!
 		tokens := upsert_tokens(proposed, keys)!
+		if direct && tokens.len > 0 {
+			probe_primary_owner(view, spec.table, proposed, tokens[0], mut owners, mut probed)!
+		}
 		mut conflict := ''
 		for token in tokens {
 			if token in owners {
@@ -95,6 +115,9 @@ fn (mut backend PollyBackend) resolve_insert_conflicts(table vsql.Table, changes
 		}
 		updated_data, _ := backend.convert_write_row(table, spec, updated.values, stored.data, '')!
 		new_tokens := upsert_tokens(updated_data, keys)!
+		if direct && new_tokens.len > 0 {
+			probe_primary_owner(view, spec.table, updated_data, new_tokens[0], mut owners, mut probed)!
+		}
 		owners.delete(conflict)
 		for token in new_tokens {
 			if token in owners {
@@ -143,4 +166,15 @@ fn upsert_tokens(row storage.TypedRowData, keys [][]storage.ColumnDef) ![]string
 		}
 	}
 	return tokens
+}
+
+// Probe each token at most once. Moving a key can vacate it within this
+// statement, so a later row must not rediscover the original owner.
+fn probe_primary_owner(view storage.TableView, table storage.TableDef, row storage.TypedRowData, token string, mut owners map[string]UpsertOwner, mut probed map[string]bool) ! {
+	if token in probed { return }
+	probed[token] = true
+	key := primary_key(table, row)!
+	if view.contains_key(key)! {
+		owners[token] = UpsertOwner{ key: key }
+	}
 }

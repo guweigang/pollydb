@@ -31,6 +31,7 @@ mut:
 	branch_change  ?vsql.BranchChange
 	sequence_used  bool
 	commit_message ?string
+	primary_proof PrimaryLookup
 	savepoints []PollySavepoint
 }
 
@@ -465,6 +466,11 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 	name := spec.name()
 	mut write_set := storage.TypedWriteSet.new()
 	mut keys := SqlWriteKeys{}
+	mut direct := false
+	mut view := storage.TableView{}
+	if spec.table.primary_key.len > 0 && changes.all(it.kind == .insert) {
+		view, direct = backend.primary_lookup(spec)!
+	}
 	mut returned := []vsql.BackendRow{}
 	for change in changes {
 		old_key := change.row.key
@@ -499,10 +505,19 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 			}
 			continue
 		}
-		if !keys.loaded {
+		if !direct && !keys.loaded {
 			keys.load(backend.tx, spec)!
 		}
 		logical := primary_key(spec.table, row)!
+		if direct {
+			if logical.bytestr() in keys.reserved_keys || view.contains_key(logical)! {
+				return duplicate_sql_primary_key(name)
+			}
+			keys.reserved_keys[logical.bytestr()] = true
+			write_set.put(name, logical, row)
+			if return_rows { returned << vsql.BackendRow{ key: logical } }
+			continue
+		}
 		if change.kind == .update {
 			keys.remove(old_key.bytestr())
 		}
@@ -528,6 +543,11 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 	}
 	if write_set.len() > 0 {
 		backend.tx.apply_write_set(write_set, storage.ChunkConfig.default())!
+		if direct {
+			// Every change was a fresh insert at its logical key. Mixed
+			// batches and key moves must be checked again on the next root.
+			backend.primary_proof = PrimaryLookup{backend.tx.transaction().current_tree().root.cid, spec.table}
+		}
 	}
 	for mut item in returned {
 		if item.values.len == 0 {
@@ -586,6 +606,7 @@ mut:
 
 fn (mut keys SqlWriteKeys) load(tx storage.TransactionSession, spec storage.TypedTableSpec) ! {
 	mut cursor := tx.table_cursor(spec.name(), []u8{}, 0)!
+	cursor.project(spec.table.primary_key)!
 	for {
 		stored, found := cursor.next_row()!
 		if !found {

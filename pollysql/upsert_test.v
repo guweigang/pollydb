@@ -114,3 +114,63 @@ fn test_upsert_can_move_a_key_and_insert_a_new_row_at_the_old_key() ! {
 	assert inserted.get_int('QTY')! == 30
 	assert rows.next() == none
 }
+
+fn test_primary_lookup_tracks_roots_savepoints_and_native_collisions() ! {
+	root := os.join_path(os.temp_dir(), 'primary-lookup-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	db.close()!
+	mut backend := open_repository_backend(root, 'main', 'main', '', false)!
+	mut sql := open_sql_backend(mut backend)!
+	defer { sql.close() }
+	sql.query_script('CREATE TABLE items (id BIGINT PRIMARY KEY, qty BIGINT); BEGIN; INSERT INTO items VALUES (1,10),(2,20);')!
+	spec := backend.tx.table_spec('ITEMS')!
+	first := backend.tx.transaction().current_tree().root.cid
+	assert backend.primary_proof.matches(first, spec.table)
+	assert !backend.primary_proof.matches(first, storage.TableDef{ ...spec.table, primary_key: ['QTY'] })
+	backend.create_savepoint()
+	sql.query('INSERT INTO items VALUES (3,30)')!
+	second := backend.tx.transaction().current_tree().root.cid
+	assert first != second && backend.primary_proof.matches(second, spec.table)
+	backend.restore_savepoint(0)
+	backend.discard_savepoints(0)
+	assert !backend.primary_proof.matches(backend.tx.transaction().current_tree().root.cid, spec.table)
+	sql.query('INSERT INTO items VALUES (3,31)')!
+	// Reuse the physical address for 4 to store a different logical key.
+	mut native := storage.TypedRowData.new()
+	native.set('ID', i64(40))
+	native.set('QTY', i64(41))
+	backend.tx.put_rows(spec.name(), {'4': native}, storage.ChunkConfig.default())!
+	assert !backend.primary_proof.matches(backend.tx.transaction().current_tree().root.cid, spec.table)
+	mut rows := sql.query('INSERT INTO items VALUES (40,42),(4,44) ON CONFLICT (id) DO NOTHING RETURNING id')!
+	assert (rows.next() or { panic('missing displaced row') }).get_int('ID')! == 4
+	assert rows.next() == none
+	assert backend.tx.get_row(spec.name(), '4'.bytes())!.data.get('ID')! == storage.ColumnValue(i64(40))
+	assert !backend.primary_proof.matches(backend.tx.transaction().current_tree().root.cid, spec.table)
+	assert backend.tx.count_rows(spec.name())! == 5
+	sql.query('ROLLBACK')!
+}
+
+fn test_primary_probes_detect_duplicate_batches_and_moved_conflicts() ! {
+	root := os.join_path(os.temp_dir(), 'primary-duplicates-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut sql := create_database(root, CreateOptions{})!
+	defer { sql.close() }
+	sql.query_script('CREATE TABLE pairs (a BIGINT, b BIGINT, qty BIGINT, PRIMARY KEY(a,b)); INSERT INTO pairs VALUES (1,1,10),(1,2,20);')!
+	for statement in [
+		'INSERT INTO pairs VALUES (1,3,30),(1,3,31)',
+		'INSERT INTO pairs VALUES (1,3,30),(1,2,21)',
+		'INSERT INTO pairs VALUES (1,1,11) ON CONFLICT (a,b) DO UPDATE SET b=2',
+	] {
+		mut duplicate := false
+		sql.query(statement) or {
+			assert err.code() == vsql.sqlstate_to_int('23505'), err.msg()
+			duplicate = true
+		}
+		assert duplicate
+	}
+	mut rows := sql.query('SELECT qty FROM pairs ORDER BY b')!
+	mut values := []int{}
+	for row in rows { values << row.get_int('QTY')! }
+	assert values == [10,20]
+}

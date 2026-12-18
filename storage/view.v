@@ -195,6 +195,15 @@ pub fn (view TableView) get(primary_key []u8) !TableRow {
 	return decode_table_row(view, item)
 }
 
+// Check membership without copying the row. Missing nodes are errors.
+pub fn (view TableView) contains_key(primary_key []u8) !bool {
+	if view.tree.root.cid == '' { return false }
+	key := view.key_for(primary_key)
+	layout, _ := view.tree.lookup_leaf(key)!
+	idx := layout.bound_index(key, false)
+	return idx < layout.item_count && layout.key_view(idx) == key
+}
+
 pub fn (view TableView) has(primary_key []u8) bool {
 	return view.tree.has(view.key_for(primary_key))
 }

@@ -1178,20 +1178,13 @@ pub fn (tree Tree) items() ![]KVPair {
 	return items
 }
 
-pub fn (tree Tree) get(key []u8) !KVPair {
+fn (tree Tree) lookup_leaf(key []u8) !(NodeLayout, bool) {
 	mut node := tree.root_node()!
 	mut rightmost := true
 	for {
 		layout := NodeLayout.from_bytes(node.data)!
 		if layout.kind == .leaf {
-			idx := layout.bound_index(key, false)
-			if rightmost && idx == layout.item_count {
-				return error('lower bound not found: ${key.bytestr()}')
-			}
-			if idx == layout.item_count || layout.key_view(idx) != key {
-				return error('key not found: ${key.bytestr()}')
-			}
-			return layout.copy_item(idx)
+			return layout, rightmost
 		}
 		if layout.item_count == 0 {
 			return error('internal node has no children: ${node.cid}')
@@ -1202,6 +1195,18 @@ pub fn (tree Tree) get(key []u8) !KVPair {
 		node = tree.nodes.get(cid) or { return error('path node not found: ${cid}') }
 	}
 	return error('unreachable tree lookup state')
+}
+
+pub fn (tree Tree) get(key []u8) !KVPair {
+	layout, rightmost := tree.lookup_leaf(key)!
+	idx := layout.bound_index(key, false)
+	if rightmost && idx == layout.item_count {
+		return error('lower bound not found: ${key.bytestr()}')
+	}
+	if idx == layout.item_count || layout.key_view(idx) != key {
+		return error('key not found: ${key.bytestr()}')
+	}
+	return layout.copy_item(idx)
 }
 
 pub fn Tree.lookup_in_store(root_cid string, key []u8, mut node_store NodeStore) !KVPair {

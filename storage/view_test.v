@@ -203,3 +203,22 @@ fn test_split_table_view_materialize_mixed_tree_roundtrips_rows_and_indexes() {
 	assert row.primary_key.bytestr() == '001'
 	assert entry.primary_key.bytestr() == '001'
 }
+
+fn test_table_membership_distinguishes_absence_from_missing_nodes() ! {
+	empty := TableView.new(Tree{}, 'items')
+	assert !empty.contains_key('key'.bytes())!
+	mut items := []KVPair{}
+	for i in 0 .. 100 {
+		items << KVPair{ key: empty.key_for('${i:03}'.bytes()), value: 'value'.bytes() }
+	}
+	tree := Tree.build(items, ChunkConfig{ min_size: 64, max_size: 128, mask: 0 })!
+	view := TableView.new(tree, 'items')
+	for key in ['000','056','099'] { assert view.contains_key(key.bytes())! }
+	for key in ['','0000','050a','100'] { assert !view.contains_key(key.bytes())! }
+	missing := TableView.new(Tree{root: tree.root}, 'items')
+	missing.contains_key('056'.bytes()) or {
+		assert err.msg().contains('root node not found')
+		return
+	}
+	assert false, 'missing node treated as absent key'
+}
