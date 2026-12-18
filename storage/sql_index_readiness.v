@@ -102,7 +102,8 @@ pub fn (mut database PersistentDatabase) sql_index_covers_all_rows(spec TypedTab
 	row_root := typed_index_reader_row_root_cid(commit, table, commit.root_cid)
 	index_root := typed_index_reader_index_root_cid(commit, table, index.name, commit.root_cid)
 	row_count := index_range_count(row_root, rows, prefix_upper_bound(rows)!, mut database.engine.repository.node_store, mut database.index_counts)!
-	entry_count := index_range_count(index_root, entries, prefix_upper_bound(entries)!, mut database.engine.repository.node_store, mut database.index_counts)!
+	source_root, mut source := database.snapshot_index_source(spec.table, index, row_root, index_root)!
+	entry_count := index_range_count(source_root, entries, prefix_upper_bound(entries)!, mut source, mut database.index_counts)!
 	return row_count == entry_count
 }
 

@@ -129,6 +129,10 @@ pub fn (mut tx Transaction) register_table(spec TableSpec) ! {
 	if spec.name in tx.specs {
 		return error('table already registered: ${spec.name}')
 	}
+	if spec.indexes.len > 0 {
+		schema := SchemaView.new(TableView.new(tx.tree, spec.name), spec.codec)
+		tx.tree = upgrade_raw_indexes(schema, spec.indexes)!.table.tree
+	}
 	tx.specs[spec.name] = spec
 }
 

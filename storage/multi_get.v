@@ -83,12 +83,12 @@ fn read_primary_rows(root string, prefix []u8, codec TypedRowCodec, primary_keys
 	return rows
 }
 
-fn (mut reader BranchIndexReader) rows_from_index_items(items []KVPair, columns []string, exact_len int) ![]TypedSchemaRow {
-	rows, _ := reader.rows_from_index_items_counted(items, columns, exact_len)!
+fn (mut reader BranchIndexReader) rows_from_index_items(items []KVPair, columns []string) ![]TypedSchemaRow {
+	rows, _ := reader.rows_from_index_items_counted(items, columns)!
 	return rows
 }
 
-fn (mut reader BranchIndexReader) rows_from_index_items_counted(items []KVPair, columns []string, exact_len int) !([]TypedSchemaRow, int) {
+fn (mut reader BranchIndexReader) rows_from_index_items_counted(items []KVPair, columns []string) !([]TypedSchemaRow, int) {
 	tuple := reader.index.composite_projection(reader.codec.table, columns)
 	key_only := reader.index.key_covers_columns(reader.index_column, columns)
 	can_cover := if columns.len == 0 {
@@ -101,17 +101,16 @@ fn (mut reader BranchIndexReader) rows_from_index_items_counted(items []KVPair, 
 	mut positions := []int{}
 	for i, item in items {
 		suffix := item.key[reader.index_prefix.len..]
-		separator := index_separator(suffix, reader.index_column, exact_len)!
-		key := suffix[separator + 1..]
+		encoded, key := split_index_suffix(suffix)!
 		if key_only {
 			mut data := TypedRowData.new()
-			decode_index_column(mut data, reader.index_column, suffix[..separator])!
+			decode_index_column(mut data, reader.index_column, encoded)!
 			rows[i] = TypedSchemaRow{ primary_key: key.clone(), data: data }
 		} else if tuple.available(item.value) {
-			data := tuple.decode(reader.codec, suffix[..separator], item.value)!
+			data := tuple.decode(reader.codec, encoded, item.value)!
 			rows[i] = TypedSchemaRow{ primary_key: key.clone(), data: data }
 		} else if can_cover && item.value.len > 0 {
-			rows[i] = TypedSchemaRow{ primary_key: key.clone(), data: reader.codec.decode_index_projection(reader.index, suffix[..separator], item.value, columns)! }
+			rows[i] = TypedSchemaRow{ primary_key: key.clone(), data: reader.codec.decode_index_projection(reader.index, encoded, item.value, columns)! }
 		} else {
 			keys << key
 			positions << i

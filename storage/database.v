@@ -651,7 +651,7 @@ fn database_row_key_with_prefix(prefix []u8, primary_key []u8) []u8 {
 }
 
 fn database_index_entry_prefix(table_name string, index_name string) []u8 {
-	return 'i|${table_name}|${index_name}|'.bytes()
+	return encode_index_prefix(table_name, index_name)
 }
 
 fn bytes_has_prefix(data []u8, prefix []u8) bool {
@@ -666,7 +666,7 @@ fn merge_key_scope(key string) (string, string, string) {
 	if parts.len >= 3 && parts[0] == 't' {
 		return 'row', parts[1], ''
 	}
-	if parts.len >= 4 && parts[0] == 'i' {
+	if parts.len >= 4 && parts[0] in ['i', 'i2'] {
 		return 'index', parts[1], parts[2]
 	}
 	return 'raw', '', ''
@@ -4871,9 +4871,9 @@ pub fn (mut database PersistentDatabase) merge_into_working_set(mut set TypedWor
 	ours_commit := database.engine.repository.commit_store.get(set.base_commit_cid)!
 	theirs_commit := database.engine.repository.repo.checkout(theirs_branch, mut
 		database.engine.repository.commit_store)!
-	base_tree := Tree.load(base_commit.root_cid, mut database.engine.repository.node_store)!
+	base_tree := upgrade_index_tree(Tree.load(base_commit.root_cid, mut database.engine.repository.node_store)!, set.specs, database.root_dir, cfg)!
 	ours_tree := set.transaction().current_tree()
-	theirs_tree := Tree.load(theirs_commit.root_cid, mut database.engine.repository.node_store)!
+	theirs_tree := upgrade_index_tree(Tree.load(theirs_commit.root_cid, mut database.engine.repository.node_store)!, set.specs, database.root_dir, cfg)!
 	merge_progress_log('   -> merge stage: three_way_merge')
 	mut merge_sw := time.new_stopwatch()
 	merge_result := three_way_merge(base_commit, ours_commit, theirs_commit, base_tree, ours_tree,
@@ -5131,8 +5131,10 @@ pub fn (session DatabaseSession) index_reader(mut database PersistentDatabase, t
 	}
 	root_cid := commit.root_cid
 	row_root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), root_cid)
-	index_root_cid := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
+	stored_root := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
 	column := target_index.value_column(spec.table)!
+	index_root_cid, source := database.snapshot_index_source(spec.table, target_index,
+		row_root_cid, stored_root)!
 	return BranchIndexReader{
 		branch_name:    session.branch_name
 		spec:           spec
@@ -5144,7 +5146,7 @@ pub fn (session DatabaseSession) index_reader(mut database PersistentDatabase, t
 		row_prefix:     database_table_row_prefix(spec.table.storage_name())
 		index_prefix:   database_index_entry_prefix(spec.table.storage_name(), target_index.name)
 		index_column:   column
-		node_store:     database.engine.repository.node_store
+		node_store:     source
 	}
 }
 
@@ -5165,8 +5167,10 @@ pub fn (mut database PersistentDatabase) snapshot_index_reader_for_commit(commit
 	commit := database.engine.commit_by_cid(commit_cid)!
 	root_cid := commit.root_cid
 	row_root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), root_cid)
-	index_root_cid := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
+	stored_root := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), index_name, root_cid)
 	column := target_index.value_column(spec.table)!
+	index_root_cid, source := database.snapshot_index_source(spec.table, target_index,
+		row_root_cid, stored_root)!
 	return SnapshotIndexReader{
 		commit_cid:     commit_cid
 		root_cid:       root_cid
@@ -5178,7 +5182,7 @@ pub fn (mut database PersistentDatabase) snapshot_index_reader_for_commit(commit
 		row_prefix:     database_table_row_prefix(spec.table.storage_name())
 		index_prefix:   database_index_entry_prefix(spec.table.storage_name(), target_index.name)
 		index_column:   column
-		node_store:     database.engine.repository.node_store
+		node_store:     source
 	}
 }
 
@@ -6328,225 +6332,41 @@ fn typed_scan_rows_by_index(view TypedIndexedSchemaView, index_name string, requ
 	column := target_index.value_column(view.schema.codec.table)!
 	index_view := view.index_view_by_name(index_name)!
 	mut rows := []TypedSchemaRow{}
-	match request.mode {
-		.all {
-			if request.reverse {
-				end_index_key := if request.has_value {
-					TypedValueEncoder.encode_index_value(request.value, column)!
-				} else {
-					[]u8{}
-				}
-				mut cursor := index_view.reverse_cursor([]u8{}, []u8{}, end_index_key,
-					request.start_primary_key, request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if request.has_value {
-						value_cmp := compare_key_bytes(entry.index_key, end_index_key)
-						if value_cmp > 0 {
-							_ = cursor.next()!
-							continue
-						}
-						if value_cmp == 0 && request.start_primary_key.len > 0
-							&& compare_key_bytes(entry.primary_key, request.start_primary_key) >= 0 {
-							_ = cursor.next()!
-							continue
-						}
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			} else {
-				start_index_key := if request.has_value {
-					TypedValueEncoder.encode_index_value(request.value, column)!
-				} else {
-					[]u8{}
-				}
-				mut cursor := index_view.cursor(start_index_key, request.start_primary_key,
-					request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if request.has_value {
-						value_cmp := compare_key_bytes(entry.index_key, start_index_key)
-						if value_cmp < 0 {
-							_ = cursor.next()!
-							continue
-						}
-						if value_cmp == 0 && request.start_primary_key.len > 0
-							&& compare_key_bytes(entry.primary_key, request.start_primary_key) <= 0 {
-							_ = cursor.next()!
-							continue
-						}
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			}
-		}
-		.exact {
-			encoded := TypedValueEncoder.encode_index_value(request.value, column)!
-			mut cursor := index_view.cursor(encoded, request.start_primary_key, request.limit)!
-			for {
-				if request.limit > 0 && rows.len >= request.limit {
-					break
-				}
-				entry := cursor.peek() or { break }
-				if compare_key_bytes(entry.index_key, encoded) != 0 {
-					break
-				}
-				rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-					request.columns)!
-			}
-		}
-		.prefix {
-			encoded := TypedValueEncoder.encode_index_prefix(request.value, column)!
-			if request.reverse {
-				mut cursor := index_view.reverse_prefix_cursor(encoded, request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if !has_prefix_bytes(entry.index_key, encoded) {
-						break
-					}
-					if request.start_primary_key.len > 0
-						&& compare_key_bytes(entry.primary_key, request.start_primary_key) > 0 {
-						_ = cursor.next()!
-						continue
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			} else {
-				mut cursor := index_view.prefix_cursor(encoded, 0)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if !has_prefix_bytes(entry.index_key, encoded) {
-						break
-					}
-					if request.start_primary_key.len > 0
-						&& compare_key_bytes(entry.primary_key, request.start_primary_key) < 0 {
-						_ = cursor.next()!
-						continue
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			}
-		}
-		.after {
-			encoded := TypedValueEncoder.encode_index_value(request.value, column)!
-			if request.reverse {
-				mut cursor := index_view.reverse_cursor(encoded, request.start_primary_key, []u8{},
-					[]u8{}, request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if compare_key_bytes(entry.index_key, encoded) <= 0 {
-						_ = cursor.next()!
-						continue
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			} else {
-				mut cursor := index_view.cursor(encoded, request.start_primary_key, request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if compare_key_bytes(entry.index_key, encoded) <= 0 {
-						_ = cursor.next()!
-						continue
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			}
-		}
-		.before {
-			encoded := TypedValueEncoder.encode_index_value(request.value, column)!
-			if request.reverse {
-				mut cursor := index_view.reverse_cursor([]u8{}, []u8{}, encoded,
-					request.start_primary_key, request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if compare_key_bytes(entry.index_key, encoded) >= 0 {
-						_ = cursor.next()!
-						continue
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			} else {
-				mut cursor := index_view.cursor([]u8{}, []u8{}, 0)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if compare_key_bytes(entry.index_key, encoded) >= 0 {
-						break
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			}
-		}
-		.between {
-			encoded_start := TypedValueEncoder.encode_index_value(request.value, column)!
-			encoded_end := TypedValueEncoder.encode_index_value(request.second_value, column)!
-			if request.reverse {
-				mut cursor := index_view.reverse_cursor(encoded_start, request.start_primary_key,
-					encoded_end, []u8{}, request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if compare_key_bytes(entry.index_key, encoded_start) < 0 {
-						break
-					}
-					if compare_key_bytes(entry.index_key, encoded_end) > 0 {
-						_ = cursor.next()!
-						continue
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			} else {
-				mut cursor := index_view.cursor(encoded_start, request.start_primary_key,
-					request.limit)!
-				for {
-					if request.limit > 0 && rows.len >= request.limit {
-						break
-					}
-					entry := cursor.peek() or { break }
-					if compare_key_bytes(entry.index_key, encoded_end) > 0 {
-						break
-					}
-					rows << typed_schema_row_from_index_entry(view, target_index, cursor.next()!,
-						request.columns)!
-				}
-			}
-		}
+	op := match request.mode {
+		.all { 'ordered' }
+		.exact { 'eq' }
+		.prefix { 'prefix' }
+		.after { 'after' }
+		.before { 'before' }
+		.between { 'between' }
 	}
-
+	bounds := new_index_batch(index_view.entry_prefix(), target_index, column, IndexBatchRequest{
+		op: op
+		value: request.value
+		second: request.second_value
+		reverse: request.reverse
+		has_anchor: request.mode == .all && request.has_value
+		anchor: request.value
+		primary_key: request.start_primary_key
+	})!
+	if bounds.done { return rows }
+	mut cursor := if request.reverse {
+		index_view.tree.reverse_cursor(bounds.start, bounds.end, 0)!
+	} else {
+		index_view.tree.cursor(bounds.start, bounds.end, 0)!
+	}
+	for request.limit <= 0 || rows.len < request.limit {
+		item := cursor.next() or {
+			if err.msg() == 'iterator exhausted' { break }
+			return err
+		}
+		entry := decode_index_entry(index_view, item)!
+		if request.mode in [.prefix, .exact] && request.start_primary_key.len > 0 {
+			cmp := compare_key_bytes(entry.primary_key, request.start_primary_key)
+			if (request.reverse && cmp > 0) || (!request.reverse && cmp < 0) { continue }
+		}
+		rows << typed_schema_row_from_index_entry(view, target_index, entry, request.columns)!
+	}
 	return rows
 }
 
@@ -6654,9 +6474,7 @@ pub fn (mut reader BranchTableReader) get_row_with_stats(primary_key []u8) !Stor
 
 pub fn (mut reader BranchIndexReader) find_rows(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << [u8(`|`)]
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	primary_keys := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
@@ -6665,9 +6483,7 @@ pub fn (mut reader BranchIndexReader) find_rows(value ColumnValue, limit int) ![
 
 pub fn (mut reader BranchIndexReader) find_rows_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << [u8(`|`)]
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	primary_keys := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
@@ -6676,16 +6492,13 @@ pub fn (mut reader BranchIndexReader) find_rows_projected(value ColumnValue, lim
 
 pub fn (mut reader BranchIndexReader) find_rows_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut primary_keys := [][]u8{cap: suffixes.len}
 	for suffix in suffixes {
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		primary_keys << primary_key
 	}
 	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
@@ -6694,16 +6507,13 @@ pub fn (mut reader BranchIndexReader) find_rows_prefix(value ColumnValue, limit 
 
 pub fn (mut reader BranchIndexReader) find_rows_prefix_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut primary_keys := [][]u8{cap: suffixes.len}
 	for suffix in suffixes {
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		primary_keys << primary_key
 	}
 	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
@@ -6713,13 +6523,13 @@ pub fn (mut reader BranchIndexReader) find_rows_prefix_projected(value ColumnVal
 fn (mut reader BranchIndexReader) find_rows_projected_in_key_range(start_key []u8, end_key []u8, limit int, columns []string, reverse bool) ![]TypedSchemaRow {
 	items := Tree.ordered_scan_in_byte_store(reader.index_root_cid, start_key, end_key, limit,
 		reverse, mut reader.node_store)!
-	return reader.rows_from_index_items(items, columns, 0)
+	return reader.rows_from_index_items(items, columns)
 }
 
 fn (mut reader BranchIndexReader) find_rows_in_key_range(start_key []u8, end_key []u8, limit int, reverse bool) ![]TypedSchemaRow {
 	items := Tree.ordered_scan_in_byte_store(reader.index_root_cid, start_key, end_key, limit,
 		reverse, mut reader.node_store)!
-	return reader.rows_from_index_items(items, []string{}, 0)
+	return reader.rows_from_index_items(items, []string{})
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_ordered(start_value ColumnValue, has_start_value bool, start_primary_key []u8, limit int, reverse bool) ![]TypedSchemaRow {
@@ -6730,51 +6540,41 @@ pub fn (mut reader BranchIndexReader) find_rows_ordered(start_value ColumnValue,
 
 pub fn (mut reader BranchIndexReader) find_rows_prefix_reverse(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	return reader.find_rows_in_key_range(prefix, prefix_upper_bound(prefix)!, limit, true)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_prefix_reverse_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	return reader.find_rows_projected_in_key_range(prefix, prefix_upper_bound(prefix)!, limit,
 		columns, true)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_after_projected(value ColumnValue, limit int, columns []string, reverse bool) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut entry_prefix := reader.index_prefix.clone()
-	entry_prefix << encoded
-	entry_prefix << [u8(`|`)]
+	entry_prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	return reader.find_rows_projected_in_key_range(prefix_upper_bound(entry_prefix)!,
 		prefix_upper_bound(reader.index_prefix)!, limit, columns, reverse)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_after(value ColumnValue, limit int, reverse bool) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut entry_prefix := reader.index_prefix.clone()
-	entry_prefix << encoded
-	entry_prefix << [u8(`|`)]
+	entry_prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	return reader.find_rows_in_key_range(prefix_upper_bound(entry_prefix)!,
 		prefix_upper_bound(reader.index_prefix)!, limit, reverse)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_before_projected(value ColumnValue, limit int, columns []string, reverse bool) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut entry_prefix := reader.index_prefix.clone()
-	entry_prefix << encoded
-	entry_prefix << [u8(`|`)]
+	entry_prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	return reader.find_rows_projected_in_key_range(reader.index_prefix, entry_prefix, limit,
 		columns, reverse)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_before(value ColumnValue, limit int, reverse bool) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut entry_prefix := reader.index_prefix.clone()
-	entry_prefix << encoded
-	entry_prefix << [u8(`|`)]
+	entry_prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	return reader.find_rows_in_key_range(reader.index_prefix, entry_prefix, limit, reverse)
 }
 
@@ -6784,12 +6584,8 @@ pub fn (mut reader BranchIndexReader) find_rows_between_projected(start_value Co
 	if compare_key_bytes(encoded_start, encoded_end) > 0 {
 		return []TypedSchemaRow{}
 	}
-	mut start_prefix := reader.index_prefix.clone()
-	start_prefix << encoded_start
-	start_prefix << [u8(`|`)]
-	mut end_prefix := reader.index_prefix.clone()
-	end_prefix << encoded_end
-	end_prefix << [u8(`|`)]
+	start_prefix := build_index_entry_key(reader.index_prefix, encoded_start, [])
+	end_prefix := build_index_entry_key(reader.index_prefix, encoded_end, [])
 	return reader.find_rows_projected_in_key_range(start_prefix, prefix_upper_bound(end_prefix)!,
 		limit, columns, reverse)
 }
@@ -6800,21 +6596,15 @@ pub fn (mut reader BranchIndexReader) find_rows_between(start_value ColumnValue,
 	if compare_key_bytes(encoded_start, encoded_end) > 0 {
 		return []TypedSchemaRow{}
 	}
-	mut start_prefix := reader.index_prefix.clone()
-	start_prefix << encoded_start
-	start_prefix << [u8(`|`)]
-	mut end_prefix := reader.index_prefix.clone()
-	end_prefix << encoded_end
-	end_prefix << [u8(`|`)]
+	start_prefix := build_index_entry_key(reader.index_prefix, encoded_start, [])
+	end_prefix := build_index_entry_key(reader.index_prefix, encoded_end, [])
 	return reader.find_rows_in_key_range(start_prefix, prefix_upper_bound(end_prefix)!, limit,
 		reverse)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_covering(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << [u8(`|`)]
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut rows := []TypedSchemaRow{cap: items.len}
@@ -6842,18 +6632,15 @@ pub fn (mut reader BranchIndexReader) find_rows_covering(value ColumnValue, limi
 
 pub fn (mut reader BranchIndexReader) find_rows_covering_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << [u8(`|`)]
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	return reader.rows_from_index_items(items, columns, encoded.len)
+	return reader.rows_from_index_items(items, columns)
 }
 
 pub fn (mut reader BranchIndexReader) find_rows_covering_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut rows := []TypedSchemaRow{cap: items.len}
@@ -6867,10 +6654,8 @@ pub fn (mut reader BranchIndexReader) find_rows_covering_prefix(value ColumnValu
 	}
 	for item in items {
 		suffix := item.key[prefix.len..]
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		if item.value.len > 0 {
 			rows << TypedSchemaRow{
 				primary_key: primary_key
@@ -6885,11 +6670,10 @@ pub fn (mut reader BranchIndexReader) find_rows_covering_prefix(value ColumnValu
 
 pub fn (mut reader BranchIndexReader) find_rows_covering_prefix_projected(value ColumnValue, limit int, columns []string) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
-	return reader.rows_from_index_items(items, columns, 0)
+	return reader.rows_from_index_items(items, columns)
 }
 
 fn branch_index_scan_bounds(mut reader BranchIndexReader, start_value ColumnValue, has_start_value bool, start_primary_key []u8, reverse bool) !([]u8, []u8) {
@@ -6899,9 +6683,7 @@ fn branch_index_scan_bounds(mut reader BranchIndexReader, start_value ColumnValu
 		return range_start, range_end
 	}
 	encoded := TypedValueEncoder.encode_index_value(start_value, reader.index_column)!
-	mut entry_prefix := reader.index_prefix.clone()
-	entry_prefix << encoded
-	entry_prefix << [u8(`|`)]
+	entry_prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	if reverse {
 		if start_primary_key.len > 0 {
 			return range_start, build_index_entry_key(reader.index_prefix, encoded,
@@ -6910,8 +6692,9 @@ fn branch_index_scan_bounds(mut reader BranchIndexReader, start_value ColumnValu
 		return range_start, prefix_upper_bound(entry_prefix)!
 	}
 	if start_primary_key.len > 0 {
-		return prefix_upper_bound(build_index_entry_key(reader.index_prefix, encoded,
-			start_primary_key))!, range_end
+		mut next := build_index_entry_key(reader.index_prefix, encoded, start_primary_key)
+		next << u8(0)
+		return next, range_end
 	}
 	return entry_prefix, range_end
 }
@@ -6927,7 +6710,7 @@ pub fn (mut reader BranchIndexReader) find_rows_covering_ordered_projected_with_
 		start_primary_key, reverse)!
 	items, stats := Tree.ordered_scan_in_byte_store_with_stats(reader.index_root_cid, start_key,
 		end_key, limit, reverse, mut reader.node_store)!
-	return reader.rows_from_index_items(items, columns, 0)!, stats
+	return reader.rows_from_index_items(items, columns)!, stats
 }
 
 pub fn (mut reader SnapshotTableReader) get_row(primary_key []u8) !TypedSchemaRow {
@@ -6979,9 +6762,7 @@ pub fn (mut reader SnapshotTableReader) scan_rows_from(start_primary_key []u8, l
 
 pub fn (mut reader SnapshotIndexReader) find_rows(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << [u8(`|`)]
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	primary_keys := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
@@ -6990,16 +6771,13 @@ pub fn (mut reader SnapshotIndexReader) find_rows(value ColumnValue, limit int) 
 
 pub fn (mut reader SnapshotIndexReader) find_rows_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut primary_keys := [][]u8{cap: suffixes.len}
 	for suffix in suffixes {
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		primary_keys << primary_key
 	}
 	return read_primary_rows(reader.row_root_cid, reader.row_prefix, reader.codec, primary_keys,
@@ -7014,9 +6792,7 @@ pub fn (mut reader SnapshotIndexReader) find_rows_prefix_from(value ColumnValue,
 
 pub fn (mut reader SnapshotIndexReader) find_rows_covering(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << [u8(`|`)]
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut rows := []TypedSchemaRow{cap: items.len}
@@ -7044,8 +6820,7 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering(value ColumnValue, li
 
 pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix(value ColumnValue, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, limit, mut
 		reader.node_store)!
 	mut rows := []TypedSchemaRow{cap: items.len}
@@ -7059,10 +6834,8 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix(value ColumnVa
 	}
 	for item in items {
 		suffix := item.key[prefix.len..]
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		if item.value.len > 0 {
 			rows << TypedSchemaRow{
 				primary_key: primary_key
@@ -7077,8 +6850,7 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix(value ColumnVa
 
 pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_from(value ColumnValue, start_primary_key []u8, limit int) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, 0, mut
 		reader.node_store)!
 	mut rows := []TypedSchemaRow{}
@@ -7092,10 +6864,8 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_from(value Col
 	}
 	for item in items {
 		suffix := item.key[prefix.len..]
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		if start_primary_key.len > 0 && bytes_compare(primary_key, start_primary_key) < 0 {
 			continue
 		}
@@ -7104,9 +6874,9 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_from(value Col
 				primary_key: primary_key
 				data:        reader.codec.decode(item.value)!
 			}
-			continue
+		} else {
+			rows << table_reader.get_row(primary_key)!
 		}
-		rows << table_reader.get_row(primary_key)!
 		if limit > 0 && rows.len >= limit {
 			break
 		}
@@ -7116,8 +6886,7 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_from(value Col
 
 pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_projected_from(value ColumnValue, start_primary_key []u8, limit int, columns []string) ![]TypedSchemaRow {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	items := Tree.prefix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, 0, mut
 		reader.node_store)!
 	mut rows := []TypedSchemaRow{}
@@ -7131,10 +6900,8 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_projected_from
 	}
 	for item in items {
 		suffix := item.key[prefix.len..]
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		if start_primary_key.len > 0 && bytes_compare(primary_key, start_primary_key) < 0 {
 			continue
 		}
@@ -7165,16 +6932,13 @@ pub fn (mut reader SnapshotIndexReader) find_rows_covering_prefix_projected_from
 
 pub fn (mut reader SnapshotIndexReader) prefix_primary_keys_from(value ColumnValue, start_primary_key []u8, limit int) ![][]u8 {
 	encoded := TypedValueEncoder.encode_index_prefix(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
+	prefix := index_component_prefix(reader.index_prefix, encoded)
 	suffixes := Tree.suffix_scan_in_byte_store(reader.index_root_cid, prefix, prefix, 0, mut
 		reader.node_store)!
 	mut primary_keys := [][]u8{}
 	for suffix in suffixes {
-		separator_idx := bytes_index_byte(suffix, `|`) or {
-			return error('invalid index key without primary-key separator')
-		}
-		primary_key := suffix[separator_idx + 1..].clone()
+		_, raw_key := split_index_suffix(suffix)!
+		primary_key := raw_key.clone()
 		if start_primary_key.len > 0 && bytes_compare(primary_key, start_primary_key) < 0 {
 			continue
 		}

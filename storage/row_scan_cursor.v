@@ -80,9 +80,7 @@ pub fn (mut reader BranchTableReader) scan_cursor(limit int) !BranchRowScanCurso
 
 pub fn (mut reader BranchIndexReader) equality_cursor(value ColumnValue, limit int) !BranchRowScanCursor {
 	encoded := TypedValueEncoder.encode_index_value(value, reader.index_column)!
-	mut prefix := reader.index_prefix.clone()
-	prefix << encoded
-	prefix << u8(`|`)
+	prefix := build_index_entry_key(reader.index_prefix, encoded, [])
 	cursor := ByteStorePrefixCursor.new(reader.index_root_cid, prefix, limit, mut reader.node_store)!
 	return BranchRowScanCursor{
 		row_root_cid: reader.row_root_cid
@@ -141,9 +139,7 @@ pub fn (session TransactionSession) equality_index_cursor(table_name string, ind
 		if index.name == index_name {
 			encoded := TypedValueEncoder.encode_index_value(value, index.value_column(view.schema.codec.table)!)!
 			index_view := view.index_view_by_name(index_name)!
-			mut prefix := index_view.entry_prefix()
-			prefix << encoded
-			prefix << u8(`|`)
+			prefix := build_index_entry_key(index_view.entry_prefix(), encoded, [])
 			return TransactionIndexScanCursor{
 				view:    view
 				index:   index

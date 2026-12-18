@@ -4173,11 +4173,7 @@ fn encode_table_row_key(table_name string, primary_key []u8) []u8 {
 }
 
 fn encode_index_entry_key(table_name string, index_name string, index_key []u8, primary_key []u8) []u8 {
-	mut out := 'i|${table_name}|${index_name}|'.bytes()
-	out << index_key
-	out << [u8(`|`)]
-	out << primary_key
-	return out
+	return storage.IndexView.new(storage.Tree{}, table_name, index_name).key_for(index_key, primary_key)
 }
 
 fn min_int(a int, b int) int {

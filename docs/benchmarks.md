@@ -1077,3 +1077,41 @@ Local batches mostly exercise the same dense scan, so their timing changes
 should be interpreted cautiously. The largest scattered working set exceeds
 the default 2 MiB cache and its P95 changed little. This optimization
 reduces comparisons, leaving node I/O unchanged.
+
+### V2 secondary index key framing
+
+Compare `2e9be60` and V2 with the same
+[driver](../scripts/index_encoding_bench.v) in each checkout. Compile with
+`v -prod -o /tmp/v1 scripts/index_encoding_bench.v` on the baseline and
+use `/tmp/v2` on the new checkout. The following order balances warm-up
+and run-order effects.
+
+```sh
+for i in 1 2 3 4 5 6 7 8; do
+    /tmp/v1 && /tmp/v2 && /tmp/v2 && /tmp/v1 || exit 1
+done
+```
+
+On macOS arm64, V 0.5.3 03f4255, each process created an empty database
+and wrote 10,000 rows with a covering string index and a plain integer
+index in one commit. Each read case used three warmups and 101 timed calls.
+The table gives medians across 16 fresh processes per version. Read times
+include opening the reader and fetching the results. The driver verifies
+the exact primary keys outside the timed region.
+
+| Measurement | V1 | V2 | Change |
+| --- | ---: | ---: | ---: |
+| 20,000 physical secondary keys, bytes | 680,000 | 770,296 | +13.3% |
+| Batch write including commit, ms | 89.42 | 90.65 | +1.4% |
+| 64-row string range P50 / P95, µs | 43.5 / 47 | 45 / 50 | +3.4% / +6.4% |
+| Integer equality P50 / P95, µs | 6 / 7 | 6 / 7 | unchanged |
+
+Key bytes exclude values, node metadata and journal records. Both versions
+can represent this fixture without collisions. V2 adds a namespace byte,
+a second terminator byte and one extra byte for each zero in a logical
+index value. The small positive integers here have many leading zero bytes
+in their sortable encoding. The space cost depends on the value distribution.
+These measurements exclude legacy reconstruction. A V1 snapshot reader
+rebuilds its requested index from rows, and the first write on a legacy
+branch can also incur a full index rebuild. Small latency differences
+should be treated as workload-specific.

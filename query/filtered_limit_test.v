@@ -240,3 +240,51 @@ fn test_key_only_pages_with_duplicate_integer_keys() ! {
 	control := query_page_profiled(session, mut db, Request{ ...req, select_columns: ['id'] })!
 	assert control.timings.index_scan.base_rows == 3
 }
+
+fn test_binary_index_continuations_preserve_empty_values_and_non_utf8_primary_keys() ! {
+	dir := os.join_path(os.vtmp_dir(), 'binary-page-${os.getpid()}')
+	defer { os.rmdir_all(dir) or {} }
+	mut native := storage.PersistentDatabase.init(dir, 'main')!
+	table := storage.TableDef.new('events', [
+		storage.ColumnDef.new('id', .bytes_, false)!,
+		storage.ColumnDef.new('raw', .bytes_, false)!,
+		storage.ColumnDef.new('label', .string_, false)!,
+	], ['id'])!
+	native.register_table(storage.TypedTableSpec.new(table, [
+		storage.SchemaIndexDef.new('raws', 'raw')!,
+		storage.SchemaIndexDef.covering('labels', 'label')!,
+	])!)!
+	session := native.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	mut keys := [][]u8{}
+	for i, label in ['', 'a', 'a', 'a\x00', 'a\x00|', 'ab', 'a|', 'a|z'] {
+		pk := [u8(255), 0, 124, u8(i)]
+		keys << pk
+		mut row := storage.TypedRowData.new()
+		row.set('id', pk)
+		row.set('raw', label.bytes())
+		row.set('label', label)
+		writes.put('events', pk, row)
+	}
+	session.apply_write_set(mut native, writes, storage.ChunkConfig.default(), storage.CommitMeta{})!
+	native.close()!
+	mut db := open_database(dir, 'main')!
+	defer { db.close() or {} }
+	s := db.begin_session('main')!
+	tx := s.begin_working_set(mut db)!
+	for filter in [Filter.prefix('raw', QueryValue.bytes_value([])), Filter.prefix('label', QueryValue.string_value(''))] {
+		for direction in [OrderDirection.asc, .desc] {
+			mut token := ''
+			for i in 0 .. keys.len {
+				req := Request{ table_name: 'events', filters: [filter], limit: 1,
+					order_by: Order{ column_name: filter.column_name, direction: direction }, continuation_token: token }
+				page := query_page(s, mut db, req)!
+				assert page.rows.len == 1
+				assert page.rows[0].primary_key == keys[if direction == .asc { i } else { keys.len - 1 - i }]
+				assert query_page_in_transaction(tx, req)!.rows == page.rows
+				assert page.cursor.has_more == (i + 1 < keys.len)
+				token = page.cursor.next_continuation_token
+			}
+		}
+	}
+}

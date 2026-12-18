@@ -32,8 +32,7 @@ fn stream_filtered_rows(root string, spec TypedTableSpec, plan QueryPlan, reques
 	mut evaluated := 0
 	mut skipped := 0
 	mut filter_us := i64(0)
-	// A continuation already seeks past the physical key. Reapplying
-	// logical ordering would drop shorter values after their extensions.
+	// A continuation already seeks strictly past the full physical key.
 	seeked := request.continuation_token != '' && request.has_start_index_value && request.start_primary_key.len > 0
 	anchor_key := if seeked { []u8{} } else { request.start_primary_key }
 	for plan.limit <= 0 || matched.len <= plan.limit {

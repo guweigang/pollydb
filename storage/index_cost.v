@@ -120,7 +120,11 @@ pub fn (session DatabaseSession) choose_index(mut db PersistentDatabase, table s
 	}
 	mut roots := []string{}
 	for option in options {
-		roots << typed_index_reader_index_root_cid(commit, spec.table.storage_name(), option.index.name, commit.root_cid)
+		root := typed_index_reader_index_root_cid(commit, spec.table.storage_name(), option.index.name, commit.root_cid)
+		// Avoid rebuilding every legacy candidate just to estimate its cost.
+		// The selected reader reconstructs its own index from the pinned rows.
+		if db.has_legacy_index(root, spec.table.storage_name(), option.index.name)! { return IndexChoice{} }
+		roots << root
 	}
 	return choose_index_ranges(spec, options, predicates, token, roots, mut db.engine.repository.node_store, mut db.index_counts)
 }

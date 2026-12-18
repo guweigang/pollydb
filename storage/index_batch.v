@@ -5,6 +5,7 @@ module storage
 pub struct IndexBatchRequest {
 pub:
 	composite   CompositeRange
+	// Retained for source compatibility. V2 bounds are exact without widening.
 	recheck     bool
 	columns     []string
 	op          string
@@ -43,7 +44,6 @@ pub struct IndexBatchCursor {
 	column    ColumnDef
 	view      ?TypedIndexedSchemaView
 	reverse   bool
-	exact_len int
 mut:
 	reader BranchIndexReader
 	cursor TreeCursor
@@ -59,32 +59,18 @@ pub mut:
 	items  int
 }
 
-// Variable-width values are followed by '|'. A shorter value can sort
-// after an extension (e.g. "r|" after "rare|"). For predicates rechecked
-// on rows, include every possible proper prefix of the upper endpoint.
-// The first byte below '|' determines the largest such physical key.
-fn rechecked_upper_bound(prefix []u8, value []u8) ![]u8 {
-	for i in 1 .. value.len {
-		if value[i] < u8(`|`) {
-			return prefix_upper_bound(build_index_entry_key(prefix, value[..i], []))
-		}
-	}
-	return prefix_upper_bound(build_index_entry_key(prefix, value, []))
-}
-
 fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req IndexBatchRequest) !IndexBatchCursor {
 	mut start := prefix.clone()
 	mut end := prefix_upper_bound(prefix)!
-	mut exact_len := 0
 	if req.op == 'composite' {
 		if !index.is_composite() || index.name != req.composite.index || index.key_columns != req.composite.keys || req.has_anchor {
 			return error('invalid composite scan bounds')
 		}
-		start << req.composite.start
+		append_index_component(mut start, req.composite.start)
 		end = prefix.clone()
-		end << req.composite.end
+		append_index_component(mut end, req.composite.end)
 	} else if req.op == 'prefix' {
-		start << TypedValueEncoder.encode_index_prefix(req.value, column)!
+		append_index_component(mut start, TypedValueEncoder.encode_index_prefix(req.value, column)!)
 		end = prefix_upper_bound(start)!
 	} else if req.op != 'ordered' {
 		encoded := TypedValueEncoder.encode_index_value(req.value, column)!
@@ -93,7 +79,6 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 			'eq' {
 				start = entry.clone()
 				end = prefix_upper_bound(entry)!
-				exact_len = encoded.len
 			}
 			'after' { start = prefix_upper_bound(entry)! }
 			'before' { end = entry.clone() }
@@ -103,16 +88,6 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 				end = prefix_upper_bound(build_index_entry_key(prefix, last, []))!
 			}
 			else { return error('unsupported index batch operator: ${req.op}') }
-		}
-		if req.recheck && column.typ in [.string_, .bytes_, .enum_, .datetime_] {
-			if req.op in ['after', 'between'] {
-				start = prefix.clone()
-				start << encoded
-			}
-			if req.op in ['before', 'between'] {
-				upper := if req.op == 'before' { encoded } else { TypedValueEncoder.encode_index_value(req.second, column)! }
-				end = rechecked_upper_bound(prefix, upper)!
-			}
 		}
 	}
 	if req.has_anchor {
@@ -127,7 +102,7 @@ fn new_index_batch(prefix []u8, index SchemaIndexDef, column ColumnDef, req Inde
 			if compare_key_bytes(anchor, start) > 0 { start = anchor.clone() }
 		}
 	}
-	return IndexBatchCursor{ columns: req.columns, prefix: prefix, index: index, column: column, start: start, end: end, reverse: req.reverse, exact_len: exact_len, done: compare_key_bytes(start, end) >= 0 }
+	return IndexBatchCursor{ columns: req.columns, prefix: prefix, index: index, column: column, start: start, end: end, reverse: req.reverse, done: compare_key_bytes(start, end) >= 0 }
 }
 
 pub fn (reader BranchIndexReader) batch_cursor(req IndexBatchRequest) !IndexBatchCursor {
@@ -150,24 +125,6 @@ pub fn (session TransactionSession) index_batch_cursor(table string, name string
 		return IndexBatchCursor{ ...scan, view: view, cursor: cursor }
 	}
 	return error('typed schema index not found: ${name}')
-}
-
-fn index_separator(suffix []u8, column ColumnDef, exact_len int) !int {
-	mut pos := exact_len
-	if pos == 0 && suffix.len > 0 {
-		if suffix[0] == 0 {
-			pos = 1
-		} else if column.typ in [.i64_, .f32_, .f64_] {
-			pos = 9
-		} else if column.typ == .bool_ {
-			pos = 2
-		}
-	}
-	if pos == 0 { pos = bytes_index_byte(suffix, `|`) or { -1 } }
-	if pos < 0 || pos >= suffix.len || suffix[pos] != `|` {
-		return error('invalid index key without primary-key separator')
-	}
-	return pos
 }
 
 pub fn (scan IndexBatchCursor) profile(evaluated int, skipped int, matches int, limit int) IndexScanProfile {
@@ -199,8 +156,8 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 			}
 			scan.items++
 			suffix := item.key[scan.prefix.len..]
-			pos := index_separator(suffix, scan.column, scan.exact_len)!
-			entry := IndexEntry{ index_key: suffix[..pos], primary_key: suffix[pos + 1..], value: item.value }
+			index_key, primary_key := split_index_suffix(suffix)!
+			entry := IndexEntry{ index_key: index_key, primary_key: primary_key, value: item.value }
 			if key_only {
 				mut data := TypedRowData.new()
 				decode_index_column(mut data, scan.column, entry.index_key)!
@@ -231,7 +188,7 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 		scan.start = items.last().key.clone()
 		scan.start << u8(0)
 	}
-	rows, base_rows := scan.reader.rows_from_index_items_counted(items, scan.columns, scan.exact_len)!
+	rows, base_rows := scan.reader.rows_from_index_items_counted(items, scan.columns)!
 	if rows.len > 0 { scan.batches++ }
 	scan.candidates += rows.len
 	scan.base_rows += base_rows

@@ -869,7 +869,7 @@ pub fn IndexedSchemaView.new(schema SchemaView, indexes []SchemaIndexDef) !Index
 		names[index.name] = true
 	}
 	return IndexedSchemaView{
-		schema:  schema
+		schema:  upgrade_raw_indexes(schema, indexes)!
 		indexes: indexes.clone()
 	}
 }

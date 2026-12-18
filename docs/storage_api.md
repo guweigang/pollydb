@@ -692,6 +692,47 @@ For high-throughput file ingest:
 - `(mgr BufferManager).ingest_to_store(...)`
 - `(mgr BufferManager).chunk_file_cids_with_workers(...)`
 
+## Secondary index key format and upgrades
+
+The V2 physical key starts with `i2|table|index|`, followed by the escaped
+logical index value, a two-byte zero terminator and the original primary
+key. Every zero byte in the value becomes `00 FF`. Other bytes, including
+`7C` (the pipe character), are copied unchanged. The primary key consumes
+the entire suffix and may contain either sequence. This outer frame is
+shared by raw, scalar and composite keys. Existing scalar type tags,
+tuple fields, row encodings and covering payloads are unchanged.
+
+Equality includes the terminator in the seek prefix. A partial string,
+byte prefix or leading tuple omits it. This preserves bytewise ordering
+when one value extends another. Forward pagination resumes at the last
+full key followed by a zero byte so a longer primary key with the same
+prefix remains visible. V2 continuation tokens include a version, typed
+logical anchor and hex-encoded primary key. Readers also accept the older
+token syntax. Restart an in-flight traversal after an upgrade if it used
+V1's ambiguous ordering or a lossy binary token.
+
+### Reading a V1 repository
+
+Readers recognize `i|table|index|` entries per root. A V1 key alone
+cannot recover two entries that collided. Database readers reconstruct
+the requested index from that snapshot's row root in a private overlay.
+The reconstructed data is local to the reader. Repeated opens of an old
+snapshot may therefore scan its rows repeatedly. The in-memory format
+cache stores only the format decision, keyed by root and index.
+
+Opening a typed working set reconstructs affected indexes in memory,
+including split index roots. A normal write can publish the new format
+in a descendant commit. To move a branch explicitly, call
+`rebuild_indexes_at_branch` with all registered tables. This creates a
+new commit. No operation rewrites existing commit records, parent links,
+row roots or historical index nodes. Older binaries do not understand
+V2 keys, so upgrade all readers and writers before publishing V2 data.
+
+Use schema-aware readers for V1 data. A standalone raw `IndexView` has
+no row codec or index definition for recovering a lost V1 entry. Its
+low-level key helpers target V2. Recovering missing primary rows or
+missing external selector source files is outside index reconstruction.
+
 ## Internal Or Unstable APIs
 
 These exist to implement the storage engine but should not be considered stable integration points:

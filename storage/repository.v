@@ -1575,7 +1575,8 @@ pub fn (repo Repository) typed_transaction_at_branch_profiled(branch_name string
 	} else {
 		tree
 	}
-	tx := new_typed_transaction_with_specs(tx_tree, specs)!
+	prepared := upgrade_index_tree(tx_tree, specs, index_source_dir(mut node_store), ChunkConfig.default())!
+	tx := new_typed_transaction_with_specs(prepared, specs)!
 	wrap_ms := wrap_sw.elapsed().milliseconds()
 	return TypedTransactionOpenResult{
 		tx:      tx
@@ -1643,7 +1644,8 @@ pub fn (repo Repository) typed_working_set_at_branch(branch_name string, specs [
 	} else {
 		tree
 	}
-	return TypedWorkingSet.new(branch_name, commit.cid, mixed_tree, specs)
+	prepared := upgrade_index_tree(mixed_tree, specs, index_source_dir(mut node_store), ChunkConfig.default())!
+	return TypedWorkingSet.new(branch_name, commit.cid, prepared, specs)
 }
 
 pub fn (repo Repository) typed_split_working_set_at_branch(branch_name string, specs []TypedTableSpec, cfg ChunkConfig, mut node_store NodeStore, mut commit_store CommitStore) !TypedSplitWorkingSet {
@@ -1663,7 +1665,8 @@ pub fn (repo Repository) typed_split_working_set_at_branch(branch_name string, s
 			specs:           specs.clone()
 		}
 	}
-	return TypedSplitWorkingSet.new(branch_name, commit.cid, tree, specs, cfg)
+	prepared := upgrade_index_tree(tree, specs, index_source_dir(mut node_store), cfg)!
+	return TypedSplitWorkingSet.new(branch_name, commit.cid, prepared, specs, cfg)
 }
 
 fn typed_split_transaction_from_commit(root_tree Tree, commit Commit, specs []TypedTableSpec, mut node_store NodeStore) !(bool, TypedSplitTransaction) {
@@ -1691,14 +1694,17 @@ fn typed_split_transaction_from_commit(root_tree Tree, commit Commit, specs []Ty
 			Tree.load(rows_root_cid, mut node_store)!
 		}
 		mut index_trees := map[string]Tree{}
-		for index_name in spec.index_names() {
+		for index in spec.indexes {
+			index_name := index.name
 			index_root_name := typed_split_index_virtual_root_name(spec.table.storage_name(), index_name)
 			index_root_cid := root_by_name[index_root_name] or { '' }
-			index_trees[index_name] = if index_root_cid.len == 0 {
+			stored := if index_root_cid.len == 0 {
 				Tree{}
 			} else {
 				Tree.load(index_root_cid, mut node_store)!
 			}
+			index_trees[index_name] = upgrade_split_index(stored, rows_tree, spec.table, index,
+				index_source_dir(mut node_store))!
 		}
 		tx.specs[spec.table.name] = spec
 		tx.tables[spec.table.name] = SplitTableView.new(spec.table.storage_name(), rows_tree, index_trees)
@@ -1783,9 +1789,9 @@ pub fn (repo Repository) typed_merge_branch_into_working_set(mut set TypedWorkin
 		(repo.branch(theirs_branch)!).commit_cid, mut commit_store)!
 	ours_commit := commit_store.get(set.base_commit_cid)!
 	theirs_commit := repo.checkout(theirs_branch, mut commit_store)!
-	base_tree := Tree.load_with_config(base_commit.root_cid, cfg, mut node_store)!
+	base_tree := upgrade_index_tree(Tree.load_with_config(base_commit.root_cid, cfg, mut node_store)!, set.specs, index_source_dir(mut node_store), cfg)!
 	ours_tree := set.transaction().current_tree()
-	theirs_tree := Tree.load_with_config(theirs_commit.root_cid, cfg, mut node_store)!
+	theirs_tree := upgrade_index_tree(Tree.load_with_config(theirs_commit.root_cid, cfg, mut node_store)!, set.specs, index_source_dir(mut node_store), cfg)!
 	merge_progress_log('   -> merge stage: three_way_merge')
 	mut merge_sw := time.new_stopwatch()
 	merge_result := three_way_merge(base_commit, ours_commit, theirs_commit, base_tree, ours_tree,

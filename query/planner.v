@@ -4,6 +4,7 @@ import core
 import storage
 import strconv
 import encoding.base64
+import encoding.hex
 import json2
 import time
 
@@ -194,6 +195,7 @@ pub fn query_rows_in_transaction(session Transaction, request Request) !Result {
 }
 
 struct QueryContinuationDto {
+	key_version int
 	table_name        string
 	column_name       string
 	plugin_name       string
@@ -216,13 +218,9 @@ pub fn encode_continuation_token(table_name string, index_filter Filter, next_pr
 		plugin_name:       index_filter.plugin_name
 		selector:          index_filter.selector
 		query_kind:        query_filter_op_name(index_filter.op)
-		start_primary_key: next_primary_key.bytestr()
-		start_index_is_float: next_index_value.value is f64
-		start_index_value: if next_index_value.is_null() {
-			''
-		} else {
-			query_cursor_render_value(next_index_value)
-		}
+		key_version: 2
+		start_primary_key: next_primary_key.hex()
+		start_index_value: storage.encode_index_anchor(storage_value_query(next_index_value))
 	}, escape_unicode: true, time_as_unix: true)
 	return base64.encode_str(payload)
 }
@@ -239,13 +237,9 @@ pub fn encode_continuation_token_for_plan(plan Plan, next_primary_key []u8, next
 		query_kind:        query_plan_continuation_kind(plan)
 		order_by_column:   plan.order_by.column_name
 		order_desc:        plan.order_by.direction == .desc
-		start_primary_key: next_primary_key.bytestr()
-		start_index_is_float: next_index_value.value is f64
-		start_index_value: if next_index_value.is_null() {
-			''
-		} else {
-			query_cursor_render_value(next_index_value)
-		}
+		key_version: 2
+		start_primary_key: next_primary_key.hex()
+		start_index_value: storage.encode_index_anchor(storage_value_query(next_index_value))
 	}, escape_unicode: true, time_as_unix: true)
 	return base64.encode_str(payload)
 }
@@ -257,7 +251,10 @@ pub fn request_with_continuation_token(request Request, plan Plan) !Request {
 	token := decode_continuation_token(request.continuation_token)!
 	validate_continuation_token_for_plan(token, plan)!
 	anchor_filter := query_plan_anchor_filter(plan)
-	start_index_value := if token.start_index_is_float {
+	if token.key_version !in [0, 2] { return error('unsupported continuation key version') }
+	start_index_value := if token.key_version == 2 {
+		query_value_from_storage(storage.decode_index_anchor(token.start_index_value)!)
+	} else if token.start_index_is_float {
 		QueryValue.f64_value(strconv.atof64(token.start_index_value)!)
 	} else if anchor_filter.column_name.len > 0 && token.start_index_value.len > 0 {
 		decode_query_cursor_value(token.start_index_value, anchor_filter)!
@@ -266,7 +263,7 @@ pub fn request_with_continuation_token(request Request, plan Plan) !Request {
 	}
 	return Request{
 		...request
-		start_primary_key:     token.start_primary_key.bytes()
+		start_primary_key:     if token.key_version == 2 { hex.decode(token.start_primary_key)! } else { token.start_primary_key.bytes() }
 		start_index_value:     start_index_value
 		has_start_index_value: token.start_index_value.len > 0
 	}
@@ -342,7 +339,7 @@ fn decode_query_cursor_value(raw string, filter Filter) !QueryValue {
 			if !raw.starts_with('hex:') {
 				return error('invalid bytes cursor value: ${raw}')
 			}
-			QueryValue.bytes_value(raw.all_after('hex:').bytes())
+			QueryValue.bytes_value(hex.decode(raw[4..])!)
 		}
 		.string_, .enum_, .json_, .datetime_ {
 			QueryValue.string_value(raw)
@@ -350,36 +347,6 @@ fn decode_query_cursor_value(raw string, filter Filter) !QueryValue {
 		.blob_ { return error('BLOB cursor values are unsupported') }
 		.markdown_ {
 			return error('markdown cursor values are not supported')
-		}
-	}
-}
-
-fn query_cursor_render_value(value QueryValue) string {
-	stored := value.value
-	return match stored {
-		storage.BlobRef { 'blob:${stored.digest}' }
-		MarkdownRef {
-			'markdown:${stored.doc_root_id}'
-		}
-		NullValue {
-			''
-		}
-		bool {
-			if stored {
-				'true'
-			} else {
-				'false'
-			}
-		}
-		i64 {
-			stored.str()
-		}
-		f64 { stored.strsci(16) }
-		string {
-			stored
-		}
-		[]u8 {
-			'hex:${stored.hex()}'
 		}
 	}
 }

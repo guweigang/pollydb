@@ -14,7 +14,9 @@ fn count_sql_batch(root string, table TableDef, index SchemaIndexDef, req IndexB
 pub fn (mut db PersistentDatabase) sql_index_batch_count(cid string, table TableDef, index SchemaIndexDef, req IndexBatchRequest) !int {
 	commit := db.engine.commit_by_cid(cid)!
 	root := typed_index_reader_index_root_cid(commit, table.storage_name(), index.name, commit.root_cid)
-	return count_sql_batch(root, table, index, req, mut db.engine.repository.node_store, mut db.index_counts)
+	rows := typed_index_reader_row_root_cid(commit, table.storage_name(), commit.root_cid)
+	source_root, mut source := db.snapshot_index_source(table, index, rows, root)!
+	return count_sql_batch(source_root, table, index, req, mut source, mut db.index_counts)
 }
 
 pub fn (session TransactionSession) sql_index_batch_count(spec TypedTableSpec, index SchemaIndexDef, req IndexBatchRequest) !int {

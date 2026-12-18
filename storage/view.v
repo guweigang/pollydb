@@ -1,7 +1,6 @@
 module storage
 
 const table_view_scope = 't|'
-const index_view_scope = 'i|'
 const aggregate_view_scope = 'g|'
 
 pub struct TableRow {
@@ -260,15 +259,6 @@ fn (view IndexView) entry_prefix() []u8 {
 	return encode_index_prefix(view.table_name, view.index_name)
 }
 
-fn build_index_entry_key(prefix []u8, index_key []u8, primary_key []u8) []u8 {
-	mut out := []u8{cap: prefix.len + index_key.len + 1 + primary_key.len}
-	out << prefix
-	out << index_key
-	out << [u8(`|`)]
-	out << primary_key
-	return out
-}
-
 fn build_table_row_key(prefix []u8, primary_key []u8) []u8 {
 	mut out := []u8{cap: prefix.len + primary_key.len}
 	out << prefix
@@ -276,11 +266,7 @@ fn build_table_row_key(prefix []u8, primary_key []u8) []u8 {
 	return out
 }
 
-fn build_index_entry_key_string(prefix string, index_key []u8, primary_key string) string {
-	return prefix + index_key.bytestr() + '|' + primary_key
-}
-
-fn (view IndexView) key_for(index_key []u8, primary_key []u8) []u8 {
+pub fn (view IndexView) key_for(index_key []u8, primary_key []u8) []u8 {
 	return build_index_entry_key(view.entry_prefix(), index_key, primary_key)
 }
 
@@ -316,9 +302,8 @@ pub fn (view IndexView) cursor(start_index_key []u8, start_primary_key []u8, lim
 }
 
 pub fn (view IndexView) prefix_cursor(prefix_index_key []u8, limit int) !IndexCursor {
-	mut start_key := view.entry_prefix()
-	start_key << prefix_index_key
-	end_key := prefix_upper_bound(view.entry_prefix())!
+	start_key := index_component_prefix(view.entry_prefix(), prefix_index_key)
+	end_key := prefix_upper_bound(start_key)!
 	return IndexCursor{
 		view: view
 		cursor: view.tree.cursor(start_key, end_key, limit)!
@@ -326,10 +311,8 @@ pub fn (view IndexView) prefix_cursor(prefix_index_key []u8, limit int) !IndexCu
 }
 
 pub fn (view IndexView) reverse_prefix_cursor(prefix_index_key []u8, limit int) !IndexCursor {
-	mut start_key := view.entry_prefix()
-	start_key << prefix_index_key
-	mut end_key := view.entry_prefix()
-	end_key << prefix_upper_bound(prefix_index_key)!
+	start_key := index_component_prefix(view.entry_prefix(), prefix_index_key)
+	end_key := prefix_upper_bound(start_key)!
 	return IndexCursor{
 		view: view
 		cursor: view.tree.reverse_cursor(start_key, end_key, limit)!
@@ -535,13 +518,10 @@ fn decode_index_entry(view IndexView, item KVPair) !IndexEntry {
 		return error('index key not in index view: ${view.table_name}.${view.index_name}')
 	}
 	rest := item.key[prefix.len..]
-	separator_idx := rest.last_index(u8(`|`))
-	if separator_idx < 0 {
-		return error('invalid index key encoding')
-	}
+	index_key, primary_key := split_index_suffix(rest)!
 	return IndexEntry{
-		index_key: rest[..separator_idx].clone()
-		primary_key: rest[separator_idx + 1..].clone()
+		index_key: index_key.clone()
+		primary_key: primary_key.clone()
 		value: item.value.clone()
 	}
 }

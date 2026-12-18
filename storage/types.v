@@ -690,7 +690,9 @@ pub fn (view TypedSchemaView) get(primary_key []u8) !TypedSchemaRow {
 }
 
 pub fn TypedIndexedSchemaView.new(schema TypedSchemaView, indexes []SchemaIndexDef) !TypedIndexedSchemaView {
-	return TypedIndexedSchemaView.new_with_split_storage(schema, indexes, typed_indexed_split_storage_for_schema(schema,
+	tree := upgrade_index_tree(schema.table.tree, [TypedTableSpec{ table: schema.codec.table, indexes: indexes }], '', ChunkConfig.default())!
+	prepared := schema.with_table(TableView.new(tree, schema.table.name))
+	return TypedIndexedSchemaView.new_with_split_storage(prepared, indexes, typed_indexed_split_storage_for_schema(prepared,
 		indexes))
 }
 
@@ -1067,6 +1069,9 @@ pub fn (mut tx TypedTransaction) register_table(spec TypedTableSpec) ! {
 	if spec.name() in tx.specs {
 		return error('typed table already registered: ${spec.name()}')
 	}
+	if spec.indexes.len > 0 {
+		tx.tree = upgrade_index_tree(tx.tree, [spec], '', ChunkConfig.default())!
+	}
 	tx.specs[spec.name()] = spec
 }
 
@@ -1075,7 +1080,8 @@ pub fn (mut tx TypedSplitTransaction) register_table(spec TypedTableSpec, tree T
 		return error('typed split table already registered: ${spec.name()}')
 	}
 	tx.specs[spec.name()] = spec
-	tx.tables[spec.name()] = SplitTableView.materialize_from_mixed_tree(tree, spec.table.storage_name(),
+	prepared := upgrade_index_tree(tree, [spec], '', cfg)!
+	tx.tables[spec.name()] = SplitTableView.materialize_from_mixed_tree(prepared, spec.table.storage_name(),
 		spec.index_names(), cfg)!
 }
 
@@ -3790,9 +3796,10 @@ fn rebuild_typed_indexes_for_tables(tree Tree, specs []TypedTableSpec, table_nam
 
 	for spec in target_specs {
 		for index in spec.indexes {
-			prefix := IndexView.new(Tree{}, spec.table.storage_name(), index.name).entry_prefix().bytestr()
+			prefix := encode_index_prefix(spec.table.storage_name(), index.name).bytestr()
+			legacy := legacy_prefix(spec.table.storage_name(), index.name).bytestr()
 			for key in item_map.keys() {
-				if key.starts_with(prefix) {
+				if key.starts_with(prefix) || key.starts_with(legacy) {
 					item_map.delete(key)
 				}
 			}
@@ -5218,13 +5225,8 @@ fn encode_index_value_without_validation(value ColumnValue, column ColumnDef) ![
 }
 
 fn build_index_entry_key_string_for_value(prefix string, value ColumnValue, column ColumnDef, primary_key string) !string {
-	if column.typ in [.string_, .enum_, .json_, .datetime_] {
-		if value is string {
-			return prefix + [u8(1)].bytestr() + value + '|' + primary_key
-		}
-	}
 	encoded := encode_index_value_without_validation(value, column)!
-	return build_index_entry_key_string(prefix, encoded, primary_key)
+	return build_index_entry_key(prefix.bytes(), encoded, primary_key.bytes()).bytestr()
 }
 
 pub fn TypedValueEncoder.encode_index_prefix(value ColumnValue, column ColumnDef) ![]u8 {
