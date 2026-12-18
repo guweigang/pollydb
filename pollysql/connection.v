@@ -466,6 +466,7 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 	name := spec.name()
 	mut write_set := storage.TypedWriteSet.new()
 	mut keys := SqlWriteKeys{}
+	mut addresses_unchanged := true
 	mut direct := false
 	mut view := storage.TableView{}
 	if spec.table.primary_key.len > 0 && changes.all(it.kind == .insert) {
@@ -497,6 +498,7 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 			}
 			continue
 		}
+		addresses_unchanged = false
 		if spec.table.primary_key.len == 0 {
 			key := rand.bytes(16)!
 			write_set.put(name, key, row)
@@ -542,10 +544,10 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 		}
 	}
 	if write_set.len() > 0 {
+		// Key moves and mixed insert batches can allocate alternate addresses.
+		preserve := direct || (addresses_unchanged && backend.can_preserve_primary(spec))
 		backend.tx.apply_write_set(write_set, storage.ChunkConfig.default())!
-		if direct {
-			// Every change was a fresh insert at its logical key. Mixed
-			// batches and key moves must be checked again on the next root.
+		if preserve {
 			backend.primary_proof = PrimaryLookup{backend.tx.transaction().current_tree().root.cid, spec.table}
 		}
 	}

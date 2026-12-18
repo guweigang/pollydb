@@ -36,21 +36,24 @@ fn benchmark() ! {
 		'insert':        "INSERT INTO items VALUES (:id, 'new') RETURNING id"
 		'conflict':      "INSERT INTO items VALUES (:id, 'new') ON CONFLICT (id) DO NOTHING RETURNING id"
 		'upsert-insert': "INSERT INTO items VALUES (:id, 'new') ON CONFLICT (id) DO NOTHING RETURNING id"
+		'update':        "UPDATE items SET body='changed' WHERE id=:id RETURNING id"
+		'upsert-update': "INSERT INTO items VALUES (:id, 'replaced') ON CONFLICT (id) DO UPDATE SET body=excluded.body RETURNING id"
+		'delete':        "DELETE FROM items WHERE id=:id RETURNING id"
 	} {
 		mut stmt := sql.prepare(query)!
 		mut samples := []i64{}
 		for i in 0 .. 34 {
 			id := match name {
 				'insert' { 1024 + i }
-				'conflict' { i }
-				else { 2048 + i }
+				'upsert-insert' { 2048 + i }
+				else { i }
 			}
 			timer := time.new_stopwatch()
 			mut rows := stmt.query({
 				'id': vsql.new_bigint_value(id)
 			})!
 			if name != 'conflict' {
-				assert (rows.next() or { panic('missing insert') }).get_int('ID')! == id
+				assert (rows.next() or { panic('missing returned row') }).get_int('ID')! == id
 			}
 			assert rows.next() == none
 			elapsed := timer.elapsed().microseconds()

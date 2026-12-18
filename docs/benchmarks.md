@@ -989,3 +989,35 @@ components of a primary key for the current root and table definition.
 A partial scan or an opaque address cannot establish that mapping. On a
 subsequent eligible query, EXPLAIN shows `PRIMARY KEY LOOKUP` and SQL still
 checks the predicate. Existing secondary index plans take precedence.
+
+### Reusing verified primary keys across transaction writes
+
+Run `v -cc tcc run scripts/sql_primary_write_bench.v` with the same driver on
+`dddbc25` and the patched tree. On macOS arm64 (V 0.5.3, 03f4255), each
+process seeded 1,024 rows with 512-byte bodies, then ran the cases below in
+order in one transaction and rolled it back. The last three cases update,
+replace and delete the same 34 existing IDs in sequence. Each prepared
+statement includes RETURNING and result consumption. Values are medians of
+five alternating before/after runs, in µs, with three warmups and 31 timed
+calls per case.
+
+| Operation | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| INSERT | 2,037 | 1,909 | 25,797 | 26,079 |
+| Conflict, do nothing | 637 | 646 | 1,141 | 1,056 |
+| UPSERT insert | 2,266 | 2,165 | 31,734 | 27,771 |
+| UPDATE non-key column | 63,558 | 40,803 | 90,323 | 49,918 |
+| UPSERT update | 9,996 | 2,644 | 16,345 | 4,276 |
+| DELETE | 27,734 | 2,221 | 40,148 | 4,770 |
+
+Median cold first INSERT rose from 9,686 to 11,609 µs (one sample per
+process, outside the table). This still requires initial verification.
+Tail latency varied substantially, with one patched UPDATE run reaching
+241,059 µs at P95. The UPDATE shrinks the original wide body while UPSERT
+rewrites a short body, so compare versions within each row. These numbers
+exclude commit and durability costs.
+
+A verified mapping can follow a successful non-key update or deletion.
+Explicit key moves, mixed insert batches, automatic key timestamps and
+foreign key actions capable of rewriting the table's primary key require
+revalidation when the root changes.

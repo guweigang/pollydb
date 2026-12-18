@@ -32,3 +32,24 @@ fn (mut backend PollyBackend) primary_lookup(spec storage.TypedTableSpec) !(stor
 	backend.primary_proof = PrimaryLookup{root, spec.table}
 	return view, true
 }
+
+// A non-key UPDATE or DELETE preserves the mapping unless storage can
+// rewrite a key implicitly, including through a chain of foreign keys.
+fn (backend PollyBackend) can_preserve_primary(spec storage.TypedTableSpec) bool {
+	if !backend.primary_proof.matches(backend.tx.transaction().current_tree().root.cid, spec.table) {
+		return false
+	}
+	for col in spec.table.columns {
+		if col.auto_update_current_timestamp && col.name in spec.table.primary_key {
+			return false
+		}
+	}
+	for fk in backend.tx.sql_constraints(spec.name()) {
+		if fk.referenced_table != '' && fk.columns.any(it in spec.table.primary_key)
+			&& (fk.on_update in [.cascade, .set_null, .set_default]
+			|| fk.on_delete in [.set_null, .set_default]) {
+			return false
+		}
+	}
+	return true
+}

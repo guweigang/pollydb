@@ -495,16 +495,42 @@ fn test_composite_primary_lookup_rechecks_residuals_and_transaction_changes() ! 
 	rows = sql.query(query)!
 	assert (rows.next() or { panic('missing composite key') }).get_int('QTY')! == 3
 	sql.query('UPDATE pairs SET qty=7 WHERE a=1 AND b=2')!
-	assert !explain_has(mut sql, query, note)!
+	assert explain_has(mut sql, query, note)!
 	rows = sql.query(query)!
 	assert (rows.next() or { panic('missing updated row') }).get_int('QTY')! == 7
 	assert rows.next() == none
 	assert explain_has(mut sql, query, note)!
+	sql.query('INSERT INTO pairs VALUES (1,2,8) ON CONFLICT (a,b) DO UPDATE SET qty=excluded.qty')!
+	assert explain_has(mut sql, query, note)!
+	rows = sql.query(query)!
+	assert (rows.next() or { panic('missing upsert') }).get_int('QTY')! == 8
+	assert rows.next() == none
 	sql.query('DELETE FROM pairs WHERE b=2 AND a=1')!
+	assert explain_has(mut sql, query, note)!
 	rows = sql.query(query)!
 	assert rows.next() == none
 	assert explain_has(mut sql, query, note)!
+	sql.query('UPDATE pairs SET b=5 WHERE a=2 AND b=1')!
+	assert !explain_has(mut sql, query, note)!
 	sql.query('ROLLBACK')!
 	rows = sql.query(query)!
 	assert rows.next() == none
+}
+
+fn test_primary_lookup_invalidated_by_cascaded_key_change() ! {
+	root := os.join_path(os.temp_dir(), 'cascade-primary-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut sql := create_database(root, CreateOptions{})!
+	defer { sql.close() }
+	sql.query_script('CREATE TABLE links (id BIGINT PRIMARY KEY, code BIGINT UNIQUE, FOREIGN KEY (id) REFERENCES links(code) ON UPDATE CASCADE); BEGIN; INSERT INTO links VALUES (1,1),(2,2);')!
+	query := 'SELECT code FROM links WHERE id=3'
+	assert explain_has(mut sql, query, 'PRIMARY KEY LOOKUP')!
+	sql.query('UPDATE links SET code=3 WHERE id=1')!
+	for _ in 0 .. 2 {
+		assert !explain_has(mut sql, query, 'PRIMARY KEY LOOKUP')!
+		mut rows := sql.query(query)!
+		assert (rows.next() or { panic('missing cascaded row') }).get_int('CODE')! == 3
+		assert rows.next() == none
+	}
+	sql.query('ROLLBACK')!
 }
