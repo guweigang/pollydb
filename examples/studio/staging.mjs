@@ -1,0 +1,63 @@
+// Only run against a disposable Studio preview. DDL changes the whole repository.
+import assert from "node:assert/strict";
+const schema="demo_"+Date.now();
+let head;
+async function api(path,body,status=200){
+  const res=await fetch("http://127.0.0.1:19875/api/"+path,body?{method:"POST",headers:{"X-Studio":"query","Content-Type":"application/json"},body:JSON.stringify({branch:"main",head,...body})}:{});
+  const data=await res.json();
+  assert.equal(res.status,status,path+" "+JSON.stringify(data).slice(0,450));
+  return data;
+}
+import {ddl} from "../../pollydb-studio/schema.mjs";
+async function structure(action,details={}){
+  const spec={action,schema,...details};
+  head=(await api("catalog")).head;
+  await api("schema",{spec,databaseWide:true,preview:ddl(spec),confirm:spec.column||spec.name||schema});
+}
+await structure("createSchema");
+assert.ok((await api("catalog")).schemas.includes(schema));
+const name="parts", columns=[{name:"id",type:"BIGINT",key:true},{name:"title",type:"VARCHAR",length:60}];
+await structure("createTable",{name,columns});
+await structure("addColumn",{name,columns:[{name:"stock",type:"INTEGER"}]});
+await structure("renameColumn",{name,column:"stock",next:"quantity"});
+const info=await api("catalog");
+head=info.head;
+const table=info.tables.find(t=>t.schema===schema && t.name===name).sqlName;
+const insert=id=>({table,action:"insert",values:{id,title:"O'Connor",quantity:"20"}});
+const batch=(changes,status)=>api("commit",{changes,message:"一次提交"},status);
+const rows=()=>api("rows?schema="+schema+"&table="+name);
+await batch([insert("1"),insert("1")],400);
+assert.equal((await rows()).total,0);
+assert.equal((await api("history")).head,head);
+const other=info.tables.find(t=>t.name==="customers" && t.schema==="public").sqlName;
+const cross={table:other,action:"insert",values:{id:String(Date.now()),name:"Studio",city:"杭州"}};
+const customers=async()=>(await api("rows?table=customers")).total;
+const before=await customers();
+await batch([cross,insert("1"),insert("1")],400);
+assert.equal(await customers(),before);
+await batch([insert("1"),insert("2"),cross]);
+assert.equal(await customers(),before+1);
+const h=await api("history");
+assert.equal(h.commits[0].PARENT_CID,head);
+assert.equal(h.commits[0].MESSAGE,"一次提交");
+await batch([insert("3")],409);
+head=h.head;
+const update={action:"update",table,key:{id:"1"},values:{quantity:"30"}};
+const remove={action:"delete",table,key:{id:"2"}};
+await batch([update,remove,insert("1")],400);
+assert.equal((await rows()).rows[0].quantity,"20");
+assert.equal((await rows()).total,2);
+await batch([update,remove]);
+assert.equal((await rows()).rows[0].quantity,"30");
+assert.equal((await rows()).total,1);
+await api("schema",{spec:{action:"dropTable",schema,name},databaseWide:true,preview:"DROP TABLE anything"},409);
+head=(await api("catalog")).head;
+const drop={action:"dropTable",schema,name};
+await api("schema",{spec:drop,databaseWide:true,preview:ddl(drop),confirm:"wrong"},400);
+await api("schema",{spec:drop,databaseWide:true,preview:"DROP TABLE anything",confirm:name},400);
+await structure("dropColumn",{name,column:"quantity"});
+await structure("renameTable",{name,next:"components"});
+await structure("dropTable",{name:"components"});
+await structure("dropSchema");
+assert.ok(!(await api("catalog")).schemas.includes(schema));
+console.log("Schema, table, columns, batch rollback, stale head and one-commit checks passed");

@@ -1,0 +1,48 @@
+# Business component only. Shared resources and Admin stay in the environment.
+[listeners.pollydb-studio]
+protocol = "http"
+transport = "tcp"
+host = "127.0.0.1"
+port = 19874
+
+[engines.pollydb-studio]
+kind = "vjsx"
+entry = "main.mjs"
+runtime_profile = "node"
+thread_count = 3
+resources = ["resource:db/pollydb"]
+
+[adapters.pollydb-studio]
+kind = "http-handler"
+engine = "engine:pollydb-studio"
+
+[[pipelines]]
+id = "pollydb-studio.http"
+group = "pollydb-studio"
+ingress = "listener:pollydb-studio"
+match.paths = ["*"]
+egress = "adapter:pollydb-studio"
+
+[listeners.studio-visitor]
+protocol = "http"
+transport = "tcp"
+host = "127.0.0.1"
+port = 19876
+
+[engines.pollydb-guest]
+kind = "vjsx"
+entry = "guest.mjs"
+runtime_profile = "node"
+thread_count = 3
+resources = ["resource:db/playground"]
+
+[adapters.pollydb-guest]
+kind = "http-handler"
+engine = "engine:pollydb-guest"
+
+[[pipelines]]
+id = "pollydb-guest.http"
+group = "pollydb-guest"
+ingress = "listener:studio-visitor"
+match.paths = ["*"]
+egress = "adapter:pollydb-guest"

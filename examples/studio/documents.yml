@@ -1,0 +1,19 @@
+schema_version: 1
+tables:
+  - name: docs
+    primary_key: [id]
+    columns:
+      - name: id
+        type: i64
+        nullable: false
+      - name: title
+        type: string
+        nullable: false
+      - name: body
+        type: markdown
+        nullable: false
+    indexes:
+      - name: body_fts
+        kind: fts_markdown
+        column: body
+        mode: visible_text

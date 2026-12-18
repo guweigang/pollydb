@@ -1,0 +1,14 @@
+{
+  "command": [
+    "node",
+    ".desktop-build-frontend.mjs"
+  ],
+  "cwd": ".",
+  "outputs": [
+    "sql-vendor.mjs",
+    "files-vendor.mjs",
+    "uploads-vendor.mjs",
+    "graph-vendor.mjs",
+    "grid-vendor.mjs"
+  ]
+}
