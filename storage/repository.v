@@ -1867,56 +1867,6 @@ fn collect_changed_typed_rows(changed_keys []string, changed_subtrees []ChangedS
 	return changed
 }
 
-fn collect_changed_typed_rows_exact(specs []TypedTableSpec, base_tree Tree, resolved_tree Tree) !map[string]map[string][]u8 {
-	mut changed := map[string]map[string][]u8{}
-	for spec in specs {
-		base_view := TableView.new(base_tree, spec.table.storage_name())
-		resolved_view := TableView.new(resolved_tree, spec.table.storage_name())
-		mut base_cursor := base_view.cursor([]u8{}, 0)!
-		mut resolved_cursor := resolved_view.cursor([]u8{}, 0)!
-		mut changed_for_table := map[string][]u8{}
-		mut base_row, mut base_ok := next_table_row(mut base_cursor)
-		mut resolved_row, mut resolved_ok := next_table_row(mut resolved_cursor)
-		for base_ok || resolved_ok {
-			if !base_ok {
-				changed_for_table[resolved_row.primary_key.hex()] = resolved_row.primary_key.clone()
-				resolved_row, resolved_ok = next_table_row(mut resolved_cursor)
-				continue
-			}
-			if !resolved_ok {
-				changed_for_table[base_row.primary_key.hex()] = base_row.primary_key.clone()
-				base_row, base_ok = next_table_row(mut base_cursor)
-				continue
-			}
-			cmp := compare_key_bytes(base_row.primary_key, resolved_row.primary_key)
-			if cmp == 0 {
-				if !bytes_equal(base_row.value, resolved_row.value) {
-					changed_for_table[base_row.primary_key.hex()] = base_row.primary_key.clone()
-				}
-				base_row, base_ok = next_table_row(mut base_cursor)
-				resolved_row, resolved_ok = next_table_row(mut resolved_cursor)
-				continue
-			}
-			if cmp < 0 {
-				changed_for_table[base_row.primary_key.hex()] = base_row.primary_key.clone()
-				base_row, base_ok = next_table_row(mut base_cursor)
-				continue
-			}
-			changed_for_table[resolved_row.primary_key.hex()] = resolved_row.primary_key.clone()
-			resolved_row, resolved_ok = next_table_row(mut resolved_cursor)
-		}
-		if changed_for_table.len > 0 {
-			changed[spec.table.name] = changed_for_table.clone()
-		}
-	}
-	return changed
-}
-
-fn next_table_row(mut cursor TableCursor) (TableRow, bool) {
-	row := cursor.next() or { return TableRow{}, false }
-	return row, true
-}
-
 fn changed_row_keys_for_subtree(base_tree Tree, source_tree Tree, base_node Node, source_node Node, row_prefixes []string) ![]string {
 	base_items := base_tree.collect_items(base_node)!
 	source_items := source_tree.collect_items(source_node)!

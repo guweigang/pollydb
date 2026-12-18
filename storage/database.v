@@ -4909,7 +4909,8 @@ fn (mut database PersistentDatabase) publish_database_working_set(mut set TypedW
 		// A parent may store its indexes in split roots outside the merged data tree.
 		normalized_tree = database.rebuild_persistent_indexes(working_tree, set.specs, [], cfg)!
 	} else {
-		changed_rows := collect_changed_typed_rows_exact(set.specs, set.base_tree, working_tree)!
+		indexed_specs := set.specs.filter(it.indexes.len > 0)
+		changed_rows := collect_changed_typed_rows_exact(indexed_specs, set.base_tree, working_tree)!
 		normalized_tree, _ = rebuild_persistent_typed_indexes_for_changed_rows(database.root_dir,
 			working_tree, set.specs, changed_rows, cfg)!
 	}

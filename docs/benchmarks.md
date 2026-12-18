@@ -423,3 +423,28 @@ for version in before after after before before after; do
     /tmp/pd-"$version"
 done
 ```
+
+## Exact changed rows across snapshots
+
+One value changes at the midpoint of a sorted table. Each iteration verifies
+the sole changed primary key after the timer stops. The table shows P50 / P95
+in microseconds, taking the median of each percentile across three processes
+per build with one warm-up and 21 timed iterations each. Both binaries used
+the default V build on macOS arm64.
+
+| Rows | 7b11d5a (µs) | Shared-subtree pruning (µs) |
+|---:|---:|---:|
+| 10,000 | 24,946 / 25,887 | 380 / 387 |
+| 100,000 | 245,098 / 253,583 | 310 / 313 |
+
+The timer covers only changed-row detection. It excludes tree construction,
+index cleanup, persistence and branch publication. The two streams visit
+nonshared nodes and compare leaf entries in key order. Work depends on the
+affected chunks and can approach a full scan when snapshots share few nodes.
+
+Copy `storage/changed_rows_test.v` into the baseline checkout and run this
+command in each checkout to select only the benchmark.
+
+```sh
+VTEST_ONLY_FN=test_exact_changes_benchmark POLLY_BENCH_CHANGED_ROWS=1 v storage/changed_rows_test.v
+```
