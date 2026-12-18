@@ -1611,11 +1611,7 @@ fn (view TypedIndexedSchemaView) can_fast_update(primary_key []u8, row TypedRowD
 	if old_row.fields().len == 0 {
 		return false
 	}
-	mut indexed_columns := map[string]bool{}
-	for index in view.indexes {
-		indexed_columns[index.column] = true
-	}
-	mut has_changed_column := false
+	mut changed := []string{}
 	mut requires_equal_encoded_len := false
 	for column in view.schema.codec.table.columns {
 		old_has := old_row.has(column.name)
@@ -1631,15 +1627,12 @@ fn (view TypedIndexedSchemaView) can_fast_update(primary_key []u8, row TypedRowD
 		if column_values_equal(old_value, new_value) {
 			continue
 		}
-		has_changed_column = true
-		if column.name in indexed_columns {
-			return false
-		}
+		changed << column.name
 		if !is_fixed_width_column(column) {
 			requires_equal_encoded_len = true
 		}
 	}
-	if !has_changed_column {
+	if changed.len == 0 || view.indexes.any(typed_index_may_change_for_columns(it, changed)) {
 		return false
 	}
 	if requires_equal_encoded_len {
@@ -1647,7 +1640,7 @@ fn (view TypedIndexedSchemaView) can_fast_update(primary_key []u8, row TypedRowD
 		new_encoded := view.schema.codec.encode(row)!
 		return old_encoded.len == new_encoded.len
 	}
-	return has_changed_column
+	return true
 }
 
 fn (view TypedIndexedSchemaView) apply_fast_write_ops(ops []TypedWriteOp, cfg ChunkConfig) !FastWriteOpResult {
@@ -2297,7 +2290,15 @@ fn (view TypedIndexedSchemaView) apply_small_write_ops_patch(ops []TypedWriteOp,
 		}
 		mutations << Mutation.put(view.schema.table.key_for(op.primary_key), encoded_row.clone())
 		mut index_sw := if detailed { time.new_stopwatch() } else { time.StopWatch{} }
+		changed := if had_old && regular_indexes.len > 0 {
+			typed_changed_columns_for_normalized_row(codec.table, old_row, true, op.row) or { return none }
+		} else {
+			[]string{}
+		}
 		for idx, index in regular_indexes {
+			if had_old && !typed_index_may_change_for_columns(index, changed) {
+				continue
+			}
 			column := regular_index_columns[idx]
 			index_prefix := regular_index_prefixes[idx]
 			old_value, old_has := if had_old {
@@ -3031,102 +3032,62 @@ fn (view TypedIndexedSchemaView) apply_write_ops_with_map(ops []TypedWriteOp, it
 				if row_key !in is_new_key {
 					touched_existing_keys[row_key] = true
 				}
+				mut state_sw := if detailed { time.new_stopwatch() } else { time.StopWatch{} }
+				changed := typed_changed_columns_for_normalized_row(codec.table, old_row, true, op.row)!
+				for idx, index in regular_indexes {
+					if !typed_index_may_change_for_columns(index, changed) {
+						continue
+					}
+					column := regular_index_columns[idx]
+					index_prefix_str := regular_index_prefix_strings[idx]
+					old_value, old_has := typed_index_value_lookup_with_hint(old_row, index,
+						codec.table, regular_index_simple_lookup[idx])!
+					new_value, new_has := typed_index_value_lookup_with_hint(op.row, index,
+						codec.table, regular_index_simple_lookup[idx])!
+					if old_has && (!new_has || !column_values_equal(old_value, new_value)) {
+						delete_key := build_index_entry_key_string_for_value(index_prefix_str,
+							old_value, column, key_id)!
+						item_map.delete(delete_key)
+						if delete_key in is_new_key {
+							deleted_new_keys[delete_key] = true
+						} else {
+							deleted_existing_keys[delete_key] = true
+						}
+					}
+					if new_has && (!old_has || !column_values_equal(old_value, new_value)
+						|| index.stores_row) {
+						index_value := typed_index_stored_value(index, codec, op.row,
+							encoded_row)!
+						index_key := build_index_entry_key_string_for_value(index_prefix_str,
+							new_value, column, key_id)!
+						if index_key !in item_map && index_key !in is_new_key {
+							is_new_key[index_key] = true
+							key_bytes_map[index_key] = index_key.bytes()
+							if last_new_index_key[idx].len > 0
+								&& index_key < last_new_index_key[idx] {
+								new_index_keys_sorted[idx] = false
+							}
+							new_index_keys[idx] << index_key
+							last_new_index_key[idx] = index_key
+						} else {
+							touched_existing_keys[index_key] = true
+						}
+						if has_delete_ops {
+							deleted_new_keys.delete(index_key)
+							deleted_existing_keys.delete(index_key)
+						}
+						item_map[index_key] = index_value
+					}
+				}
 				if detailed {
-					mut state_sw := time.new_stopwatch()
-					mut index_sw := time.new_stopwatch()
-					for idx, index in regular_indexes {
-						column := regular_index_columns[idx]
-						index_prefix_str := regular_index_prefix_strings[idx]
-						old_value, old_has := typed_index_value_lookup_with_hint(old_row, index,
-							codec.table, regular_index_simple_lookup[idx])!
-						new_value, new_has := typed_index_value_lookup_with_hint(op.row, index,
-							codec.table, regular_index_simple_lookup[idx])!
-						if old_has && (!new_has || !column_values_equal(old_value, new_value)) {
-							delete_key := build_index_entry_key_string_for_value(index_prefix_str,
-								old_value, column, key_id)!
-							item_map.delete(delete_key)
-							if delete_key in is_new_key {
-								deleted_new_keys[delete_key] = true
-							} else {
-								deleted_existing_keys[delete_key] = true
-							}
-						}
-						if new_has && (!old_has || !column_values_equal(old_value, new_value)) {
-							index_value := typed_index_stored_value(index, codec, op.row,
-								encoded_row)!
-							index_key := build_index_entry_key_string_for_value(index_prefix_str,
-								new_value, column, key_id)!
-							if index_key !in item_map && index_key !in is_new_key {
-								is_new_key[index_key] = true
-								key_bytes_map[index_key] = index_key.bytes()
-								if last_new_index_key[idx].len > 0
-									&& index_key < last_new_index_key[idx] {
-									new_index_keys_sorted[idx] = false
-								}
-								new_index_keys[idx] << index_key
-								last_new_index_key[idx] = index_key
-							} else {
-								touched_existing_keys[index_key] = true
-							}
-							if has_delete_ops {
-								deleted_new_keys.delete(index_key)
-								deleted_existing_keys.delete(index_key)
-							}
-							item_map[index_key] = index_value
-						}
-					}
-					ops_index_us += index_sw.elapsed().microseconds()
-					row_cache[key_id] = TypedRowCacheEntry{
-						status: 2
-						data:   op.row
-					}
+					ops_index_us += state_sw.elapsed().microseconds()
+				}
+				row_cache[key_id] = TypedRowCacheEntry{
+					status: 2
+					data:   op.row
+				}
+				if detailed {
 					ops_state_us += state_sw.elapsed().microseconds()
-				} else {
-					for idx, index in regular_indexes {
-						column := regular_index_columns[idx]
-						index_prefix_str := regular_index_prefix_strings[idx]
-						old_value, old_has := typed_index_value_lookup_with_hint(old_row, index,
-							codec.table, regular_index_simple_lookup[idx])!
-						new_value, new_has := typed_index_value_lookup_with_hint(op.row, index,
-							codec.table, regular_index_simple_lookup[idx])!
-						if old_has && (!new_has || !column_values_equal(old_value, new_value)) {
-							delete_key := build_index_entry_key_string_for_value(index_prefix_str,
-								old_value, column, key_id)!
-							item_map.delete(delete_key)
-							if delete_key in is_new_key {
-								deleted_new_keys[delete_key] = true
-							} else {
-								deleted_existing_keys[delete_key] = true
-							}
-						}
-						if new_has && (!old_has || !column_values_equal(old_value, new_value)) {
-							index_value := typed_index_stored_value(index, codec, op.row,
-								encoded_row)!
-							index_key := build_index_entry_key_string_for_value(index_prefix_str,
-								new_value, column, key_id)!
-							if index_key !in item_map && index_key !in is_new_key {
-								is_new_key[index_key] = true
-								key_bytes_map[index_key] = index_key.bytes()
-								if last_new_index_key[idx].len > 0
-									&& index_key < last_new_index_key[idx] {
-									new_index_keys_sorted[idx] = false
-								}
-								new_index_keys[idx] << index_key
-								last_new_index_key[idx] = index_key
-							} else {
-								touched_existing_keys[index_key] = true
-							}
-							if has_delete_ops {
-								deleted_new_keys.delete(index_key)
-								deleted_existing_keys.delete(index_key)
-							}
-							item_map[index_key] = index_value
-						}
-					}
-					row_cache[key_id] = TypedRowCacheEntry{
-						status: 2
-						data:   op.row
-					}
 				}
 			}
 			true {
@@ -3626,7 +3587,8 @@ fn rebuild_typed_single_index_tree(rows_tree Tree, codec TypedRowCodec, table_na
 	table_view := TableView.new(rows_tree, table_name)
 	items := rows_tree.items()!
 	column := index.value_column(codec.table)!
-	simple_lookup := !index.is_json_path() && !index.is_field_selector() && !index.is_fts()
+	simple_lookup := !index.is_composite() && !index.is_json_path() && !index.is_field_selector()
+		&& !index.is_fts()
 	index_prefix := IndexView.new(Tree{}, table_name, index.name).entry_prefix()
 	mut index_items := []KVPair{}
 	for item in items {
@@ -3650,12 +3612,26 @@ fn rebuild_typed_single_index_tree(rows_tree Tree, codec TypedRowCodec, table_na
 }
 
 fn build_split_index_mutation_row_states(rows_view TableView, codec TypedRowCodec, ops []TypedWriteOp) ![]SplitIndexMutationRowState {
-	mut states := []SplitIndexMutationRowState{cap: ops.len}
-	for op in ops {
+	// Each split index starts at the original rows tree. Compare that state
+	// with the final write per key, never with an intermediate patch hint.
+	mut last := map[string]int{}
+	for i, op in ops {
+		last[op.primary_key.bytestr()] = i
+	}
+	mut states := []SplitIndexMutationRowState{cap: last.len}
+	for i, op in ops {
+		if last[op.primary_key.bytestr()] != i {
+			continue
+		}
 		existing := rows_view.get(op.primary_key) or { TableRow{} }
 		had_old := existing.primary_key.len > 0
 		old_row := if had_old { codec.decode(existing.value)! } else { TypedRowData.new() }
 		encoded_new_row := if op.delete { []u8{} } else { codec.encode_without_validation(op.row)! }
+		changed := if !op.delete && had_old {
+			typed_changed_columns_for_normalized_row(codec.table, old_row, true, op.row)!
+		} else {
+			[]string{}
+		}
 		states << SplitIndexMutationRowState{
 			primary_key:           op.primary_key.clone()
 			had_old:               had_old
@@ -3663,43 +3639,19 @@ fn build_split_index_mutation_row_states(rows_view TableView, codec TypedRowCode
 			new_row:               op.row
 			delete:                op.delete
 			encoded_new_row:       encoded_new_row
-			changed_columns:       op.changed_columns.clone()
-			changed_columns_known: op.changed_columns_known
+			changed_columns:       changed
+			changed_columns_known: !op.delete && had_old
 		}
 	}
 	return states
 }
 
 fn apply_split_index_mutations(base_tree Tree, table_name string, codec TypedRowCodec, index SchemaIndexDef, states []SplitIndexMutationRowState, cfg ChunkConfig) !Tree {
-	if index.is_fts() {
-		return Tree{}
-	}
-	column := index.value_column(codec.table)!
-	simple_lookup := !index.is_json_path() && !index.is_field_selector() && !index.is_fts()
-	mut index_view := IndexView.new(base_tree, table_name, index.name)
-	for state in states {
-		old_value, old_has := if state.had_old {
-			typed_index_value_lookup_with_hint(state.old_row, index, codec.table, simple_lookup)!
-		} else {
-			ColumnValue(NullValue{}), false
-		}
-		new_value, new_has := if state.delete {
-			ColumnValue(NullValue{}), false
-		} else {
-			typed_index_value_lookup_with_hint(state.new_row, index, codec.table, simple_lookup)!
-		}
-		if old_has && (!new_has || !column_values_equal(old_value, new_value)) {
-			old_encoded := encode_index_value_without_validation(old_value, column)!
-			index_view = index_view.delete(old_encoded, state.primary_key, cfg) or { index_view }
-		}
-		if new_has && (!old_has || !column_values_equal(old_value, new_value)) {
-			new_encoded := encode_index_value_without_validation(new_value, column)!
-			index_value := typed_index_stored_value(index, codec, state.new_row,
-				state.encoded_new_row)!
-			index_view = index_view.put(new_encoded, state.primary_key, index_value, cfg)!
-		}
-	}
-	return index_view.tree
+	// Changing the only key in a split index must not create an intermediate
+	// empty tree. Apply both sides of each key change together.
+	batches := build_split_index_mutation_batches(table_name, codec, [index], states)!
+	batch := batches[index.name] or { return base_tree }
+	return apply_split_index_mutation_batch(base_tree, table_name, codec, index, batch, cfg)
 }
 
 fn build_split_index_mutation_batches(table_name string, codec TypedRowCodec, indexes []SchemaIndexDef, states []SplitIndexMutationRowState) !map[string]SplitIndexMutationBatch {
@@ -3709,7 +3661,7 @@ fn build_split_index_mutation_batches(table_name string, codec TypedRowCodec, in
 			continue
 		}
 		column := index.value_column(codec.table)!
-		simple_lookup := !index.is_json_path() && !index.is_field_selector() && !index.is_fts()
+		simple_lookup := !index.is_composite() && !index.is_json_path()
 		index_prefix := IndexView.new(Tree{}, table_name, index.name).entry_prefix().bytestr()
 		mut batch := SplitIndexMutationBatch{
 			put_items:     map[string][]u8{}

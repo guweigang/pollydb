@@ -397,3 +397,29 @@ for version in before after after before before after; do
     /tmp/pc-"$version"
 done
 ```
+
+## Writes outside indexed columns
+
+The fixture has 1,000 rows and eight projected indexes on separate attributes.
+Each index includes the id. Each iteration changes a different row's body
+from one byte to seven bytes. The driver validates the final tree against
+a fresh build of all rows and indexes. Both versions produced the same root.
+
+| Single in-memory typed put | P50 (µs) | P95 (µs) |
+|---|---:|---:|
+| Baseline `4a862ff` | 2,832 | 3,213 |
+| Skip unaffected index mutations | 537 | 717 |
+
+Each value is the median percentile across three processes on macOS arm64,
+V 0.5.3 03f4255 with default flags. Each process makes one warm-up call
+and 100 timed puts. The timing excludes persistence. Copy the driver into
+the baseline checkout and build the first binary there. Build the second
+in the updated checkout.
+
+```sh
+v -o /tmp/pd-before scripts/index_dependency_bench.v
+v -o /tmp/pd-after scripts/index_dependency_bench.v
+for version in before after after before before after; do
+    /tmp/pd-"$version"
+done
+```
