@@ -21,6 +21,7 @@ fn (index SchemaIndexDef) key_covers_columns(column ColumnDef, columns []string)
 // has an unambiguous encoding. Resolve its type before costing the scan.
 pub fn (index SchemaIndexDef) covers_projection(table TableDef, columns []string) bool {
 	if index.can_cover_columns(columns) { return true }
+	if index.is_composite() { return index.composite_projection(table, columns).fields.len > 0 }
 	if columns.len != 1 || columns[0] != index.column { return false }
 	column := table.column(index.column) or { return false }
 	return index.key_covers_columns(column, columns)

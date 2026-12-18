@@ -78,10 +78,15 @@ fn test_composite_scan_fetch_sizes_actual_first_batch() ! {
 	mut sql := vsql.open_backend('POLLYDB', probe)!
 	defer { sql.close() }
 	probe.PollyBackend.connection = sql
+	mut projected := sql.query('SELECT number FROM parts WHERE area=1 AND number>=20 ORDER BY number DESC NULLS LAST FETCH FIRST 70 ROWS ONLY')!
+	mut numbers := []int{}
+	for row in projected { numbers << row.get_int('NUMBER')! }
+	assert numbers.len == 70 && numbers[0] == 95 && numbers.last() == 26
+	assert probe.first == 64 && probe.base_rows == 0
 	base := 'SELECT id FROM parts WHERE area=1 '
 	mut result := sql.query(base + 'FETCH FIRST 1 ROW ONLY')!
 	assert (result.next() or { panic('missing first row') }).get_int('ID')! == 0
-	assert probe.first == 1
+	assert probe.first == 1 && probe.base_rows == 1
 	assert probe.hint == 1
 	mut stmt := sql.prepare(base + 'ORDER BY number DESC NULLS LAST OFFSET :skip_count ROWS FETCH FIRST :take_count ROWS ONLY')!
 	for n in [1, 5, 70] {
@@ -100,6 +105,9 @@ fn test_composite_scan_fetch_sizes_actual_first_batch() ! {
 	assert result.next() == none
 	assert probe.hint == 0 && probe.first == 64
 	sql.query('BEGIN')!
+	projected = sql.query('SELECT number FROM parts WHERE area=1 AND number>=87 ORDER BY number FETCH FIRST 1 ROW ONLY')!
+	assert (projected.next() or { panic('missing transaction key') }).get_int('NUMBER')! == 87
+	assert probe.base_rows == 0
 	result = sql.query(base + 'AND id>=90 FETCH FIRST 1 ROW ONLY')!
 	assert (result.next() or { panic('residual candidate cap') }).get_int('ID')! == 90
 	assert probe.first == 1

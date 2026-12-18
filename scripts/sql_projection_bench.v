@@ -20,8 +20,11 @@ fn benchmark() ! {
 		storage.ColumnDef.new('flag', .i64_, false)!,
 		storage.ColumnDef.new('body', .string_, false)!,
 	], ['id'])!
-	key_only := '--key-only' in os.args
-	index := if key_only {
+	composite := '--composite' in os.args
+	key_only := composite || '--key-only' in os.args
+	index := if composite {
+		storage.SchemaIndexDef{ name: 'pair', column: 'flag', key_columns: ['flag', 'score'] }
+	} else if key_only {
 		storage.SchemaIndexDef.new('by_score', 'score')!
 	} else {
 		storage.SchemaIndexDef.covering_projected('by_score', 'score', ['id'])!
@@ -43,11 +46,14 @@ fn benchmark() ! {
 	defer { sql.close() }
 	selected := if key_only { 'score' } else { 'id' }
 	control := if key_only { 'id' } else { '*' }
+	predicate := if composite { 'flag=1 AND score >= 11' } else { 'score >= 11' }
+	residual := if composite { 'id<256' } else { 'flag=1' }
+	count := if composite { 256 } else { 512 }
 	for query, expected in {
-		'SELECT ${selected} FROM scores WHERE score >= 11':                                             512
-		'SELECT ${selected} FROM scores WHERE score >= 11 ORDER BY score DESC FETCH FIRST 8 ROWS ONLY': 8
-		'SELECT ${selected} FROM scores WHERE score >= 11 AND flag=1':                                  256
-		'SELECT ${control} FROM scores WHERE score >= 11':                                              512
+		'SELECT ${selected} FROM scores WHERE ${predicate}':                                             count
+		'SELECT ${selected} FROM scores WHERE ${predicate} ORDER BY score DESC FETCH FIRST 8 ROWS ONLY': 8
+		'SELECT ${selected} FROM scores WHERE ${predicate} AND ${residual}':                             count / 2
+		'SELECT ${control} FROM scores WHERE ${predicate}':                                              count
 	} {
 		column := if query.starts_with('SELECT score') { 'SCORE' } else { 'ID' }
 		offset := if column == 'SCORE' { 10 } else { 0 }
@@ -61,8 +67,8 @@ fn benchmark() ! {
 				id := row.get_int(column)! - offset
 				n++
 				assert id == if expected == 8 {
-					513 - n
-				} else if expected == 256 {
+					if composite { 513 - 2 * n } else { 513 - n }
+				} else if composite || expected == count / 2 {
 					2 * n - 1
 				} else {
 					n

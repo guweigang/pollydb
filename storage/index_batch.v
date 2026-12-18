@@ -187,6 +187,7 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 	if size <= 0 { return error('batch size must be positive') }
 	if scan.done { return []TypedSchemaRow{} }
 	if view := scan.view {
+		tuple := scan.index.composite_projection(view.schema.codec.table, scan.columns)
 		key_only := scan.index.key_covers_columns(scan.column, scan.columns)
 		can_cover := if scan.columns.len == 0 { !scan.index.stores_projected_row() } else { scan.index.can_cover_columns(scan.columns) }
 		mut rows := []TypedSchemaRow{cap: size}
@@ -203,6 +204,11 @@ pub fn (mut scan IndexBatchCursor) next_batch(size int) ![]TypedSchemaRow {
 			if key_only {
 				mut data := TypedRowData.new()
 				decode_index_column(mut data, scan.column, entry.index_key)!
+				rows << TypedSchemaRow{ primary_key: entry.primary_key, data: data }
+				continue
+			}
+			if tuple.available(entry.value) {
+				data := tuple.decode(view.schema.codec, entry.index_key, entry.value)!
 				rows << TypedSchemaRow{ primary_key: entry.primary_key, data: data }
 				continue
 			}

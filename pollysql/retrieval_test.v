@@ -405,6 +405,8 @@ fn test_explain_costs_covering_and_competing_composite_indexes() ! {
 	mut sql := open(root,'main','main')!
 	defer { sql.close() }
 	base := 'SELECT id FROM events WHERE '
+	assert explain_has(mut sql,'SELECT score FROM events WHERE grp=1 AND score>=0 AND score<1','grp_score ENTRIES 2 BASE LOOKUPS 0')!
+	assert explain_has(mut sql,'SELECT score FROM events WHERE grp=1 AND score>=0 AND score<1 ORDER BY score DESC','grp_score ORDERED DESC ENTRIES 2 BASE LOOKUPS 0')!
 	// Three covering entries cost less than two entries plus two lookups.
 	assert explain_has(mut sql,base+'grp=1 AND score>=0 AND score<1','by_score ENTRIES 3 BASE LOOKUPS 0')!
 	assert explain_has(mut sql,base+'grp=2 AND code=1 AND score=0','grp_score ENTRIES 1 BASE LOOKUPS 1')!

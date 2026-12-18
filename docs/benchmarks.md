@@ -886,3 +886,27 @@ at P50 and 6.4% slower at P95 in these runs. The storage fast path accepts
 ordinary fixed-width boolean, integer and floating-point keys including
 NULL. The SQL benchmark exercises integer scans. Variable-width, composite
 and derived keys do not qualify for this shortcut.
+
+### SQL reads from composite index keys
+
+Build with `v -cc tcc -o /tmp/sql-projection scripts/sql_projection_bench.v`
+and run `/tmp/sql-projection --composite`. Copy the same driver to baseline
+`40d8dfd`. This mode uses an ordinary index on `(flag, score)` and the
+same 512 rows with 2 KiB text. The equality prefix selects 256 rows.
+Each query checks all returned values. The figures below are medians of
+five alternating runs on macOS arm64, in microseconds, with three warmups
+and 31 samples per query per run.
+
+| Query over flag = 1 AND score >= 11 | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Select score | 10,911 | 7,462 | 13,794 | 9,316 |
+| Select score, descending score, first 8 | 1,568 | 1,347 | 2,010 | 1,990 |
+| Select score, recheck id < 256 | 12,453 | 12,345 | 14,422 | 14,881 |
+| Select id | 12,417 | 12,492 | 14,946 | 14,795 |
+
+The first two queries can recheck both predicates and return the score
+from the tuple alone. The other two still read primary rows. Their P50
+changed by less than 1% in either direction and the id recheck increased
+P95 by 3.2%. Composite fields have independent terminators and a hex
+encoding, so embedded binary delimiters do not affect decoding. Native
+indexes can also combine tuple fields with stored payload columns.

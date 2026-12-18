@@ -84,7 +84,8 @@ fn test_plain_fixed_width_keys_require_no_base_tree() ! {
 	text := SchemaIndexDef.new('by_id', 'id')!
 	assert !text.covers_projection(table, ['id'])
 	composite := SchemaIndexDef{name: 'pair', column: 'rank', key_columns: ['rank','visible']}
-	assert !composite.covers_projection(table, ['rank'])
+	assert composite.covers_projection(table, ['rank'])
+	assert !composite.covers_projection(table, ['rank', 'id'])
 	db.register_table(TypedTableSpec.new(table, indexes)!)!
 	session := db.open_session('main')!
 	mut seed := TypedWriteSet.new()
