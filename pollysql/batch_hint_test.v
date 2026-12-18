@@ -250,3 +250,54 @@ fn test_ordered_choice_reuse_requires_matching_read_snapshot_and_table() ! {
 	scan := backend.execution_index_scan(spec, req) or { panic('missing transaction choice') }
 	assert scan.note != 'pinned'
 }
+
+fn test_competing_sql_indexes_follow_bound_ranges_and_current_transaction() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-range-cost-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut setup := create_database(root, CreateOptions{})!
+	setup.query('CREATE TABLE parts (id BIGINT PRIMARY KEY, area BIGINT, score BIGINT, code BIGINT)')!
+	mut values := []string{}
+	for id in 0 .. 160 {
+		area := if id < 159 { 1 } else { 2 }
+		code := if id == 158 { 1 } else { 2 }
+		values << '(${id},${area},${id},${code})'
+	}
+	setup.query('INSERT INTO parts VALUES ' + values.join(','))!
+	setup.query_script('
+		CREATE INDEX pair_idx ON parts(area,score);
+		CREATE INDEX by_score ON parts(score);
+		CREATE INDEX by_code ON parts(code);
+	')!
+	setup.close()
+	mut probe := &BatchProbe{ PollyBackend: open_repository_backend(root, 'main', 'main', '', false)! }
+	mut sql := vsql.open_backend('POLLYDB', probe)!
+	defer { sql.close() }
+	probe.PollyBackend.connection = sql
+	mut stmt := sql.prepare('SELECT id FROM parts WHERE area=:needle AND code=:needle')!
+	for n in [1, 2, 1] {
+		mut rows := stmt.query({'needle':vsql.new_integer_value(n)})!
+		assert (rows.next() or { panic('missing match') }).get_int('ID')! == 157+n
+		assert rows.next() == none
+		assert probe.first == 1
+	}
+	mut exact := sql.query('SELECT id FROM parts WHERE code=2 AND score>=159')!
+	assert (exact.next() or { panic('missing range match') }).get_int('ID')! == 159
+	assert probe.first == 1
+	mut empty := sql.query('SELECT id FROM parts WHERE area=1 AND code=0')!
+	assert empty.next() == none
+	assert probe.first == 0
+	mut ordered := sql.query('SELECT id FROM parts WHERE area=1 AND code=1 ORDER BY score DESC FETCH FIRST 1 ROW ONLY')!
+	assert (ordered.next() or { panic('ordered scan lost match') }).get_int('ID')! == 158
+	assert probe.received_plans == 1
+	sql.query('BEGIN')!
+	sql.query('UPDATE parts SET code=1 WHERE score>=155')!
+	mut staged := stmt.query({'needle':vsql.new_integer_value(1)})!
+	mut ids := []int{}
+	for row in staged { ids << row.get_int('ID')! }
+	assert ids == [155,156,157,158]
+	assert probe.first == 5
+	sql.query('ROLLBACK')!
+	mut restored := stmt.query({'needle':vsql.new_integer_value(1)})!
+	assert (restored.next() or { panic('missing restored match') }).get_int('ID')! == 158
+	assert probe.first == 1
+}

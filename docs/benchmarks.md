@@ -808,3 +808,32 @@ from its own execution on the same table and commit. Writable transactions
 still recheck availability. The equality latency difference between the
 two older versions was smaller in this run than in the earlier five-run
 comparison. Compare versions within the same run.
+
+### Competing SQL integer indexes
+
+Build `v -o /tmp/sql-index-cost scripts/sql_index_cost_bench.v` and run
+`/tmp/sql-index-cost`. Copy the driver to `3ec4ff2` to run the baseline.
+The fixture has 512 rows and three indexes on `(area, score)`, `score` and
+`code`. Area 1 and code 2 each occur 511 times. Area 2 and code 1 each
+occur once. All scores are distinct. Each query is prepared once, runs
+three warm-ups and then records 31 executions including row consumption.
+The driver verifies the returned IDs outside the timed region. Each cell
+reports median P50 / P95 in microseconds from five alternating runs per
+version on macOS arm64 using the default V build.
+
+| Predicate | `3ec4ff2` | Range costing |
+|---|---:|---:|
+| `area=1 AND code=1` | 24,627 / 30,085 | 1,490 / 2,137 |
+| `area=2 AND code=2` | 1,232 / 1,814 | 1,584 / 2,736 |
+| `code=2 AND score>=510` | 23,479 / 26,908 | 1,523 / 2,928 |
+| `area=1 AND code=0` | 24,806 / 30,054 | 1,384 / 2,383 |
+| `score=511` | 1,220 / 1,827 | 1,216 / 1,856 |
+
+With multiple eligible indexes, SQL counts the physical ranges at the
+statement snapshot or in the staged transaction. One unit is charged
+per entry and one per expected primary lookup. EXPLAIN shows the chosen
+range's entry and lookup estimates before residual filtering and LIMIT.
+The second query already had a selective composite prefix, so the extra
+planning cost increased its P50 by 352 µs. The last query has just one
+eligible index and bypasses range counting. These measurements use warm
+reads and skewed keys. Ordered scans compare only order-compatible paths.

@@ -372,3 +372,44 @@ fn test_sql_integer_range_and_ordered_scan() ! {
 	assert (rows.next() or { panic('missing restored row') }).get_int('ID')! == 6
 	assert rows.next() == none
 }
+
+fn test_explain_costs_covering_and_competing_composite_indexes() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-cost-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('events', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('grp', .i64_, false)!,
+		storage.ColumnDef.new('score', .i64_, false)!,
+		storage.ColumnDef.new('code', .i64_, false)!,
+	], ['id'])!
+	indexes := [
+		storage.SchemaIndexDef.new('by_grp','grp')!,
+		storage.SchemaIndexDef.covering('by_score','score')!,
+		storage.SchemaIndexDef{ name:'grp_code', column:'grp', key_columns:['grp','code'] },
+		storage.SchemaIndexDef{ name:'grp_score', column:'grp', key_columns:['grp','score'] },
+	]
+	db.register_table(storage.TypedTableSpec.new(table,indexes)!)!
+	session := db.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for i in 0 .. 12 {
+		mut row := storage.TypedRowData.new()
+		row.set('id',i64(i))
+		row.set('grp',if i < 2 { i64(1) } else { i64(2) })
+		row.set('score',i64(i/3))
+		row.set('code',i64(1))
+		writes.put('events',i.str().bytes(),row)
+	}
+	session.apply_write_set(mut db,writes,storage.ChunkConfig.default(),storage.CommitMeta{})!
+	db.close()!
+	mut sql := open(root,'main','main')!
+	defer { sql.close() }
+	base := 'SELECT id FROM events WHERE '
+	// Three covering entries cost less than two entries plus two lookups.
+	assert explain_has(mut sql,base+'grp=1 AND score>=0 AND score<1','by_score ENTRIES 3 BASE LOOKUPS 0')!
+	assert explain_has(mut sql,base+'grp=2 AND code=1 AND score=0','grp_score ENTRIES 1 BASE LOOKUPS 1')!
+	assert explain_has(mut sql,base+'grp=2 AND code=1 AND score=0 ORDER BY score','grp_score ORDERED ASC ENTRIES 1 BASE LOOKUPS 1')!
+	mut rows := sql.query(base+'grp=2 AND code=1 AND score=0')!
+	assert (rows.next() or {panic('missing selective hit')}).get_int('ID')! == 2
+	assert rows.next() == none
+}

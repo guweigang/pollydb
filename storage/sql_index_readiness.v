@@ -6,7 +6,15 @@ import json2
 const sql_index_ready_prefix = 'sql_index_ready:'
 
 fn sql_index_readiness_name(spec TypedTableSpec, index SchemaIndexDef) string {
-	identity := json2.encode([spec.table.storage_name(), json2.encode(index)])
+	// The catalog reconstructs plain and composite indexes with the
+	// constructor default for the unused JSON type. Native struct literals
+	// can have a different default before the first reopen.
+	canonical := if !index.is_json_path() && !index.is_field_selector() && !index.is_fts() && !index.is_embedding() {
+		SchemaIndexDef{ ...index, json_field_type: .string_ }
+	} else {
+		index
+	}
+	identity := json2.encode([spec.table.storage_name(), json2.encode(canonical)])
 	return sql_index_ready_prefix + sha256.hexhash(identity)
 }
 

@@ -3,17 +3,7 @@ module pollysql
 import storage
 import vsql
 
-struct CompositeSqlLookup {
-	index   storage.SchemaIndexDef
-	bounds  storage.CompositeRange
-	reverse bool
-}
-
-fn (mut backend PollyBackend) composite_sql_index(spec storage.TypedTableSpec, request vsql.ScanRequest) ?CompositeSqlLookup {
-	if backend.local != none || request.equalities.len == 0 || !spec.indexes.any(it.is_composite()) {
-		return none
-	}
-	labels := sql_column_names(spec)
+fn (mut backend PollyBackend) add_composite_scans(spec storage.TypedTableSpec, labels []string, request vsql.ScanRequest, mut candidates []SqlIndexScan) {
 	mut predicates := []storage.IndexRangePredicate{}
 	for equality in request.equalities {
 		i := labels.index(equality.column)
@@ -27,21 +17,20 @@ fn (mut backend PollyBackend) composite_sql_index(spec storage.TypedTableSpec, r
 			predicates << storage.IndexRangePredicate{ column: spec.table.columns[i].name, op: bound.op, value: bound.value.int_value() }
 		}
 	}
-	mut best := CompositeSqlLookup{}
-	mut score := 0
 	for index in spec.indexes {
 		if !index.is_composite() { continue }
 		bounds := index.composite_range(spec.table, predicates) or { continue }
 		rank := bounds.equalities * 2 + int(bounds.ranged)
-		if rank <= score { continue }
 		reverse := composite_order(spec, labels, index, bounds, request) or { continue }
 		if backend.sql_index_ready(spec, index) {
-			best = CompositeSqlLookup{index, bounds, reverse}
-			score = rank
+			candidates << SqlIndexScan{
+				index: index
+				batch: storage.IndexBatchRequest{ op: 'composite', composite: bounds, reverse: reverse }
+				note: 'COMPOSITE INDEX ${index.name}'
+				rank: 3 + rank
+			}
 		}
 	}
-	if score == 0 { return none }
-	return best
 }
 
 // Equality keys are constant. Remaining sort keys must follow the physical

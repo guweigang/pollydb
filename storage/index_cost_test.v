@@ -74,3 +74,22 @@ fn test_compat_cost_choice_and_transaction_agree_for_numeric_ranges() ! {
 	assert tx.query_page(second)!.rows.map(it.primary_key.bytestr()) == ['126', '127']
 	assert session.query_page(mut db, second)!.rows == tx.query_page(second)!.rows
 }
+
+fn test_sql_index_proof_ignores_only_unused_json_type() ! {
+	table := TableDef.new('events', [
+		ColumnDef.new('id', .i64_, false)!,
+		ColumnDef.new('grp', .i64_, false)!,
+		ColumnDef.new('score', .i64_, false)!,
+	], ['id'])!
+	native := SchemaIndexDef{ name: 'pair', column: 'grp', key_columns: ['grp', 'score'] }
+	spec := TypedTableSpec.new(table, [native])!
+	base := SchemaIndexDef.new('pair', 'grp')!
+	reopened := SchemaIndexDef{ ...base, key_columns: native.key_columns }
+	proof := sql_index_readiness_name(spec, native)
+	assert proof == sql_index_readiness_name(spec, reopened)
+	assert proof != sql_index_readiness_name(spec, base)
+	assert proof != sql_index_readiness_name(spec, SchemaIndexDef{ ...reopened, key_columns: ['grp', 'id'] })
+	assert proof != sql_index_readiness_name(spec, SchemaIndexDef{ ...reopened, stores_row: true })
+	selector := SchemaIndexDef{ ...base, markdown_selector: 'title' }
+	assert sql_index_readiness_name(spec, selector) != sql_index_readiness_name(spec, SchemaIndexDef{ ...selector, json_field_type: .i64_ })
+}

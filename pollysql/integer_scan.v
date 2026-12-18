@@ -7,6 +7,8 @@ struct SqlIndexScan {
 	index storage.SchemaIndexDef
 	batch storage.IndexBatchRequest
 	note  string
+	rank int
+	entries int = -1
 }
 
 fn (mut backend PollyBackend) sql_index_ready(spec storage.TypedTableSpec, index storage.SchemaIndexDef) bool {
@@ -25,7 +27,7 @@ struct OrderedIndexChoice {
 fn (choice OrderedIndexChoice) description() string {
 	if choice.scan.note == '' { return '' }
 	direction := if choice.scan.batch.reverse { 'DESC' } else { 'ASC' }
-	return '${choice.scan.note} ORDERED ${direction}'
+	return '${choice.scan.note} ORDERED ${direction}${choice.scan.cost_note()}'
 }
 
 fn (mut backend PollyBackend) plan_ordered_scan(table vsql.Table, request vsql.ScanRequest) !vsql.OrderedScanChoice {
@@ -53,17 +55,12 @@ fn (mut backend PollyBackend) sql_index_scan(spec storage.TypedTableSpec, reques
 	if backend.local != none || spec.indexes.len == 0 || (request.order.len == 0 && request.equalities.len == 0 && request.ranges.len == 0) {
 		return none
 	}
-	if chosen := backend.composite_sql_index(spec, request) {
-		return SqlIndexScan{
-			index: chosen.index
-			batch: storage.IndexBatchRequest{ op: 'composite', composite: chosen.bounds, reverse: chosen.reverse }
-			note:  'COMPOSITE INDEX ${chosen.index.name}'
-		}
-	}
 	labels := sql_column_names(spec)
 	names := spec.table.columns.map(it.name)
-	mut best := SqlIndexScan{}
-	mut rank := 0
+	mut candidates := []SqlIndexScan{}
+	if request.equalities.len > 0 && spec.indexes.any(it.is_composite()) {
+		backend.add_composite_scans(spec, labels, request, mut candidates)
+	}
 	for index in spec.indexes {
 		if index.is_composite() || index.is_json_path() || index.is_field_selector() || index.is_fts() || index.is_embedding() {
 			continue
@@ -80,7 +77,7 @@ fn (mut backend PollyBackend) sql_index_scan(spec storage.TypedTableSpec, reques
 			'between' { 2 }
 			else { 1 }
 		}
-		if score <= rank || !backend.sql_index_ready(spec, index) { continue }
+		if !backend.sql_index_ready(spec, index) { continue }
 		if batch.op == 'ordered' && column.nullable {
 			if request.order[0].nulls_first == reverse { continue }
 			complete := if backend.read_only {
@@ -95,11 +92,14 @@ fn (mut backend PollyBackend) sql_index_scan(spec storage.TypedTableSpec, reques
 			'between' { 'RANGE' }
 			else { 'FULL' }
 		}
-		best = SqlIndexScan{index, batch, '${kind} INDEX ${index.name}'}
-		rank = score
+		candidates << SqlIndexScan{
+			index: index
+			batch: batch
+			note: '${kind} INDEX ${index.name}'
+			rank: score
+		}
 	}
-	if rank == 0 { return none }
-	return best
+	return backend.choose_sql_scan(spec, candidates)
 }
 
 // Integer keys are discrete. Normalize strict endpoints into the inclusive

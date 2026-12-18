@@ -105,7 +105,7 @@ fn (mut backend PollyBackend) describe_scan(table vsql.Table, request vsql.ScanR
 	if request.equalities.len > 0 || request.ranges.len > 0 {
 		spec := backend.spec(table)!
 		if chosen := backend.sql_index_scan(spec, request) {
-			return chosen.note
+			return chosen.note + chosen.cost_note()
 		}
 	}
 	return ''
