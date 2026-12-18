@@ -28,6 +28,7 @@ pub struct Connection {
 mut:
 	catalogs            map[string]&CatalogConnection
 	active_cursor       ?&QueryCursor
+	explaining          bool
 	parse_cache         &core.FifoCache[SqlParse] = &core.FifoCache[SqlParse]{ capacity: 128 }
 	pg_inference        ?&PgTypeInference
 	pg_sort_order       bool

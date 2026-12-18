@@ -13,9 +13,23 @@ struct BatchProbe {
 mut:
 	hint  int
 	first int
+	descriptions int
+	ordered_plans int
+	received_plans int
+}
+
+fn (mut probe BatchProbe) describe_scan(table vsql.Table, request vsql.ScanRequest) !string {
+	probe.descriptions++
+	return probe.PollyBackend.describe_scan(table, request)
+}
+
+fn (mut probe BatchProbe) plan_ordered_scan(table vsql.Table, request vsql.ScanRequest) !vsql.OrderedScanChoice {
+	probe.ordered_plans++
+	return probe.PollyBackend.plan_ordered_scan(table, request)
 }
 
 fn (mut probe BatchProbe) open_scan(table vsql.Table, request vsql.ScanRequest) !vsql.ScanCursor {
+	if request.ordered_plan != none { probe.received_plans++ }
 	probe.hint = request.batch_hint
 	probe.first = 0
 	spec := probe.PollyBackend.spec(table)!
@@ -163,4 +177,76 @@ fn test_single_column_range_batch_stops_at_both_endpoints() ! {
 	mut page := sql.query('SELECT score FROM scores ORDER BY score DESC NULLS LAST FETCH FIRST 1 ROW ONLY')!
 	assert (page.next() or { panic('missing maximum') }).get_int('SCORE')! == 79
 	assert probe.first == 1
+}
+
+fn test_index_descriptions_and_order_choices_are_execution_scoped() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-plan-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut setup := create_database(root, CreateOptions{})!
+	setup.query_script('
+		CREATE TABLE scores (id BIGINT PRIMARY KEY, score BIGINT);
+		INSERT INTO scores VALUES (1,5),(2,6),(3,7);
+		CREATE INDEX by_score ON scores(score);
+	')!
+	setup.close()
+	mut probe := &BatchProbe{ PollyBackend: open_repository_backend(root, 'main', 'main', '', false)! }
+	mut sql := vsql.open_backend('POLLYDB', probe)!
+	defer { sql.close() }
+	probe.PollyBackend.connection = sql
+	stmt := 'SELECT id FROM scores WHERE score=5'
+	sql.query(stmt)!
+	assert probe.descriptions == 0
+	mut explanation := sql.query('EXPLAIN ' + stmt)!
+	mut found := false
+	for row in explanation {
+		if row.get_string('EXPLAIN')!.contains('EQUALITY INDEX BY_SCORE') { found = true }
+	}
+	assert found && probe.descriptions == 1
+	sql.query('EXPLAIN SELECT missing FROM scores WHERE score=5') or {}
+	before := probe.descriptions
+	mut simple := sql.query_cursor(stmt)!
+	simple.next()!
+	simple.close()
+	assert probe.descriptions == before
+	mut ordered := sql.prepare('SELECT id FROM scores WHERE score>=:bound ORDER BY score FETCH FIRST 1 ROW ONLY')!
+	for n in [5,7,6] {
+		mut rows := ordered.query({'bound': vsql.new_integer_value(n)})!
+		assert (rows.next() or { panic('missing bound row') }).get_int('ID')! == n - 4
+	}
+	assert probe.descriptions == before
+	assert probe.ordered_plans == 3 && probe.received_plans == 3
+}
+
+fn test_ordered_choice_reuse_requires_matching_read_snapshot_and_table() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-pinned-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut setup := create_database(root, CreateOptions{})!
+	setup.query_script('
+		CREATE TABLE scores (id BIGINT PRIMARY KEY, score BIGINT NOT NULL);
+		INSERT INTO scores VALUES (1,5);
+		CREATE INDEX by_score ON scores(score);
+	')!
+	setup.close()
+	mut backend := open_repository_backend(root, 'main', 'main', '', false)!
+	backend.begin_read()!
+	defer { backend.rollback() }
+	table := backend.tables()![0]
+	spec := backend.spec(table)!
+	request := vsql.ScanRequest{ order: [vsql.ScanOrder{ column: 'SCORE', nulls_first: true }] }
+	selected := backend.plan_ordered_scan(table, request)!
+	assert selected.description().contains('BY_SCORE')
+	choice := selected as OrderedIndexChoice
+	// Mark the plan so a fresh selection can be distinguished from reuse.
+	marked := OrderedIndexChoice{ ...choice, scan: SqlIndexScan{ ...choice.scan, note: 'pinned' } }
+	for i, candidate in [marked, OrderedIndexChoice{ ...marked, head: 'old' },
+		OrderedIndexChoice{ ...marked, table: 'other' }] {
+		req := vsql.ScanRequest{ ...request, ordered_plan: vsql.OrderedScanChoice(candidate) }
+		scan := backend.execution_index_scan(spec, req) or { panic('missing ordered choice') }
+		assert (scan.note == 'pinned') == (i == 0)
+	}
+	backend.rollback()
+	backend.begin()!
+	req := vsql.ScanRequest{ ...request, ordered_plan: vsql.OrderedScanChoice(marked) }
+	scan := backend.execution_index_scan(spec, req) or { panic('missing transaction choice') }
+	assert scan.note != 'pinned'
 }

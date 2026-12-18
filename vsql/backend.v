@@ -64,6 +64,7 @@ pub:
 	equalities []ScanEquality
 	ranges []ScanRange
 	order []ScanOrder
+	ordered_plan ?OrderedScanChoice
 	// Suggested first batch size including OFFSET. Never caps candidates.
 	batch_hint int
 	selector   ?ScanSelector

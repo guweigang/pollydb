@@ -70,7 +70,7 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 			return &SelectorRowScan{ rows: unique }
 		}
 	}
-	if chosen := backend.sql_index_scan(spec, request) {
+	if chosen := backend.execution_index_scan(spec, request) {
 		req := chosen.batch
 		cursor := if backend.read_only {
 			// Reuse the statement catalog and pin the reader to the same commit

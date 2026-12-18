@@ -16,13 +16,37 @@ fn (mut backend PollyBackend) sql_index_ready(spec storage.TypedTableSpec, index
 	return backend.tx.equality_index_ready(mut backend.db, spec, index) or { false }
 }
 
-fn (mut backend PollyBackend) describe_ordered_scan(table vsql.Table, request vsql.ScanRequest) !string {
+struct OrderedIndexChoice {
+	head string
+	table string
+	scan SqlIndexScan
+}
+
+fn (choice OrderedIndexChoice) description() string {
+	if choice.scan.note == '' { return '' }
+	direction := if choice.scan.batch.reverse { 'DESC' } else { 'ASC' }
+	return '${choice.scan.note} ORDERED ${direction}'
+}
+
+fn (mut backend PollyBackend) plan_ordered_scan(table vsql.Table, request vsql.ScanRequest) !vsql.OrderedScanChoice {
 	spec := backend.spec(table)!
 	if chosen := backend.sql_index_scan(spec, request) {
-		direction := if chosen.batch.reverse { 'DESC' } else { 'ASC' }
-		return '${chosen.note} ORDERED ${direction}'
+		return OrderedIndexChoice{backend.read_head, spec.name(), chosen}
 	}
-	return ''
+	return OrderedIndexChoice{}
+}
+
+fn (mut backend PollyBackend) execution_index_scan(spec storage.TypedTableSpec, request vsql.ScanRequest) ?SqlIndexScan {
+	// A transaction may have changed after planning. Recheck mutable views
+	// and use the pinned choice only for this read-only statement.
+	if backend.read_only && backend.read_head != '' && request.order.len > 0 {
+		if plan := request.ordered_plan {
+			if plan is OrderedIndexChoice && plan.head == backend.read_head && plan.table == spec.name() {
+				return plan.scan
+			}
+		}
+	}
+	return backend.sql_index_scan(spec, request)
 }
 
 fn (mut backend PollyBackend) sql_index_scan(spec storage.TypedTableSpec, request vsql.ScanRequest) ?SqlIndexScan {

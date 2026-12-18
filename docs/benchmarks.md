@@ -784,3 +784,27 @@ and streams results in index order. A full ordered scan of a nullable
 column also checks row and index counts because native writes may omit
 nullable fields. The warm fixture benefits from cached counts. Partial
 indexes and incompatible NULL placement retain a fallback path.
+
+### Avoiding duplicate SQL scan planning
+
+This reruns `scripts/integer_scan_bench.v` from the preceding section
+against the version before the range scan change, the initial range
+implementation and the updated planner. Each row uses the same 512-row
+fixture, three warm-ups and 31 timed queries per process. Cells report
+median P50 / P95 in microseconds across seven alternating runs per
+version on macOS arm64 with the default V build.
+
+| Query | `8d4c90c` | `aaa4097` | Updated |
+|---|---:|---:|---:|
+| Score equals 401 | 1,309 / 2,059 | 1,331 / 2,744 | 1,154 / 1,888 |
+| Four scores ascending | 11,992 / 16,226 | 1,776 / 2,985 | 1,672 / 2,972 |
+| Descending range with OFFSET | 13,008 / 18,514 | 2,285 / 4,215 | 2,120 / 3,482 |
+| Highest score | 11,146 / 14,562 | 1,414 / 2,760 | 1,240 / 2,325 |
+| Empty range | 9,824 / 12,980 | 1,123 / 1,875 | 1,072 / 1,825 |
+
+Ordinary execution skips the index description used for EXPLAIN.
+When an index supplies ORDER BY, a read-only cursor can reuse the choice
+from its own execution on the same table and commit. Writable transactions
+still recheck availability. The equality latency difference between the
+two older versions was smaller in this run than in the earlier five-run
+comparison. Compare versions within the same run.

@@ -72,6 +72,9 @@ fn (p PreparedStmt) combined_params(params map[string]Value) map[string]Value {
 }
 
 fn (mut p PreparedStmt) query_internal(params map[string]Value) !Result {
+	previous := p.c.explaining
+	p.c.explaining = p.explain
+	defer { p.c.explaining = previous }
 	all_params := p.combined_params(params)
 	stmt := p.stmt
 	match stmt {
