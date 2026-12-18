@@ -64,3 +64,34 @@ fn test_table_projection_applies_to_cursor_reads_and_preserves_checks() ! {
 	}
 	assert false, 'omitted required column was not validated'
 }
+
+fn test_point_read_distinguishes_missing_rows_from_damaged_storage() ! {
+	table := TableDef.new('items', [ColumnDef.new('id', .i64_, false)!, ColumnDef.new('name', .string_, false)!], ['id'])!
+	codec := TypedRowCodec.new(table)
+	mut row := TypedRowData.new()
+	row.set('id', i64(1))
+	row.set('name', 'one')
+	mut data := TableView.new(Tree{}, 'items')
+	data = data.put('1'.bytes(), codec.encode(row)!, ChunkConfig.default())!
+	data = data.put('10'.bytes(), [u8(1)], ChunkConfig.default())!
+	view := TypedSchemaView.new(data, codec)
+	item, found := view.find_row('1'.bytes(), ['name'])!
+	assert found && item.primary_key.bytestr() == '1'
+	assert item.data.get('name')! == ColumnValue('one') && !item.data.has('id')
+	for key in ['0','100','2'] {
+		_, exists := view.find_row(key.bytes(), [])!
+		assert !exists
+	}
+	mut damaged := false
+	view.find_row('10'.bytes(), []) or {
+		assert err.msg().contains('payload too short')
+		damaged = true
+	}
+	assert damaged
+	missing := TypedSchemaView.new(TableView.new(Tree{root: data.tree.root}, 'items'), codec)
+	missing.find_row('1'.bytes(), []) or {
+		assert err.msg().contains('root node not found')
+		return
+	}
+	assert false, 'missing node treated as missing row'
+}

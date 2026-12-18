@@ -415,3 +415,96 @@ fn test_explain_costs_covering_and_competing_composite_indexes() ! {
 	assert (rows.next() or {panic('missing selective hit')}).get_int('ID')! == 2
 	assert rows.next() == none
 }
+
+fn test_primary_reads_require_complete_scans_and_follow_native_roots() ! {
+	root := os.join_path(os.temp_dir(), 'primary-read-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	table := storage.TableDef.new('items', [
+		storage.ColumnDef.new('id', .i64_, false)!,
+		storage.ColumnDef.new('qty', .i64_, false)!,
+		storage.ColumnDef.new('body', .string_, false)!,
+	], ['id'])!
+	db.register_table(storage.TypedTableSpec.new(table, [])!)!
+	session := db.open_session('main')!
+	mut writes := storage.TypedWriteSet.new()
+	for i in 1 .. 4 {
+		mut row := storage.TypedRowData.new()
+		row.set('id', i64(i))
+		row.set('qty', i64(i * 10))
+		row.set('body', 'wide'.repeat(100))
+		writes.put('items', i.str().bytes(), row)
+	}
+	session.apply_write_set(mut db, writes, storage.ChunkConfig.default(), storage.CommitMeta{})!
+	db.close()!
+	mut sql := open(root,'main','main')!
+	defer { sql.close() }
+	query := 'SELECT qty FROM items WHERE id=1'
+	note := 'PRIMARY KEY LOOKUP'
+	assert !explain_has(mut sql, query, note)!
+	mut rows := sql.query(query + ' FETCH FIRST 1 ROW ONLY')!
+	assert (rows.next() or { panic('missing limited row') }).get_int('QTY')! == 10
+	assert !explain_has(mut sql, query, note)!
+	mut cursor := sql.query_cursor(query)!
+	_, found := cursor.next()!
+	assert found
+	cursor.close()
+	assert !explain_has(mut sql, query, note)!
+	rows = sql.query(query)!
+	assert (rows.next() or { panic('missing cold row') }).get_int('QTY')! == 10
+	assert rows.next() == none
+	assert explain_has(mut sql, query, note)!
+	mut stmt := sql.prepare('SELECT qty FROM items WHERE id=:id AND qty>=20')!
+	for id in [1,2,4,3,-1] {
+		rows = stmt.query({'id': vsql.new_integer_value(id)})!
+		if id in [2,3] {
+			assert (rows.next() or { panic('missing rebound row') }).get_int('QTY')! == id*10
+		}
+		assert rows.next() == none
+	}
+	db = storage.open_database(root, 'main')!
+	later := db.open_session('main')!
+	mut duplicate := storage.TypedRowData.new()
+	duplicate.set('id', i64(1))
+	duplicate.set('qty', i64(99))
+	duplicate.set('body', 'native')
+	later.put_row(mut db, 'items', 'z|opaque'.bytes(), duplicate, storage.ChunkConfig.default(), storage.CommitMeta{})!
+	db.close()!
+	assert !explain_has(mut sql, query, note)!
+	for _ in 0 .. 2 {
+		rows = sql.query(query)!
+		mut values := []int{}
+		for row in rows { values << row.get_int('QTY')! }
+		assert values == [10,99]
+		assert !explain_has(mut sql, query, note)!
+	}
+}
+
+fn test_composite_primary_lookup_rechecks_residuals_and_transaction_changes() ! {
+	root := os.join_path(os.temp_dir(), 'composite-primary-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut sql := create_database(root, CreateOptions{})!
+	defer { sql.close() }
+	sql.query_script('CREATE TABLE pairs (a BIGINT, b BIGINT, qty BIGINT, PRIMARY KEY(a,b)); BEGIN; INSERT INTO pairs VALUES (1,2,3),(2,1,4);')!
+	note := 'PRIMARY KEY LOOKUP'
+	query := 'SELECT qty FROM pairs WHERE b=2 AND a=1'
+	assert explain_has(mut sql, query, note)!
+	assert !explain_has(mut sql,'SELECT qty FROM pairs WHERE b=2',note)!
+	mut rows := sql.query(query + ' AND qty=4')!
+	assert rows.next() == none
+	rows = sql.query(query)!
+	assert (rows.next() or { panic('missing composite key') }).get_int('QTY')! == 3
+	sql.query('UPDATE pairs SET qty=7 WHERE a=1 AND b=2')!
+	assert !explain_has(mut sql, query, note)!
+	rows = sql.query(query)!
+	assert (rows.next() or { panic('missing updated row') }).get_int('QTY')! == 7
+	assert rows.next() == none
+	assert explain_has(mut sql, query, note)!
+	sql.query('DELETE FROM pairs WHERE b=2 AND a=1')!
+	rows = sql.query(query)!
+	assert rows.next() == none
+	assert explain_has(mut sql, query, note)!
+	sql.query('ROLLBACK')!
+	rows = sql.query(query)!
+	assert rows.next() == none
+}

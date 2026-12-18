@@ -963,3 +963,29 @@ requires verification again. Native rows with opaque addresses fall back
 to ownership maps and may require a second scan after a mismatch.
 Secondary unique constraints and normalized conflict targets keep token
 checks. These results measure primary-key checks on canonical tables.
+
+### Repeated SQL integer primary-key reads
+
+Build with `v -cc tcc -o /tmp/sql-primary-read scripts/sql_primary_read_bench.v`
+and run `/tmp/sql-primary-read`. For comparison, copy the same driver to
+baseline `240337f`. The fixture uses 512 rows with 512-byte text, an
+integer primary key stored at its SQL address, and no secondary indexes.
+Each mode opens a fresh connection and prepares a parameterized lookup.
+Hits vary the key and check the returned quantity. Misses check for an
+empty result. These are median P50 / P95 values in microseconds from five
+alternating runs on macOS arm64, with three warmups and 31 samples per case.
+
+| Mode | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Snapshot hit | 10,101 | 1,011 | 13,633 | 1,533 |
+| Snapshot miss | 9,754 | 983 | 13,266 | 1,702 |
+| Transaction hit | 9,231 | 514 | 12,822 | 835 |
+| Transaction miss | 8,884 | 435 | 11,238 | 705 |
+
+The first hit still scans the table to verify physical addresses. Median
+first-hit time went from 12,521 to 12,368 µs on snapshots and from 9,551 to
+10,729 µs in transactions (+12.3%). A completed scan can verify all integer
+components of a primary key for the current root and table definition.
+A partial scan or an opaque address cannot establish that mapping. On a
+subsequent eligible query, EXPLAIN shows `PRIMARY KEY LOOKUP` and SQL still
+checks the predicate. Existing secondary index plans take precedence.

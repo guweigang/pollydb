@@ -75,7 +75,7 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 					seen[key] = true
 				}
 			}
-			return &SelectorRowScan{ rows: unique }, []string{}
+			return &MaterializedRowScan{ rows: unique }, []string{}
 		}
 	}
 	if chosen := backend.execution_index_scan(spec, request) {
@@ -110,6 +110,9 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 			}
 		}
 	}
+	if key := primary_scan_key(spec, request) {
+		return backend.primary_read(spec, key, native)!, columns
+	}
 	if backend.read_only {
 		mut reader := backend.read_session.table_reader(mut backend.db, spec.name())!
 		mut cursor := reader.scan_cursor(limit)!
@@ -132,6 +135,14 @@ fn (mut backend PollyBackend) describe_scan(table vsql.Table, request vsql.ScanR
 		spec := backend.spec(table)!
 		if chosen := backend.sql_index_scan(spec, request) {
 			return chosen.note + chosen.cost_note()
+		}
+		if _ := primary_scan_key(spec, request) {
+			root := if backend.read_only {
+				backend.db.snapshot_table_reader_for_commit(backend.read_head, spec.name())!.root_cid
+			} else {
+				backend.tx.transaction().current_tree().root.cid
+			}
+			if backend.primary_proof.matches(root, spec.table) { return 'PRIMARY KEY LOOKUP' }
 		}
 	}
 	return ''
@@ -188,13 +199,13 @@ fn (mut scan BatchedIndexScan) next_row() !(storage.TypedSchemaRow, bool) {
 	return row, true
 }
 
-struct SelectorRowScan {
+struct MaterializedRowScan {
 	rows []storage.TypedSchemaRow
 mut:
 	next_index int
 }
 
-fn (mut cursor SelectorRowScan) next_row() !(storage.TypedSchemaRow, bool) {
+fn (mut cursor MaterializedRowScan) next_row() !(storage.TypedSchemaRow, bool) {
 	if cursor.next_index == cursor.rows.len {
 		return storage.TypedSchemaRow{}, false
 	}
