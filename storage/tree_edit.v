@@ -92,32 +92,33 @@ fn (tree Tree) edit_leaves(first []TreePathStep, sorted []Mutation, insert_only 
 	mut edits := []NodeEdit{}
 	mut offset := 0
 	mut carry := []KVPair{}
-	mut seek := sorted[0].key.clone()
+	mut path := first.clone()
+	mut state := TreeChunkState{}
 	for {
-		path := if edits.len == 0 { first } else { tree.path_to_leaf(seek)! }
 		node := path.last().node
 		upper := subtree_end(path, path.len - 1)
 		start := offset
 		for offset < sorted.len && (upper.len == 0 || compare_key_bytes(sorted[offset].key, upper) < 0) {
 			offset++
 		}
+		consumed := carry.len
 		items := node.leaf_items()!
 		if offset > start {
 			carry << merge_leaf_edits(items, sorted[start..offset], insert_only)!
 		} else {
 			carry << items
 		}
-		mut groups := builder.cfg.chunk_kvpair_stream(carry)!
+		mut groups := state.leaf_groups(carry, consumed, builder.cfg)
 		tail := take_closed_groups(mut groups, upper)
 		builder.nodes = builder.nodes.without(node.cid)
 		result := builder.build_leaf_groups(carry, groups, 0)!
 		edits << NodeEdit{ old: node.to_ref(), refs: result.refs }
 		if tail >= 0 {
 			carry = carry[tail..].clone()
-			seek = upper.clone()
+			path = tree.next_leaf_path(path)!
 		} else if offset < sorted.len {
 			carry = []
-			seek = sorted[offset].key.clone()
+			path = tree.path_to_leaf(sorted[offset].key)!
 		} else {
 			break
 		}

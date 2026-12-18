@@ -186,3 +186,40 @@ fn test_typed_bulk_append_and_interleaved_insert_match_sorted_build() ! {
 		assert_canonical(view.schema.table.tree, expected, cfg)!
 	}
 }
+
+fn test_shifted_leaf_boundaries_across_parents_and_sparse_seeks() ! {
+	// Fixed size cuts force a one-record shift across many consecutive leaves.
+	cfg := ChunkConfig{ min_size: 256, max_size: 256 }
+	mut items := []KVPair{}
+	for i in 0 .. 600 {
+		items << KVPair{ key: '${i:05}'.bytes(), value: 'v'.repeat(51).bytes() }
+	}
+	base := Tree.build(items, cfg)!
+	assert base.root_node()!.level >= 2
+	edits := [Mutation.delete(items[0].key), Mutation.put('00161a'.bytes(), items[0].value),
+		Mutation.put(items[403].key, 'z'.repeat(51).bytes()), Mutation.delete(items[527].key)]
+	mut expected := items.clone()
+	expected.delete(527)
+	expected[403] = KVPair{ key: items[403].key, value: edits[2].value }
+	expected.insert(162, KVPair{ key: edits[1].key, value: edits[1].value })
+	expected.delete(0)
+	assert_canonical(base.apply_mutations_no_duplicates(edits, cfg)!.tree, expected, cfg)!
+	assert_canonical(base, items, cfg)!
+}
+
+fn test_open_leaf_hash_resumes_at_every_record_boundary() ! {
+	items := canonical_pairs(128)
+	cfg := ChunkConfig{ min_size: 80, max_size: 100000, mask: 127 }
+	expected := cfg.chunk_kvpair_stream(items)!
+	assert expected.len > 1
+	for split in 1 .. items.len {
+		mut state := TreeChunkState{}
+		mut groups := state.leaf_groups(items[..split], 0, cfg)
+		tail := take_closed_groups(mut groups, [u8(1)])
+		start := if tail < 0 { split } else { tail }
+		for group in state.leaf_groups(items[start..], split - start, cfg) {
+			groups << ChunkGroup{ closed: group.closed, start: group.start + start, end: group.end + start }
+		}
+		assert groups == expected
+	}
+}

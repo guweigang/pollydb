@@ -50,14 +50,21 @@ fn (mut state TreeChunkState) child(record []u8, first bool, cfg ChunkConfig) bo
 
 fn (cfg ChunkConfig) chunk_kvpair_stream(items []KVPair) ![]ChunkGroup {
 	cfg.validate()!
-	mut groups := []ChunkGroup{}
 	mut state := TreeChunkState{}
+	return state.leaf_groups(items, 0, cfg)
+}
+
+// items[..consumed] is the previous open group. It contributes to the
+// first output group but has already been fed into this hash and size.
+fn (mut state TreeChunkState) leaf_groups(items []KVPair, consumed int, cfg ChunkConfig) []ChunkGroup {
+	mut groups := []ChunkGroup{}
 	mut start := 0
-	for i, item in items {
-		if state.leaf(item.key, item.value, cfg) {
+	for i in consumed .. items.len {
+		if state.leaf(items[i].key, items[i].value, cfg) {
 			groups << ChunkGroup{ closed: true, start: start, end: i + 1 }
 			start = i + 1
-			state = TreeChunkState{}
+			state.hash = 0
+			state.size = 0
 		}
 	}
 	if start < items.len {

@@ -1021,3 +1021,27 @@ A verified mapping can follow a successful non-key update or deletion.
 Explicit key moves, mixed insert batches, automatic key timestamps and
 foreign key actions capable of rewriting the table's primary key require
 revalidation when the root changes.
+
+### Resuming leaf chunking during incremental edits
+
+The same SQL primary write driver and measurement procedure as above,
+rerun against `1b6c8df` and the patched tree. These are paired baselines
+from a separate session. Times are in µs.
+
+| Operation | Before P50 | After P50 | Before P95 | After P95 |
+| --- | ---: | ---: | ---: | ---: |
+| INSERT | 1,655 | 1,635 | 23,770 | 17,974 |
+| Conflict, do nothing | 552 | 574 | 851 | 777 |
+| UPSERT insert | 1,778 | 1,758 | 23,601 | 16,995 |
+| UPDATE non-key column | 32,649 | 15,780 | 38,438 | 19,726 |
+| UPSERT update | 1,901 | 1,850 | 3,003 | 2,870 |
+| DELETE | 1,718 | 1,630 | 3,305 | 3,056 |
+
+Median first INSERT went from 9,259 to 7,746 µs. The conflict control
+does no writes and its P50 rose by 22 µs. Small differences here should
+be treated as noise. The largest gain was on UPDATE (2.07×), where
+shrinking a repeated 512-byte body can shift cuts across dozens of leaves.
+The editor now follows the next leaf from the existing path and resumes
+the open chunk's hash and byte count. It still processes all affected
+leaves until boundaries align. Workloads with short propagation have
+less opportunity to benefit.
