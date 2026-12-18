@@ -271,3 +271,55 @@ fn test_composite_prefix_range_and_residual_fetch() ! {
 	rows = sql.query(base + 'area=3 AND number>=7')!
 	assert rows.next() == none
 }
+
+fn test_composite_ordered_scan_and_sort_fallback() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-order-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut sql := create_database(root, CreateOptions{})!
+	defer {
+		sql.close()
+	}
+	sql.query_script('
+		CREATE TABLE parts (id BIGINT PRIMARY KEY, area BIGINT, number BIGINT, flag BIGINT);
+		INSERT INTO parts VALUES (1,3,4,1),(2,3,5,0),(3,3,5,1),(4,3,6,0),(5,3,NULL,1),(6,4,5,1);
+		CREATE INDEX triple_idx ON parts(area,number,id);
+	')!
+	base := 'SELECT id, number AS n FROM parts WHERE area=3 '
+	for clause, expected in {
+		'ORDER BY number ASC NULLS FIRST, id ASC': [5,1,2,3,4]
+		'ORDER BY n DESC NULLS LAST, id DESC': [4,3,2,1,5]
+		'ORDER BY area ASC, 2 DESC NULLS LAST, id DESC': [4,3,2,1,5]
+		'AND number>=4 ORDER BY number DESC NULLS FIRST, id DESC FETCH FIRST 2 ROWS ONLY': [4,3]
+		'AND flag=1 ORDER BY number DESC NULLS LAST OFFSET 1 ROW FETCH FIRST 1 ROW ONLY': [1]
+		'AND number=5 ORDER BY id DESC': [3,2]
+	} {
+		assert explain_has(mut sql, base + clause, 'COMPOSITE INDEX TRIPLE_IDX ORDERED')!, clause
+		assert !explain_has(mut sql, base + clause, 'ORDER BY')!, clause
+		mut rows := sql.query(base + clause)!
+		mut ids := []int{}
+		for row in rows {
+			ids << row.get_int('ID')!
+		}
+		assert ids == expected, clause
+	}
+	for clause, expected in {
+		'ORDER BY number ASC NULLS LAST, id ASC': [1,2,3,4,5]
+		'ORDER BY number DESC NULLS LAST, id ASC': [4,2,3,1,5]
+		'ORDER BY id DESC': [5,4,3,2,1]
+		'ORDER BY id+1': [1,2,3,4,5]
+	} {
+		assert explain_has(mut sql, base + clause, 'ORDER BY')!, clause
+		mut rows := sql.query(base + clause)!
+		mut ids := []int{}
+		for row in rows {
+			ids << row.get_int('ID')!
+		}
+		assert ids == expected, clause
+	}
+	sql.query_script('BEGIN; UPDATE parts SET number=7 WHERE id=1;')!
+	mut rows := sql.query(base + 'ORDER BY number DESC NULLS LAST FETCH FIRST 1 ROW ONLY')!
+	assert (rows.next() or { panic('missing staged row') }).get_int('ID')! == 1
+	sql.query('ROLLBACK')!
+}

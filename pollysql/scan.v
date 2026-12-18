@@ -71,7 +71,7 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 		}
 	}
 	if chosen := backend.composite_sql_index(spec, request) {
-		req := storage.IndexBatchRequest{ op: 'composite', composite: chosen.bounds }
+		req := storage.IndexBatchRequest{ op: 'composite', composite: chosen.bounds, reverse: chosen.reverse }
 		cursor := if backend.read_only {
 			session := backend.db.begin_session(storage.SessionOptions.for_commit(backend.read_session.branch_name, backend.read_head))!
 			reader := session.index_reader(mut backend.db, spec.name(), chosen.index.name)!
@@ -80,6 +80,9 @@ fn (mut backend PollyBackend) open_row_scan(table vsql.Table, spec storage.Typed
 			backend.tx.index_batch_cursor(spec.name(), chosen.index.name, req)!
 		}
 		return &CompositeRowScan{ cursor: cursor, size: if request.batch_hint > 0 && request.batch_hint < 64 { request.batch_hint } else { 64 } }
+	}
+	if request.order.len > 0 {
+		return error('ordered index scan no longer available')
 	}
 	if filter := request.equality {
 		for index, column in table.columns {

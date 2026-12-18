@@ -238,11 +238,7 @@ fn row_cmp(mut conn Connection, params map[string]Value, r1 Row, r2 Row, specs [
 		}
 
 		if left.is_null || right.is_null {
-			nulls_first := match spec.null_order {
-				.first { true }
-				.last { false }
-				.default_order { spec.is_asc != spec.nulls_last_ascending }
-			}
+			nulls_first := spec.nulls_first()
 			return if left.is_null == nulls_first { -1 } else { 1 }
 		}
 

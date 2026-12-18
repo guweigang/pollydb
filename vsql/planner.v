@@ -486,7 +486,9 @@ fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Conne
 		if stmt.body is QuerySpecification {
 			projection := new_expr_operation(mut conn, params, stmt.body.exprs, tables)!
 			order := bind_select_order(stmt.order, projection, conn.pg_sort_order)!
-			plan.operations << new_order_operation(order, params, conn, plan.columns(), tables)
+			if !plan.try_ordered_scan(order)! {
+				plan.operations << new_order_operation(order, params, conn, plan.columns(), tables)
+			}
 		} else {
 			append_result_order(mut plan, stmt, [], params, mut conn)!
 		}

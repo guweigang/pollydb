@@ -63,6 +63,7 @@ pub:
 	equality   ?ScanEquality
 	equalities []ScanEquality
 	ranges []ScanRange
+	order []ScanOrder
 	batch_hint int
 	selector   ?ScanSelector
 	// Zero lets the backend return every matching row.

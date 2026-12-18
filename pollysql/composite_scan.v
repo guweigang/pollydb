@@ -4,8 +4,9 @@ import storage
 import vsql
 
 struct CompositeSqlLookup {
-	index  storage.SchemaIndexDef
-	bounds storage.CompositeRange
+	index   storage.SchemaIndexDef
+	bounds  storage.CompositeRange
+	reverse bool
 }
 
 fn (mut backend PollyBackend) composite_sql_index(spec storage.TypedTableSpec, request vsql.ScanRequest) ?CompositeSqlLookup {
@@ -33,13 +34,14 @@ fn (mut backend PollyBackend) composite_sql_index(spec storage.TypedTableSpec, r
 		bounds := index.composite_range(spec.table, predicates) or { continue }
 		rank := bounds.equalities * 2 + int(bounds.ranged)
 		if rank <= score { continue }
+		reverse := composite_order(spec, labels, index, bounds, request) or { continue }
 		ready := if backend.read_only {
 			backend.db.sql_equality_index_at_commit(spec, index, backend.read_head) or { false }
 		} else {
 			backend.tx.equality_index_ready(mut backend.db, spec, index) or { false }
 		}
 		if ready {
-			best = CompositeSqlLookup{index, bounds}
+			best = CompositeSqlLookup{index, bounds, reverse}
 			score = rank
 		}
 	}
@@ -66,4 +68,36 @@ fn (mut scan CompositeRowScan) next_row() !(storage.TypedSchemaRow, bool) {
 	row := scan.rows[scan.pos]
 	scan.pos++
 	return row, true
+}
+
+// Equality keys are constant. Remaining sort keys must follow the physical
+// tuple without gaps, with one direction for the entire cursor.
+fn composite_order(spec storage.TypedTableSpec, labels []string, index storage.SchemaIndexDef, bounds storage.CompositeRange, request vsql.ScanRequest) ?bool {
+	mut pos := bounds.equalities
+	mut reverse := false
+	for key in request.order {
+		i := labels.index(key.column)
+		if i < 0 || spec.table.columns[i].typ != .i64_ { return none }
+		column := spec.table.columns[i]
+		if column.name in index.key_columns[..pos] { continue }
+		if pos >= index.key_columns.len || index.key_columns[pos] != column.name { return none }
+		if pos > bounds.equalities && key.desc != reverse { return none }
+		// The tuple codec puts NULL before all integers. A comparison
+		// eliminates NULL before the ordering is observed.
+		if column.nullable && key.nulls_first == key.desc && !request.ranges.any(it.column == key.column) {
+			return none
+		}
+		reverse = key.desc
+		pos++
+	}
+	return reverse
+}
+
+fn (mut backend PollyBackend) describe_ordered_scan(table vsql.Table, request vsql.ScanRequest) !string {
+	spec := backend.spec(table)!
+	if chosen := backend.composite_sql_index(spec, request) {
+		direction := if chosen.reverse { 'DESC' } else { 'ASC' }
+		return 'COMPOSITE INDEX ${chosen.index.name} ORDERED ${direction}'
+	}
+	return ''
 }

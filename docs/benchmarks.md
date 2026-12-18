@@ -654,3 +654,30 @@ equality already used the index and previously materialized 256 rows.
 The cursor starts with eight candidates here and can read further batches
 when SQL rejects candidates or skips rows. These results cover warm integer
 literal queries and do not measure sorting or cold-cache workloads.
+
+### ORDER BY on a composite index suffix
+
+Run `v -o /tmp/ordered-scan scripts/ordered_scan_bench.v` and execute
+`/tmp/ordered-scan`. Copy the driver into `70b8cc0` for the baseline.
+The fixture contains 256 rows and an index on `(area, number)`. The
+predicate `area=1` matches 128 distinct numbers. Each query returns eight
+IDs and the driver checks their exact order. The last query restricts
+numbers to [32, 96) and skips four rows. Setup and three warm-ups are
+excluded. Times cover SQL execution and result consumption. Each cell
+shows the median P50 / P95 in microseconds over three alternating
+processes per version, with 21 samples per process on macOS arm64
+using the default V build.
+
+| Query | `70b8cc0` | Ordered cursor |
+|---|---:|---:|
+| Ascending, NULLS FIRST | 106,690 / 185,296 | 2,383 / 3,576 |
+| Descending, NULLS LAST | 6,887 / 8,007 | 2,881 / 3,721 |
+| Descending range with OFFSET | 4,392 / 7,722 | 3,221 / 4,251 |
+
+Both versions use the composite index. The baseline receives ascending
+rows and sorts them by linked-list insertion. Ascending order repeatedly
+walks the list while descending order inserts at the head, which explains
+the large difference between the two baseline times. The ordered cursor
+can stream in either direction and stops when SQL has enough matches.
+Mixed directions on varying keys and incompatible NULL placement still
+require sorting.
