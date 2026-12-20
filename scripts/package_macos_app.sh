@@ -105,6 +105,7 @@ bundle_non_system_dylibs() {
 	local deps
 	deps="$(otool -L -X "$original" | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')"
 	local own_id=""
+	local dep
 	if [[ "$target_bin" == *.dylib ]]; then
 		own_id="$(otool -D -X "$original")"
 	fi
@@ -127,13 +128,20 @@ bundle_non_system_dylibs() {
 		if [[ ! -f "$dest" ]]; then
 			cp -L "$source" "$dest"
 			chmod 755 "$dest"
-			install_name_tool -id "@rpath/$base" "$dest"
+			install_name_tool -id "@loader_path/$base" "$dest"
 			bundle_non_system_dylibs "$dest" "$source"
 		fi
 		local reference="@loader_path/../Frameworks/$base"
 		if [[ "$target_bin" == *.dylib ]]; then reference="@loader_path/$base"; fi
 		install_name_tool -change "$dep" "$reference" "$target_bin"
 	done <<< "$deps"
+
+	# All non-system dependencies now resolve through @loader_path.
+	local rpaths rpath
+	rpaths="$(otool -l "$target_bin" | awk '/cmd LC_RPATH$/ { pending=1; next } pending && /path / { sub(/^.*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print; pending=0 }')"
+	while IFS= read -r rpath; do
+		if [[ -n "$rpath" ]]; then install_name_tool -delete_rpath "$rpath" "$target_bin"; fi
+	done <<< "$rpaths"
 }
 
 build_icns
@@ -216,6 +224,7 @@ test -x "$MACOS_DIR/pollyd"
 test -x "$MACOS_DIR/polly"
 test -f "$RESOURCES_DIR/PollyTrayTemplate.png"
 codesign --verify --deep --strict --verbose=2 "$STAGING_DIR"
+python3 scripts/verify_macos_app.py "$STAGING_DIR" --links-only
 
 rm -rf "$APP_DIR"
 mv "$STAGING_DIR" "$APP_DIR"
@@ -234,18 +243,9 @@ if [[ -n "$RELEASE_TAG" ]]; then
 	ditto -c -k --keepParent "$APP_DIR" "$VERIFY_DIR/desktop.zip"
 	ditto -x -k "$VERIFY_DIR/desktop.zip" "$VERIFY_DIR/extracted"
 	EXTRACTED="$VERIFY_DIR/extracted/$APP_NAME.app"
-	BIN="$EXTRACTED/Contents/MacOS"
 	codesign --verify --deep --strict "$EXTRACTED"
 	test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$EXTRACTED/Contents/Info.plist")" = "$APP_VERSION"
-	mkdir "$VERIFY_DIR/home"
-	(
-		cd "$VERIFY_DIR"
-		unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
-		export HOME="$VERIFY_DIR/home" POLLYTREE_META_DIR="$VERIFY_DIR/meta"
-		"$BIN/$APP_NAME" --self-test
-		"$BIN/polly" sql --engine memory --json 'VALUES (42)' | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)[0]["rows"] != [["42"]])'
-		"$BIN/pollyd" --version
-	)
+	python3 scripts/verify_macos_app.py "$EXTRACTED"
 	mv "$VERIFY_DIR/desktop.zip" "$ZIP_PATH"
 	echo "Zip: $ZIP_PATH"
 fi

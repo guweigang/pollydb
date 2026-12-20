@@ -211,7 +211,9 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         shell: bash
         run: |
-          for formula in ninja sqlite; do
+          formulas=(ninja sqlite)
+          if [[ '${{ steps.release_sources.outputs.desktop }}' == true ]]; then formulas+=(libpq); fi
+          for formula in "${formulas[@]}"; do
             if [[ -z "$(brew list --versions "$formula")" ]]; then
               brew install "$formula"
             fi
@@ -438,7 +440,9 @@ jobs:
       - name: Package and verify the macOS desktop app
         if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'macOS'
         shell: bash
-        run: bash scripts/package_macos_app.sh --release-tag "$RELEASE_TAG"
+        run: |
+          export PSQL="$(brew --prefix libpq)/bin/psql"
+          bash scripts/package_macos_app.sh --release-tag "$RELEASE_TAG"
 
       - name: Package and verify the Windows desktop app
         if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'Windows'
