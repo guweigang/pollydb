@@ -6,6 +6,11 @@ protocols using the stable Meta database ID. Meta stores password verifiers and
 token hashes. It records the outcome of protected operations with the user,
 database, branch, and protocol.
 
+Anonymous GET requests to `/repos/pollytree/{database}` can read public
+project metadata. A private repository returns the same 404 response as
+a missing repository. A request with an invalid bearer token returns 401,
+as does an anonymous request for protected resources such as branch refs.
+
 Connect to the `postgres` management database for account, token, and database
 grant statements. Connect to the target PollyTree database for branch policy
 statements. Bind credentials as parameters.

@@ -129,7 +129,12 @@ with tempfile.TemporaryDirectory(prefix="pollyhub-auth-") as tmp, ExitStack() as
             return err.code, err.read()
 
     repo = "/repos/pollytree/projects"
-    assert call(repo, bearer=None)[0] == 401
+    # Anonymous discovery must not disclose whether a private repository exists.
+    missing = call('/repos/pollytree/missing', bearer=None)
+    assert missing[0] == 404
+    assert call(repo, bearer=None) == missing
+    assert call(repo + '/git/refs/heads/main', bearer=None)[0] == 401
+    assert call(repo, bearer=b'invalid')[0] == 401
     assert call(repo)[0] == 200, call(repo)
     assert call(repo + "/git/refs/heads/main", "PATCH", {"sha": source.decode()})[0] == 403
     assert call(repo + "/v1/sync/apply", "POST", {"exchange": {"session": {"request_branch_name": "main"}}})[0] == 403
