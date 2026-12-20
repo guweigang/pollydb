@@ -49,7 +49,7 @@ export function storageView({$,el,request}){
       gc:t("对整个存储前缀执行一轮 GC？已过隔离期且仍无引用的对象可能被永久删除。新发现的对象只会进入隔离清单。",
         "Run one GC pass across the entire prefix? Unreferenced objects past quarantine may be permanently deleted. Newly identified objects will only be quarantined.")
     }[command];
-    if(warning&&!window.confirm(warning))return;
+    if(warning&&!window.confirm($("database").textContent+" · "+warning))return;
     const id=++seq;
     clearTimeout(timer);
     busy=command;feedback="";render();
@@ -114,7 +114,7 @@ export function storageView({$,el,request}){
       return;
     }
     const hybrid=d.mode==="hybrid",off=t("未启用","Disabled");
-    bar.append(node("span",hybrid?t("本地数据库 + S3","Local database + S3"):t("本地存储","Local storage"),"scope"),
+    bar.append(node("code",$("database").textContent),node("span",hybrid?t("本地数据库 + S3","Local database + S3"):t("本地存储","Local storage"),"scope"),
       node("small",hybrid?t("迁移按库统计，缓存和 GC 按存储前缀统计。","Migration is per database. Cache and GC cover the storage prefix."):
         t("此库未启用 S3 Blob Store。","S3 Blob Store is not enabled for this database.")),
       node("small",(error?t("上次成功更新 ","Last successful update "):fast(d)?t("每 3 秒刷新 · ","Every 3 s · "):t("每 15 秒刷新 · ","Every 15 s · "))+updated.toLocaleTimeString(),"push"));

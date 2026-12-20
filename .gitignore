@@ -27,3 +27,7 @@ screenshot_*.png
 
 # Temporary V toolchain copies (never track).
 .vtmp_tmp/
+
+# Local test and hosting state
+__pycache__/
+/website/.openai/

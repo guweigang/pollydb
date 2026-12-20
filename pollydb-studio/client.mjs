@@ -1,4 +1,4 @@
-export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,blobBrowser,transferCenter,storageView,ui) {
+export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,compareGraph,blobBrowser,transferCenter,storageView,accountMenu,reviewPage,ui) {
   const $ = id => document.getElementById(id);
   const icons = {
     db:"M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
@@ -15,7 +15,64 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   document.querySelectorAll("[data-icon]").forEach(i=>i.innerHTML=icon(i.dataset.icon));
   const footer=document.querySelector("footer"), side=document.querySelector("aside");
   let tables=[], selected, tab="data", offset=0, size=10, sort=0, dir="asc", sequence=0, sample="",sqlEditor,executedSQL;
-  let branch="main",head="",busy=false;
+  let branch="main",head="",busy=false,writable=false;
+  let forkLabels={},myFork="",allowPR=true,wantMine=false;
+  const labelFor=name=>name?.startsWith("studio_fork_")?(forkLabels[name]||"Fork · "+name.slice(-8)):name;
+  function rememberFork(){
+    if(!guest)return;
+    const url=new URL(location.href);
+    if(branch==="main")url.searchParams.delete("fork");else url.searchParams.set("fork","mine");
+    url.searchParams.delete("pr");url.searchParams.set("view","data");
+    history.replaceState(history.state,"",url);
+  }
+  const {owner,oid,database:dbName}=document.documentElement.dataset;
+  const personalKey=kind=>"polly:"+JSON.stringify([kind,owner,oid,location.pathname]);
+  const readState=(storage,key,fallback)=>{
+    try{return JSON.parse(storage.getItem(key)??"null")??fallback}catch{return fallback}
+  };
+  const writeState=(storage,key,value)=>{
+    if(!owner)return;
+    try{storage.setItem(key,JSON.stringify(value))}catch{notice(ui.t("标签页存储空间不足，请先提交已有暂存"),true)}
+  };
+  const shelf=readState(localStorage,personalKey("sql"),{stars:[],recent:[]});
+  let documentKey="",restoring=false;
+  function renderShelf(){
+    const select=$("sqlShelf");
+    select.replaceChildren(ui.option(t=>t("SQL 历史与收藏"),""));
+    for(const [kind,title] of [["stars","收藏"],["recent","最近查询"]]){
+      if(!shelf[kind].length)continue;
+      const group=document.createElement("optgroup");ui.set(group,t=>t(title),"label");
+      shelf[kind].forEach((q,i)=>{
+        const opt=new Option(q.replace(/\s+/g," ").slice(0,100),kind+":"+i);opt.title=q;group.append(opt);
+      });
+      select.append(group);
+    }
+    if(shelf.recent.length)select.add(ui.option(t=>t("清空查询历史"),"clear"));
+    $("sqlStar").textContent=shelf.stars.includes(sqlEditor?.value())?"★":"☆";
+  }
+  function saveSQL(){
+    if(!sqlEditor||!documentKey||restoring)return;
+    writeState(sessionStorage,documentKey,sqlEditor.value());
+    $("sqlStar").textContent=shelf.stars.includes(sqlEditor.value())?"★":"☆";
+  }
+  function updateShelf(){
+    writeState(localStorage,personalKey("sql"),shelf);
+    renderShelf();
+  }
+  $("sqlStar").onclick=()=>{
+    const q=sqlEditor.value();
+    if(!q.trim())return;
+    shelf.stars=shelf.stars.includes(q)?shelf.stars.filter(s=>s!==q):[q,...shelf.stars].slice(0,50);
+    updateShelf();
+  };
+  $("sqlShelf").onchange=e=>{
+    const [kind,i]=e.target.value.split(":");
+    if(kind==="clear"){shelf.recent=[];updateShelf()}
+    else if(kind){sqlEditor.replace(shelf[kind][i]);saveSQL()}
+    e.target.value="";
+  };
+  const entry=location.pathname==="/"?"":"/admin";
+  document.documentElement.dataset.readonly="";
   addEventListener("studio-language-change",()=>sqlEditor?.localize(tables,selected));
   const modes=["data","structure","indexes","nodes","sql","history","diff","graph","merge"];
   const display=v=>v===undefined?"—":v===null?"NULL":v===""?'""':typeof v==="object"?blobs.label(v):v;
@@ -30,7 +87,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   function identity(change){return JSON.stringify([change.table,change.key])}
   function indicator(){
     ui.set($("basketBtn"),tr=>tr("暂存区 · ")+draft.changes.length);
-    ui.set($("basketBtn"),tr=>branch+tr(" · 暂存在此标签页"),"title");
+    ui.set($("basketBtn"),tr=>labelFor(branch)+tr(" · 暂存在此标签页"),"title");
     tree();
   }
   function persist(changes){
@@ -44,7 +101,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     draft=next;indicator();
   }
   function restore(database){
-    const key="pollydb-stage:"+JSON.stringify(guest?[database,branch,session]:[database,branch]);
+    const key="pollydb-stage:"+JSON.stringify(owner?[owner,oid,database,branch,guest]:[database,branch,session]);
     if(key!==draftKey)$("commitMsg").value="";
     draftKey=key;
     draft=JSON.parse(sessionStorage.getItem(draftKey)||'{"changes":[]}');
@@ -68,7 +125,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   }
   function basket(){
     const stale=draft.changes.length>0 && draft.head!==head;
-    ui.set($("stageInfo"),tr=>branch+" · "+(draft.head||head).slice(0,10)+" · "+draft.changes.length+tr(" / 50 行 · 仅保存在此标签页"));
+    ui.set($("stageInfo"),tr=>labelFor(branch)+" · "+(draft.head||head).slice(0,10)+" · "+draft.changes.length+tr(" / 50 行 · 仅保存在此标签页"));
     ui.set($("stageError"),tr=>stale?tr("当前分支已有新提交，请核对后移除旧变更并重新暂存。"):"");
     $("items").replaceChildren();
     if(!draft.changes.length)$("items").append(el("p",tr=>tr("暂无变更。勾选表格中的行进行批量编辑，或在编辑时选择加入暂存区。")));
@@ -92,7 +149,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   $("basketBtn").onclick=basket;
   $("closeBasket").onclick=()=>$("basket").close();
   $("discard").onclick=()=>{
-    if(confirm(ui.t("清空 ")+branch+ui.t(" 的全部暂存内容？"))){persist([]);$("basket").close();view(tab)}
+    if(confirm(ui.t("清空 ")+labelFor(branch)+ui.t(" 的全部暂存内容？"))){persist([]);$("basket").close();view(tab)}
   };
   $("basketForm").onsubmit=async event=>{
     event.preventDefault();
@@ -232,6 +289,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   };
 
   function edit(action,row={},batch=null,guided=false){
+    if(!writable && action!=="branch")return notice(t=>t("当前分支不可写"),true);
     const creating=action==="branch", deleting=action==="delete", updating=action==="update";
     const title={insert:"新增行",update:"编辑行",delete:"删除行",branch:"新建分支"}[action];
     const pending=updating&&!batch?draft.changes.find(c=>c.action==="update" &&
@@ -241,7 +299,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     dialog.className=creating?"":"rowEdit";
     fields.replaceChildren();$("failure").textContent="";
     ui.set($("heading"),t=>t(title));
-    $("target").textContent=branch+" · "+head.slice(0,10)+(creating?"": " / "+selected.name);
+    $("target").textContent=labelFor(branch)+" · "+head.slice(0,10)+(creating?"": " / "+selected.name);
     $("msgLabel").hidden=creating;$("message").required=!creating;
     $("message").value=creating?"":ui.t(title)+" · "+selected.name;
     ui.set($("save"),tr=>creating?tr("创建并切换"):deleting?tr("删除并提交"):tr("Commit 提交"));
@@ -371,11 +429,21 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     if(dialog.dispatchEvent(new Event("cancel",{cancelable:true})))dialog.close();
   };
   $("insert").onclick=()=>edit("insert");
-  $("create").onclick=()=>edit("branch");
-  $("branch").onchange=()=>{branch=$("branch").value;offset=0;files.reset();load()};
+  $("create").onclick=async()=>{
+    if(!guest){edit("branch");return}
+    if(branch!=="main" || busy)return;
+    busy=true;
+    try{
+      branch=myFork||(await request("branch",{branch,head})).branch;
+      rememberFork();
+      offset=0;files.reset();await load();
+    }catch(error){notice(error.message,true)}
+    finally{busy=false}
+  };
+  $("branch").onchange=()=>{branch=$("branch").value;rememberFork();offset=0;files.reset();load()};
   function setHead(id){
     head=id;
-    $("branch").title=branch+" · "+id;
+    $("branch").title=labelFor(branch)+" · "+id;
     $("schema").textContent=(["graph","merge","files"].includes(tab)?$("database").textContent:(selected?.schema||""))+" · "+(snapshot||id).slice(0,8);
   }
   function confirmVersion(title,description,endpoint,payload){
@@ -383,7 +451,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     $("stage").hidden=true;$("save").hidden=false;
     const dialog=$("dialog");dialog.className="";dialog.oncancel=e=>{if(busy)e.preventDefault()};
     ui.set($("heading"),t=>t(title));
-    ui.set($("target"),tr=>tr("数据库 ")+$("database").textContent+tr(" · 分支 ")+branch+" · "+head.slice(0,10));
+    ui.set($("target"),tr=>tr("数据库 ")+$("database").textContent+tr(" · 分支 ")+labelFor(branch)+" · "+head.slice(0,10));
     $("fields").replaceChildren(el("div",description));
     $("msgLabel").hidden=true;$("message").required=false;
     $("failure").textContent="";ui.set($("save"),tr=>tr("确认")+tr(title));
@@ -402,7 +470,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   }
   function undo(c){
     confirmVersion("撤销提交",tr=>c.COMMIT_CID.slice(0,10)+" · "+c.MESSAGE+
-      tr("\n\n将在 ")+branch+tr(" 上新增一次反向提交，影响该提交涉及的所有数据表。原提交将保留。"),
+      tr("\n\n将在 ")+labelFor(branch)+tr(" 上新增一次反向提交，影响该提交涉及的所有数据表。原提交将保留。"),
       "revert",{head,branch,commit:c.COMMIT_CID});
   }
   async function preview(){
@@ -427,9 +495,9 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       notice(summary);
       const hasConflict=Number(plan.CONFLICT_COUNT)>0;
       if(hasConflict){
-        render(["表 / 索引","共同版本",branch+" · 目标",source+" · 来源"],conflicts.map(c=>({
+        render(["表 / 索引","共同版本",labelFor(branch)+" · 目标",labelFor(source)+" · 来源"],conflicts.map(c=>({
           "表 / 索引":c.TABLE_NAME || c.INDEX_NAME || c.ROW_KEY_HEX,
-          "共同版本":c.BASE_ROW||"—",[branch+" · 目标"]:c.TARGET_ROW||"—",[source+" · 来源"]:c.SOURCE_ROW||"—"
+          "共同版本":c.BASE_ROW||"—",[labelFor(branch)+" · 目标"]:c.TARGET_ROW||"—",[labelFor(source)+" · 来源"]:c.SOURCE_ROW||"—"
         })));
         for(const line of $("rows").children){
           for(const cell of line.cells)cell.className="wrap";
@@ -444,7 +512,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       apply.onclick=()=>{
         const resolution=$("resolution").value;
         const strategy=tr=>hasConflict?tr("\n全部冲突采用 ")+(resolution==="SOURCE"?source:branch)+tr(" 的数据。"):"";
-        confirmVersion("合并分支",tr=>source+" @ "+sourceHead.slice(0,10)+" → "+branch+" @ "+targetHead.slice(0,10)+
+        confirmVersion("合并分支",tr=>labelFor(source)+" @ "+sourceHead.slice(0,10)+" → "+labelFor(branch)+" @ "+targetHead.slice(0,10)+
           "\n"+summary(tr)+strategy(tr)+tr("\n\n将合并整个数据库，来源分支保持不变。"),
           "merge",{branch,head:targetHead,source,sourceHead,resolution});
       };
@@ -456,11 +524,43 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       const info=await request("history");
       if(ticket!==sequence)return;
       const sources=info.branches.filter(b=>b.BRANCH_NAME!==branch);
-      $("source").replaceChildren(...sources.map(b=>new Option(b.BRANCH_NAME,b.BRANCH_NAME)));
-      $("destination").textContent=branch;
+      $("source").replaceChildren(...sources.map(b=>new Option(labelFor(b.BRANCH_NAME),b.BRANCH_NAME)));
+      $("destination").textContent=labelFor(branch);
       $("mergeTools").hidden=false;
       await preview();
     }catch(e){if(ticket===sequence)notice(e.message,true)}
+  }
+  function branchComparison(history,branches,markers){
+    const bar=$("branchCompare"),refs=new Map(branches.filter(b=>b.HEAD_COMMIT).map(b=>[b.BRANCH_NAME,b.HEAD_COMMIT]));
+    if(refs.size<2)return;
+    const picker=label=>{
+      const select=el("select","");
+      ui.set(select,t=>t(label),"aria-label");
+      for(const key of refs.keys())select.add(new Option(labelFor(key),key));
+      return select;
+    };
+    const base=picker("基准分支"),headRef=picker("对比分支"),summary=el("small","");
+    base.value=refs.has("main")?"main":branch;
+    headRef.value=branch!==base.value?branch:[...refs.keys()].find(key=>key!==base.value);
+    const swap=button("⇄",()=>{[base.value,headRef.value]=[headRef.value,base.value];update()});
+    ui.set(swap,t=>t("交换分支"),"aria-label");
+    const diff=button(t=>t("当前表差异"),()=>view("diff",[refs.get(base.value),refs.get(headRef.value)]));
+    function update(){
+      const left=refs.get(base.value),right=refs.get(headRef.value);
+      const result=compareGraph(history,left,right);
+      diff.disabled=!selected||left===right;
+      ui.set(summary,t=>!result?t("历史不完整，无法统计"):left===right?t("版本相同"):
+        t("领先")+" "+result.ahead.size+" · "+t("落后")+" "+result.behind.size);
+      for(const [id,mark] of markers){
+        const plus=result?.ahead.has(id),minus=result?.behind.has(id);
+        mark.classList.toggle("minus",!!minus);
+        mark.textContent=plus?"+":minus?"−":"";
+        mark.title=plus?labelFor(headRef.value):minus?labelFor(base.value):"";
+      }
+    }
+    base.onchange=headRef.onchange=update;
+    bar.replaceChildren(el("small",t=>t("基准分支")),base,swap,el("small",t=>t("对比分支")),headRef,summary,diff);
+    bar.hidden=false;update();
   }
   async function graph(ticket){
     notice(tr=>tr("读取提交关系…"));
@@ -468,9 +568,9 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       const {nodes,branches,truncated,head:id}=await request("graph");
       if(ticket!==sequence)return;
       setHead(id);
-      const history=graphHistory(nodes,branches,id);
+      const history=graphHistory(nodes,branches.map(b=>({...b,BRANCH_NAME:labelFor(b.BRANCH_NAME)})),id);
       const box=$("network");box.replaceChildren();box.hidden=false;
-      notice(tr=>branch+" · "+branches.length+tr(" 个分支 · ")+nodes.length+tr(" 条提交")+(truncated?tr(" · 仅显示最近可达的 48 条"):""));
+      notice(tr=>labelFor(branch)+" · "+branches.length+tr(" 个分支 · ")+nodes.length+tr(" 条提交")+(truncated?tr(" · 仅显示最近可达的 48 条"):""));
       if(!history.length)return;
       const chart=el("div",""),list=el("div","");
       chart.className="branchChart";chart.setAttribute("aria-hidden","true");
@@ -490,10 +590,12 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       // Gitgraph owns the diagram. Keep native controls alongside it so every
       // branch label is visible, including multiple refs on the same commit.
       graph.import(history.map(({commit})=>commit));
+      const markers=new Map();
       for(const {node:n,labels} of history){
         const cid=n.COMMIT_CID;
         const line=el("div","");line.className="row commitLine";
         if(cid===id)line.classList.add("currentCommit");
+        const mark=el("span","");mark.className="delta";markers.set(cid,mark);line.append(mark);
         const hash=el("code",cid.slice(0,9));hash.title=cid;line.append(hash);
         if(cid===id)line.append(el("strong","HEAD"));
         for(const label of labels)line.append(el("span",label));
@@ -505,6 +607,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
         }
         list.append(line);
       }
+      branchComparison(history,branches,markers);
     }catch(e){if(ticket===sequence)notice(e.message,true)}
   }
   async function versions(mode,ticket,pair){
@@ -514,7 +617,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       if(ticket!==sequence)return;
       setHead(id);
       if(mode==="history"){
-        notice(tr=>branch+tr(" · 最近 ")+commits.length+tr(commits.length===1?" 条提交记录":" 条提交"));
+        notice(tr=>labelFor(branch)+tr(" · 最近 ")+commits.length+tr(commits.length===1?" 条提交记录":" 条提交"));
         render(["提交","说明","作者","提交时间",""],commits.map(c=>({
           "提交":c.COMMIT_CID.slice(0,10),"说明":c.MESSAGE,"作者":c.AUTHOR,
           "提交时间":new Date(Number(c.COMMITTED_AT)*1000).toLocaleString(),"":""
@@ -523,13 +626,13 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
           const line=$("rows").children[i];line.cells[0].title=c.COMMIT_CID;
           line.cells[1].className="wrap";
           if(selected)line.cells[4].append(button(tr=>tr("快照"),()=>travel(c.COMMIT_CID)));
-          if(c.parents?.length===1)line.cells[4].append(button("Revert",()=>undo(c)));
+          if(writable&&c.parents?.length===1)line.cells[4].append(button("Revert",()=>undo(c)));
           if(c.PARENT_CID && selected)line.cells[4].append(button(tr=>tr("差异"),()=>view("diff",[c.PARENT_CID,c.COMMIT_CID])));
         });
         return;
       }
       const choices=commits.map(c=>[c.COMMIT_CID,c.COMMIT_CID.slice(0,8)+" · "+c.MESSAGE]);
-      for(const b of branches)if(b.HEAD_COMMIT)choices.push([b.HEAD_COMMIT,b.BRANCH_NAME+" · "+b.HEAD_COMMIT.slice(0,8)]);
+      for(const b of branches)if(b.HEAD_COMMIT)choices.push([b.HEAD_COMMIT,labelFor(b.BRANCH_NAME)+" · "+b.HEAD_COMMIT.slice(0,8)]);
       if(pair && !choices.some(([id])=>id===pair[0]))choices.push([pair[0],pair[0].slice(0,10)]);
       if(pair && !choices.some(([id])=>id===pair[1]))choices.push([pair[1],pair[1].slice(0,10)]);
       $("compare").hidden=false;
@@ -564,12 +667,13 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   async function request(path,sql) {
     const headers=session?{"X-Playground-Session":session}:{};
     if(snapshot && /^(rows|search|nodes)[?]/.test(path))path+="&snapshot="+snapshot;
-    const url="/api/"+path+(path.includes("?")?"&":"?")+"branch="+encodeURIComponent(branch);
+    const target=document.documentElement.dataset.database;
+    const url=entry+"/api/"+path+(path.includes("?")?"&":"?")+(target?new URLSearchParams({db:target,owner,oid})+"&":"")+"branch="+encodeURIComponent(branch);
     const response=await fetch(url,sql===undefined?{headers}:{
       method:"POST",headers:{...headers,"Content-Type":"application/json","X-Studio":"query"},body:JSON.stringify(typeof sql==="string"?{sql}:sql)
     });
     const result=await response.json();
-    if(guest&&response.status===401)expire();
+    if(response.status===401)location.reload();
     if(!response.ok) throw Object.assign(Error(translateLabel(result.error) || ui.t("请求失败")),{status:response.status});
     return result;
   }
@@ -578,7 +682,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   const filterKey=()=>JSON.stringify([branch,selected.sqlName,signature(selected)]);
   const currentFilter=()=>filters.get(filterKey())||{mode:"AND",rules:[]};
   const labels={"=":"等于","<>":"不等于",">":"大于",">=":"大于等于","<":"小于","<=":"小于等于",contains:"包含",prefix:"开头是",null:"为 NULL",present:"非 NULL"};
-  const targetText=()=>branch+" · "+selected.schema+"."+selected.name;
+  const targetText=()=>labelFor(branch)+" · "+selected.schema+"."+selected.name;
   for(const b of document.querySelectorAll("[data-close]"))b.onclick=()=>$(b.dataset.close).close();
   function addRule(rule={}){
     const line=el("div","");line.className="row";
@@ -783,7 +887,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       const data=format==="csv"?transfer.csv(columns,output):JSON.stringify(output,null,2);
       const url=URL.createObjectURL(new Blob([data],{type:format==="csv"?"text/csv;charset=utf-8":"application/json"}));
       const anchor=el("a","");anchor.href=url;
-      anchor.download=(selected.schema+"_"+selected.name+"_"+branch+(snapshot?"_"+snapshot.slice(0,10):"")).replace(/[/\\]/g,"_")+"."+format;
+      anchor.download=(selected.schema+"_"+selected.name+"_"+labelFor(branch)+(snapshot?"_"+snapshot.slice(0,10):"")).replace(/[/\\]/g,"_")+"."+format;
       document.body.append(anchor);anchor.click();anchor.remove();
       setTimeout(()=>URL.revokeObjectURL(url),30000);
       ui.set($("progress"),tr=>tr("已生成 ")+rows.length+tr(" 行 · ")+anchor.download);
@@ -831,7 +935,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   }
   let closeGrid;
   function showData(rows){
-    const readOnly=!!snapshot||!selected.keys.length;
+    const readOnly=!writable||!!snapshot||!selected.keys.length;
     ui.set($("gridHelp"),tr=>readOnly?tr("只读 · 拖选复制"):tr("双击编辑 · 拖选复制 / 粘贴 · 修改先暂存"));
     if(selected.keys.length&&selected.columns.some(c=>c.type==="blob"))
       ui.set($("gridHelp"),tr=>tr("点击 BLOB 查看原件和历史")+(readOnly?tr(" · 快照只读"):tr(" · 上传后可暂存")));
@@ -864,12 +968,12 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   }
   function clear(){
     closeGrid?.();closeGrid=null;
-    files.clear();storage.close();
+    files.clear();storage?.close();
     $("nodeBox").hidden=true;
     $("rows").replaceChildren();
     pageData=null;$("tableTools").hidden=$("indexBar").hidden=true;
     selectedRows=[];$("structureBar").hidden=$("batchBar").hidden=true;
-    $("previewDiff").hidden=$("network").hidden=$("mergeTools").hidden=$("resolve").hidden=$("compare").hidden=$("insert").hidden=$("panel").hidden=footer.hidden=true;
+    $("branchCompare").hidden=$("previewDiff").hidden=$("network").hidden=$("mergeTools").hidden=$("resolve").hidden=$("compare").hidden=$("insert").hidden=$("panel").hidden=footer.hidden=true;
     $("run").disabled=false;notice("");
     return ++sequence;
   }
@@ -890,18 +994,25 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     }
     $("editor").hidden=mode!=="sql";
     $("sqlStale").hidden=true;
-    if(mode==="sql"&&!guest){
+    if(mode==="sql"){
       const next=selected?"SELECT *\nFROM "+selected.sqlName+"\nLIMIT 20;":"SELECT current_database() AS database_name;";
+      const key=personalKey("draft:"+branch);
+      const initial=readState(sessionStorage,key,next),switched=documentKey!==key;
+      restoring=true;
+      documentKey=key;
       if(!sqlEditor){
-        sqlEditor=StudioEditors.mount({parent:$("query"),doc:next,tables,selected,
+        sqlEditor=StudioEditors.mount({parent:$("query"),doc:initial,tables,selected,
           run:()=>$("run").click(),
-          changed:()=>{$("sqlStale").hidden=$("panel").hidden||sqlEditor.value()===executedSQL},
+          changed:()=>{saveSQL();$("sqlStale").hidden=$("panel").hidden||sqlEditor.value()===executedSQL},
           status:$("queryPosition"),error:msg=>notice(msg,true)});
       }else{
         sqlEditor.update(tables,selected);
-        if(!sqlEditor.value()||sqlEditor.value()===sample)sqlEditor.replace(next);
+        if(switched)sqlEditor.replace(initial);
+        else if(sqlEditor.value()===sample)sqlEditor.replace(next);
       }
+      restoring=false;
       sample=next;
+      renderShelf();
     }
     if(mode==="storage"){
       ui.set($("title"),tr=>tr("存储管理"));
@@ -963,25 +1074,100 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
       const info=await request("catalog");
       if(ticket!==sequence)return;
       $("branch").disabled=$("create").disabled=false;
+      forkLabels=info.forkLabels||{};
+      myFork=guest?info.branches.find(b=>b.BRANCH_NAME!=="main")?.BRANCH_NAME||"":"";
+      allowPR=info.allowPR!==false;
+      if(resumeState){
+        const saved=resumeState;resumeState=null;
+        if(info.branches.some(b=>b.BRANCH_NAME===saved.branch)){
+          pendingView=saved;
+          if(saved.branch!==branch){branch=saved.branch;return await load()}
+        }
+      }
+      if(wantMine){
+        wantMine=false;
+        if(myFork&&branch!==myFork){branch=myFork;return await load()}
+      }
       tables=info.tables;schemas=info.schemas;
+      writable=info.writable===true;
+      document.documentElement.toggleAttribute("data-readonly",!writable);
+      $("create").hidden=guest&&(branch!=="main"||(!myFork&&!info.allowFork));
+      if(guest)ui.set($("create"),t=>t(myFork?"打开我的 Fork":"创建 Fork"));
+      $("review").disabled=guest?branch==="main":branch!=="main";
+      if(guest)ui.set($("review"),t=>t("提交合并申请"));
       for(const id of ["manage","newTable","basketBtn"])$(id).disabled=false;
       options($("nsFilter"),["",...schemas],focusTable?.schema??$("nsFilter").value);
       ui.set($("nsFilter").options[0],tr=>tr("全部 Schema"));
       restore(info.database);
-      $("branch").replaceChildren(...info.branches.map(b=>new Option(b.BRANCH_NAME,b.BRANCH_NAME)));
+      $("branch").replaceChildren(...info.branches.map(({BRANCH_NAME:name})=>{
+        if(name==="main")return guest?ui.option(t=>t("main · 只读"),name):new Option(name,name);
+        return new Option(labelFor(name),name);
+      }));
       $("branch").value=branch;setHead(info.head);
       $("database").textContent=info.database;
+      if(info.databases){
+        const picker=$("dbPicker"),create=$("createDb");
+        picker.replaceChildren(...info.databases.map(d=>new Option(d.name,d.name)));
+        picker.value=info.database;
+        const mode=$("tabMode"),modeKey="polly:tabs:"+owner;
+        mode.hidden=false;
+        const paint=()=>{
+          const open=localStorage.getItem(modeKey)!=="same";
+          mode.textContent=open?"↗":"→";mode.setAttribute("aria-pressed",String(open));
+          ui.set(mode,t=>t(open?"在新标签页打开":"在当前标签页打开"),"title");
+        };
+        paint();
+        mode.onclick=()=>{localStorage.setItem(modeKey,localStorage.getItem(modeKey)==="same"?"new":"same");paint()};
+        picker.onchange=()=>{
+          const target=picker.value;
+          picker.value=info.database;
+          const url=(guest?"/?view=data&":"/admin?")+"restore=1&db="+encodeURIComponent(target);
+          rememberWorkspace();
+          if(localStorage.getItem(modeKey)==="same"&&!busy&&!center.busy())location.assign(url);
+          else{
+            if(center.busy())notice(ui.t("有传输正在运行，已在新标签页打开"));
+            window.open(url,"_blank","noopener");
+          }
+        };
+        create.hidden=guest||info.account.role!=="sysadmin";
+        create.onclick=async()=>{
+          const name=prompt(ui.t("输入新数据库名称"))?.trim();
+          if(!name)return;
+          create.disabled=true;
+          try{
+            await request("databases",{name});
+            picker.add(new Option(name,name));
+            notice(name+" ✓");
+          }catch(error){notice(error.message,true)}
+          finally{create.disabled=false}
+        };
+        if($("storage"))$("storage").hidden=guest||info.account.role!=="sysadmin";
+      }else{
+        $("database").hidden=false;
+        $("dbPicker").hidden=true;
+      }
       $("transferBtn").disabled=false;center.render();
-      const dot=el("span","");dot.className="dot";
-      $("connection").replaceChildren(dot,el("span",t=>t(guest?"访客 · 独立分支":"本地已连接")));
+      renderAccount(info.account);
       const current=tables.find(t=>t.schema===focusTable?.schema && t.name===focusTable?.name)||
         tables.find(t=>t.sqlName===selected?.sqlName);
       if(focusTable && !focusTable.name)$("nsFilter").value="";
       focusTable=null;
       if(!current){offset=sort=0;dir="asc"}
       selected=current || tables.find(t=>t.name===(guest?"docs":"products")) || tables[0];
+      if(pendingView){
+        const s=pendingView;pendingView=null;
+        const table=tables.find(t=>t.sqlName===s.table);
+        if(table){
+          selected=table;
+          offset=Number.isSafeInteger(s.offset)&&s.offset>=0?s.offset:0;
+          size=[10,25,50].includes(s.size)?s.size:10;$("size").value=String(size);
+          sort=s.sort;dir=s.dir==="desc"?"desc":"asc";
+          if(s.filter&&s.signature===signature(table))filters.set(filterKey(),s.filter);
+        }
+        if([...modes,"files",...(guest?[]:["storage"])].includes(s.tab))tab=s.tab;
+      }
       if(!selected?.columns[sort])sort=0;
-      tree();view(selected||["files","storage"].includes(tab)?tab:"sql");
+      tree();view(selected||["files","storage","sql"].includes(tab)?tab:"sql");
     }catch(e){
       if(ticket!==sequence)return;
       $("branch").disabled=false;
@@ -995,6 +1181,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     try{
       const result=await request("sql",query);
       if(ticket!==sequence)return;
+      shelf.recent=[query,...shelf.recent.filter(q=>q!==query)].slice(0,30);updateShelf();
       executedSQL=query;$("sqlStale").hidden=sqlEditor.value()===executedSQL;
       render(result.columns,result.rows,false);
       notice(tr=>(result.truncated?tr("仅显示前 200 行"):result.rows.length+tr(" 行"))+" · "+result.ms+" ms");
@@ -1013,7 +1200,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   for(const id of modes)$(id).onclick=()=>view(id);
   const guest=document.documentElement.dataset.guest==="yes";
   let session="",snapshot="";
-  const center=transferCenter({ui,$,el,button,request,uploads:()=>files,scope:()=>({session,branch,snapshot}),resumeBlob:async job=>{
+  const center=transferCenter({ui,$,el,button,request,uploads:()=>files,scope:()=>({session,branch,branchLabel:labelFor(branch),snapshot}),resumeBlob:async job=>{
     const [schema,name,pk,column]=job.target;
     const table=tables.find(t=>t.schema===schema&&t.name===name);
     if(!table||snapshot)throw Error(ui.t("请回到原表的最新版本"));
@@ -1052,9 +1239,9 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
     $("clock").style.color=mins<=5?"#ac412b":"";
   }
   const files=fileBrowser({ui,center,$,el,button,request,notice,markdown:renderMarkdown,editDocument,setHead,
-    context:()=>({head,branch,snapshot,session,pending:draft.changes.length,travelFiles:id=>travel(id,"files")}),
+    context:()=>({head,branch,snapshot,session,writable,pending:draft.changes.length,travelFiles:id=>travel(id,"files")}),
     refresh:()=>view("files")});
-  const storage=storageView({$,el,request});
+  const storage=storageView?.({$,el,request});
   if(!guest){
     $("storage").hidden=false;
     $("storage").onclick=()=>{side.classList.remove("open");view("storage")};
@@ -1193,58 +1380,43 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,b
   $("nodePath").oninput=()=>{$("nodeList").value=$("nodePath").value;invalidateNodes()};
   $("nodeBox").onsubmit=e=>{e.preventDefault();runNodes()};
 
-  async function start(){
-    try{
-      if(guest){
-        session=sessionStorage.getItem("studio-visitor")||"";
-        if(session && !(Number(session.split("_")[1])>Date.now()))return expire();
-        if(!session){
-          sessionStorage.removeItem("studio-guide");
-          const random=Array.from(crypto.getRandomValues(new Uint8Array(24)),v=>v.toString(16).padStart(2,"0")).join("");
-          session=(await request("session",{random})).token;
-          sessionStorage.setItem("studio-visitor",session);
-        }
-        tick();setInterval(tick,1000);
-        addEventListener("pageshow",e=>{
-          if(e.persisted && sessionStorage.getItem("studio-visitor")!==session)location.replace("/");
-          else tick();
-        });
-        document.addEventListener("visibilitychange",tick);
-        if(location.search==="?blobs"){
-          focusTable={schema:"public",name:"blob_assets"};
-          sessionStorage.removeItem("studio-guide");history.replaceState(null,"","/studio");
-        }else if(location.search==="?files"){
-          tab="files";sessionStorage.removeItem("studio-guide");history.replaceState(null,"","/studio");
-        }else if(["?nodes=markdown","?nodes=json"].includes(location.search)){
-          focusTable={schema:"public",name:location.search==="?nodes=json"?"shipments":"docs"};
-          tab="nodes";sessionStorage.removeItem("studio-guide");
-          history.replaceState(null,"","/studio");
-        }else if(location.search==="?guide=1"){
-          guide=JSON.parse(sessionStorage.getItem("studio-guide")||"null")||{step:0};
-          history.replaceState(null,"","/studio");
-        }else if(performance.getEntriesByType("navigation")[0]?.type==="reload"){
-          guide=JSON.parse(sessionStorage.getItem("studio-guide")||"null");
-        }else sessionStorage.removeItem("studio-guide");
-      }
-      if(performance.getEntriesByType("navigation")[0]?.type==="reload"&&history.state?.uploadBranch){
-        tab="files";guide=null;
-        if(!guest)branch=history.state.uploadBranch;
-      }
-      await load();
-      if(guide){
-        lesson(guide.step);
-        if(guide.step===4)await travel(guide.before);
-      }
-    }catch(e){ui.set($("connection"),tr=>tr("连接失败"));notice(e.message,true)}
+  let resumeState,pendingView;
+  function rememberWorkspace(){
+    if(!owner||!head||snapshot)return;
+    saveSQL();
+    writeState(localStorage,personalKey("view"),{branch,tab,table:selected?.sqlName,offset,size,sort,dir,
+      signature:selected?signature(selected):null,filter:selected?filters.get(filterKey()):null});
   }
-  $("restart").onclick=async()=>{
-    if(resetting||!confirm(ui.t("删除本次体验的独立分支及暂存内容，并重新载入示例数据？")))return;
-    $("restart").disabled=true;
-    try{
-      await request("reset",{confirm:"reset"});
-      resetting=true;forget();location.replace("/studio");
-    }catch(e){notice(e.message,true);$("restart").disabled=false}
+  addEventListener("pagehide",rememberWorkspace);
+  async function start(){
+    const params=new URLSearchParams(location.search);
+    if(owner&&params.has("restore")&&!params.has("pr")&&!params.has("fork")&&!location.hash)resumeState=readState(localStorage,personalKey("view"),null);
+    wantMine=guest&&params.get("fork")==="mine"&&!history.state?.uploadBranch;
+    if(["history","graph"].includes(params.get("view")))tab=params.get("view");
+    if(params.has("files"))tab="files";
+    if(params.has("sql"))tab="sql";
+    if(params.has("blobs"))focusTable={schema:"public",name:"blob_assets"};
+    if(history.state?.uploadBranch){
+      tab="files";
+      branch=history.state.uploadBranch;
+    }
+    await load();
+    if(location.hash==="#review"){
+      if(guest&&branch==="main"){
+        const own=[...$("branch").options].find(b=>b.value!=="main");
+        if(own){branch=own.value;await load()}
+      }
+      routeReview();
+    }
+  }
+  const renderAccount=accountMenu($,ui,el,request);
+  $("signout").onclick=async()=>{
+    try{await request("logout",{});if(guest)location.replace("/");else location.reload()}
+    catch(error){notice(error.message,true)}
   };
+
+  const routeReview=reviewPage({$,ui,el,button,request,guest,load,notice,
+    state:()=>({branch,head,labelFor,allowPR,staged:draft.changes.length>0,branches:[...$("branch").options].map(b=>b.value)})});
   const lessons=[
     ["编辑发布说明","已准备好示例修改。打开表单，核对正文和提交说明，再点击 Commit 提交。","打开编辑器"],
     ["查看提交记录","打开历史记录，找到刚才的提交。每次提交都有独立的版本号。","查看历史记录"],

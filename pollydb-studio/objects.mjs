@@ -12,15 +12,22 @@ function mac(key,text){
   return hash(outer);
 }
 
-function authorize(guest,method,suffix,params,headers,digest,presign=false){
-  const bucket=guest?"playground":"studio";
-  const host=guest?"127.0.0.1:19276":"127.0.0.1:19274";
-  const secret=guest?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
+function authorize(target,method,suffix,params,headers,digest,presign=false){
+  // The demo uses a separate listener. Workbench always supplies a
+  // catalog-validated database name, never a browser-selected bucket.
+  const demo=target===true;
+  const bucket=demo?"playground":target===false?"studio":target;
+  if(typeof bucket!=="string"||!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$/.test(bucket))throw Error("Invalid database");
+  const credential=demo?"studio-playground":"studio-studio";
+  const host=demo?"127.0.0.1:19276":"127.0.0.1:19274";
+  const secret=target===true?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
   if(!secret)throw Error("S3 未配置");
   const date=new Date().toISOString().replace(/[-:]|\.\d{3}/g,""),day=date.slice(0,8);
-  const path="/"+bucket+suffix;
+  const proxy=!demo&&["/_parts","/_download"].includes(suffix);
+  if(proxy&&bucket!=="studio")params={...params,"polly-db":bucket};
+  const path="/"+(proxy?"studio":bucket)+suffix;
   const scope=day+"/us-east-1/s3/aws4_request";
-  if(presign)params={...params,"X-Amz-Algorithm":"AWS4-HMAC-SHA256","X-Amz-Credential":"studio-"+bucket+"/"+scope,
+  if(presign)params={...params,"X-Amz-Algorithm":"AWS4-HMAC-SHA256","X-Amz-Credential":credential+"/"+scope,
     "X-Amz-Date":date,"X-Amz-Expires":"300","X-Amz-SignedHeaders":"host"};
   const query=Object.keys(params).sort().map(k=>k+"="+encode(params[k])).join("&");
   const all=presign?{host}:{host,...headers,"x-amz-content-sha256":digest,"x-amz-date":date};
@@ -33,19 +40,19 @@ function authorize(guest,method,suffix,params,headers,digest,presign=false){
   const signature=Buffer.from(mac(key,payload)).toString("hex");
   if(presign)return path+"?"+query+"&X-Amz-Signature="+signature;
   delete all.host;
-  all.authorization="AWS4-HMAC-SHA256 Credential=studio-"+bucket+"/"+scope+", SignedHeaders="+list+", Signature="+signature;
+  all.authorization="AWS4-HMAC-SHA256 Credential="+credential+"/"+scope+", SignedHeaders="+list+", Signature="+signature;
   return {host,url:path+(query?"?"+query:""),headers:all};
 }
 
 // Sign only a server-resolved immutable object. Leave Range unsigned so
 // browsers can seek, retry and resume without exposing the S3 signing key.
-export function downloadLinks(guest,commit,source){
-  const link=method=>authorize(guest,method,"/_download",{commit,...source},{},"UNSIGNED-PAYLOAD",true);
+export function downloadLinks(target,commit,source){
+  const link=method=>authorize(target,method,"/_download",{commit,...source},{},"UNSIGNED-PAYLOAD",true);
   return {get:link("GET"),head:link("HEAD"),commit};
 }
 
-async function signed(guest,method,suffix="",params={},headers={},body){
-  const auth=authorize(guest,method,suffix,params,headers,hash(body||Buffer.from(""),"hex"));
+async function signed(target,method,suffix="",params={},headers={},body){
+  const auth=authorize(target,method,suffix,params,headers,hash(body||Buffer.from(""),"hex"));
   const res=await fetch("http://"+auth.host+auth.url,{method,headers:auth.headers,body,redirect:"error"});
   if(res.status>=300)throw Object.assign(Error("S3 "+res.status),{status:res.status});
   return res;
@@ -53,7 +60,7 @@ async function signed(guest,method,suffix="",params={},headers={},body){
 function tag(xml,key){
   return (xml.split("<"+key+">")[1]||"").split("</"+key+">")[0].replace(/&quot;|&#34;|&#x22;/g,'"');
 }
-export async function listObjects(guest,cid,prefix="",cursor="",exact=false){
+export async function listObjects(target,cid,prefix="",cursor="",exact=false){
   const stem="commits/"+cid+"/";
   // vjsx encodes spaces in query strings as "+", whereas S3 signs "%20".
   // Scan the containing prefix in that case and match decoded names locally.
@@ -62,7 +69,7 @@ export async function listObjects(guest,cid,prefix="",cursor="",exact=false){
   const args={"list-type":"2","encoding-type":"url",prefix:stem+base,"max-keys":scan?"1000":exact?"1":"100"};
   if(!exact&&!scan)args.delimiter="/";
   if(cursor)args["continuation-token"]=cursor;
-  const xml=await (await signed(guest,"GET","",args)).text();
+  const xml=await (await signed(target,"GET","",args)).text();
   const files=[],folders=[];
   function strip(raw){
     const path=decodeURIComponent(raw);
@@ -85,20 +92,20 @@ export async function listObjects(guest,cid,prefix="",cursor="",exact=false){
   return {files,folders,next};
 }
 
-export async function writeObject(guest,branch,key,bytes,type,etag){
+export async function writeObject(target,branch,key,bytes,type,etag){
   const path=branchPath(branch,key);
   const headers=etag?{"if-match":etag}:{"if-none-match":"*"};
   if(bytes)headers["content-type"]=type;
-  const r=await signed(guest,bytes?"PUT":"DELETE",path,{},headers,bytes);
+  const r=await signed(target,bytes?"PUT":"DELETE",path,{},headers,bytes);
   return {commit:r.headers.get("x-polly-commit"),etag:r.headers.get("etag")};
 }
 
-export async function getObject(guest,cid,key){
+export async function getObject(target,cid,key){
   const path="/commits/"+cid+"/"+key.split("/").map(encode).join("/");
-  const info=(await listObjects(guest,cid,key,"",true)).files[0];
+  const info=(await listObjects(target,cid,key,"",true)).files[0];
   if(!info)throw Object.assign(Error("不存在"),{status:404});
   if(info.size>1048576)throw Object.assign(Error("文件过大"),{status:413});
-  const r=await signed(guest,"GET",path);
+  const r=await signed(target,"GET",path);
   const data=Buffer.from(await r.arrayBuffer());
   if(data.length!==info.size)throw Error("文件不完整");
   return {...info,data:data.toString("base64"),type:r.headers.get("content-type")};
@@ -118,12 +125,12 @@ const branchPath=(branch,key)=>"/branches/"+encode(encode(branch))+"/"+key.split
 
 // Bind the original destination and overwrite condition to the upload.
 // A resumed client cannot turn a create-only request into a replacement.
-function proof(guest,branch,key,id,total,etag){
-  const secret=guest?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
-  const msg=JSON.stringify(["studio-multipart-v1",guest,branch,key,id,total,etag]);
+function proof(target,branch,key,id,total,etag){
+  const secret=target===true?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
+  const msg=JSON.stringify(["studio-multipart-v1",target==="studio"?false:target,branch,key,id,total,etag]);
   return Buffer.from(mac(hash(secret),msg)).toString("hex");
 }
-async function multipart(ctx,guest,branch,head,body,fail){
+async function multipart(ctx,target,branch,head,body,fail){
   const {op,key,total,etag="",id,number,parts}=body;
   const blob=body.blob===true;
   const scope=blob?"blob\0"+key:key;
@@ -133,26 +140,26 @@ async function multipart(ctx,guest,branch,head,body,fail){
   const path=branchPath(branch,key);
   if(op==="begin"){
     if(!blob&&body.head!==head)return fail("分支已变化，请刷新文件库",409);
-    const current=blob?null:(await listObjects(guest,head,key,"",true)).files[0];
+    const current=blob?null:(await listObjects(target,head,key,"",true)).files[0];
     if((current?.etag||"")!==etag)return fail("目标已存在或版本已变化，请刷新文件库",409);
     const type=typeof body.type==="string"&&/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(body.type)?body.type:"application/octet-stream";
-    const r=await signed(guest,"POST",path,{uploads:""},{"content-type":type});
+    const r=await signed(target,"POST",path,{uploads:""},{"content-type":type});
     const upload=tag(await r.text(),"UploadId");
     if(!/^[a-f0-9]{32}$/.test(upload))throw Error("无效的上传会话");
-    return ctx.json({id:upload,partBytes,proof:proof(guest,branch,scope,upload,total,etag)},200);
+    return ctx.json({id:upload,partBytes,proof:proof(target,branch,scope,upload,total,etag)},200);
   }
-  if(typeof id!=="string"||!/^[a-f0-9]{32}$/.test(id)||body.proof!==proof(guest,branch,scope,id,total,etag))
+  if(typeof id!=="string"||!/^[a-f0-9]{32}$/.test(id)||body.proof!==proof(target,branch,scope,id,total,etag))
     return fail("上传任务与当前分支或文件不符",403);
   const params={uploadId:id};
   if(op==="abort"){
-    await signed(guest,"DELETE",path,params);
+    await signed(target,"DELETE",path,params);
     return ctx.json({ok:true},200);
   }
   if(op==="parts"){
     const list=[];
     for(let marker=0;marker<count;){
       const query=marker?{...params,"part-number-marker":String(marker)}:params;
-      const xml=await (await signed(guest,"GET",path,query)).text();
+      const xml=await (await signed(target,"GET",path,query)).text();
       for(const p of xml.split("<Part>").slice(1)){
         list.push({number:Number(tag(p,"PartNumber")),size:Number(tag(p,"Size")),etag:tag(p,"ETag")});
       }
@@ -169,7 +176,7 @@ async function multipart(ctx,guest,branch,head,body,fail){
     if(typeof body.sha256!=="string"||!/^[0-9a-f]{64}$/.test(body.sha256))return fail("分片摘要无效");
     // The browser supplies Content-Length automatically. Sign it but never
     // ask the browser to set this forbidden header or expose the backend host.
-    const {url,headers}=authorize(guest,"PUT","/_parts",{...params,partNumber:String(number)},
+    const {url,headers}=authorize(target,"PUT","/_parts",{...params,partNumber:String(number)},
       {"content-length":String(length)},body.sha256);
     delete headers["content-length"];
     ctx.header("cache-control","no-store");
@@ -178,54 +185,54 @@ async function multipart(ctx,guest,branch,head,body,fail){
   if(!Array.isArray(parts)||parts.length!==count||!parts.every(isTag))return fail("分片清单不完整");
   const xml="<CompleteMultipartUpload>"+parts.map((v,i)=>"<Part><PartNumber>"+(i+1)+"</PartNumber><ETag>"+v+"</ETag></Part>").join("")+"</CompleteMultipartUpload>";
   if(blob){
-    const r=await signed(guest,"POST",path,{...params,"polly-blob":total>128*1024**2?"verify":"stage"},{"content-type":"application/xml"},Buffer.from(xml));
+    const r=await signed(target,"POST",path,{...params,"polly-blob":total>128*1024**2?"verify":"stage"},{"content-type":"application/xml"},Buffer.from(xml));
     if(r.status===202)return ctx.json({verifying:true},202);
     const response=await r.text(),ticket=tag(response,"Ticket"),sha256=tag(response,"Digest"),bytes=Number(tag(response,"Size"));
     if(!/^[a-f0-9]{96}$/.test(ticket)||!/^[a-f0-9]{64}$/.test(sha256)||bytes!==total)throw Error("BLOB 回执无效");
     return ctx.json({ticket,sha256,bytes},200);
   }
   const headers=etag?{"if-match":etag}:{"if-none-match":"*"};
-  const r=await signed(guest,"POST",path,params,{...headers,"content-type":"application/xml"},Buffer.from(xml));
+  const r=await signed(target,"POST",path,params,{...headers,"content-type":"application/xml"},Buffer.from(xml));
   return ctx.json({commit:r.headers.get("x-polly-commit"),etag:r.headers.get("etag")},200);
 }
 
 // Called only after the SQL session has checked branch and snapshot access
 // and released its transaction. The browser never supplies a bucket or URL.
-export async function fileResponse(ctx,guest,branch,head,cid,body,history){
+export async function fileResponse(ctx,target,branch,head,cid,body,history){
   const {op,key="",cursor="",etag=""}=body;
   const fail=(error,status=400)=>ctx.json({error},status);
   if(!validPath(key,op==="list"))return fail("文件路径无效");
   try{
     if(["begin","parts","signPart","complete","abort"].includes(op))
-      return await multipart(ctx,guest,branch,head,body,fail);
+      return await multipart(ctx,target,branch,head,body,fail);
     if(op==="download"){
-      const info=(await listObjects(guest,cid,key,"",true)).files[0];
+      const info=(await listObjects(target,cid,key,"",true)).files[0];
       if(!info||info.key!==key)return fail("此版本没有文件",404);
-      const type=body.preview?(await signed(guest,"HEAD","/commits/"+cid+"/"+key.split("/").map(encode).join("/"))).headers.get("content-type"):"";
-      return ctx.json({...downloadLinks(guest,cid,{file:Buffer.from(key).toString("hex")}),type,bytes:info.size,etag:info.etag},200);
+      const type=body.preview?(await signed(target,"HEAD","/commits/"+cid+"/"+key.split("/").map(encode).join("/"))).headers.get("content-type"):"";
+      return ctx.json({...downloadLinks(target,cid,{file:Buffer.from(key).toString("hex")}),type,bytes:info.size,etag:info.etag},200);
     }
     if(op==="range"){
       const {start,end}=body;
       if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end-start>=1048576||end>=maxBytes)
         return fail("读取范围无效");
       const path="/commits/"+cid+"/"+key.split("/").map(encode).join("/");
-      const r=await signed(guest,"GET",path,{},{range:"bytes="+start+"-"+end});
+      const r=await signed(target,"GET",path,{},{range:"bytes="+start+"-"+end});
       const bytes=Buffer.from(await r.arrayBuffer());
       if(r.status!==206||bytes.length!==end-start+1)throw Error("不完整的文件范围");
       return ctx.json({data:bytes.toString("base64")},200);
     }
     if(op==="list"){
       if(typeof cursor!=="string"||cursor.length>8192)return fail("分页参数无效");
-      return ctx.json({...await listObjects(guest,cid,key,cursor),head,cid},200);
+      return ctx.json({...await listObjects(target,cid,key,cursor),head,cid},200);
     }
-    if(op==="read")return ctx.json(await getObject(guest,cid,key),200);
+    if(op==="read")return ctx.json(await getObject(target,cid,key),200);
     if(op==="history"){
       const start=body.start??0;
       if(!Number.isInteger(start)||start<0||start>100)return fail("历史分页无效");
       const versions=[];
       const slice=history.slice(start,start+9);
       for(const c of slice){
-        const file=(await listObjects(guest,c.COMMIT_CID,key,"",true)).files[0];
+        const file=(await listObjects(target,c.COMMIT_CID,key,"",true)).files[0];
         versions.push({cid:c.COMMIT_CID,message:c.MESSAGE,file:file||null});
       }
       const more=versions.length>8;
@@ -238,7 +245,7 @@ export async function fileResponse(ctx,guest,branch,head,cid,body,history){
     if(op!=="delete")return fail("无效文件操作");
     if(body.head!==head)return fail("分支已变化，请刷新文件列表",409);
     if(!isTag(etag))return fail("需要有效的文件版本");
-    const result=await writeObject(guest,branch,key,null,null,etag);
+    const result=await writeObject(target,branch,key,null,null,etag);
     return ctx.json(result,200);
   }catch(e){
     if(e.status===404&&["parts","signPart","complete","abort"].includes(op))return fail("上传会话已结束或过期，请刷新文件列表",410);
@@ -250,11 +257,11 @@ export async function fileResponse(ctx,guest,branch,head,cid,body,history){
   }
 }
 
-export async function storageStatus(offset,history){
-  const response=await signed(false,"GET","/_storage",{offset,history});
+export async function storageStatus(offset,history,database){
+  const response=await signed(database,"GET","/_storage",{offset,history});
   return JSON.parse(await response.text());
 }
 
-export async function storageAction(action){
-  await signed(false,"POST","/_storage",{action},{},Buffer.from(""));
+export async function storageAction(action,database){
+  await signed(database,"POST","/_storage",{action},{},Buffer.from(""));
 }

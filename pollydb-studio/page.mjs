@@ -1,8 +1,11 @@
+import {workflowCSS,reviewWorkflow} from "./review-workflow.mjs";
+import {reviewPage,reviewHTML,reviewCSS} from "./review-page.mjs";
+import {adminAccounts,accountMenu,accountHTML,accountCSS} from "./account-menu.mjs";
 import {storageView,storageCSS} from "./storage.mjs";
 import {transferCenter} from "./transfers.mjs";
 import {blobBrowser} from "./blob-browser.mjs";
 import { graphJS } from "./graph-vendor.mjs";
-import { graphHistory } from "./graph.mjs";
+import { graphHistory,compareGraph } from "./graph.mjs";
 import { gridCSS,gridJS } from "./grid-vendor.mjs";
 import { dataGrid } from "./grid.mjs";
 import { mark } from "./brand.mjs";
@@ -13,11 +16,11 @@ import { ddl } from "./schema.mjs";
 import { client } from "./client.mjs";
 
 import {languageButton,localeScript,english} from "./locale.mjs";
-const basePage = `<!doctype html>
-<html data-guest="yes" lang="zh-CN">
+const basePage = hub=>`<!doctype html>
+<html data-app="${hub?'pollyhub':'studio'}" ${hub?'data-guest="yes" ':''}lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="${mark}">
-<title>PollyDB Studio</title>
+<title>${hub?"PollyHub":"PollyDB Studio"}</title>
 <style>${gridCSS}
 
 *{box-sizing:border-box}
@@ -108,9 +111,15 @@ td button{font-size:13px;border:0;padding:5px 8px;color:var(--green)}
 tbody tr{background:white}
 #rows .old{color:#983d39;background:#fff3f1}#rows .new{color:#096449;background:#ecfaf4}
 #rows .wrap{white-space:pre-wrap;overflow-wrap:anywhere;padding-block:9px}
-@media(max-width:680px){#connection,.branchLabel{display:none}#branch{max-width:95px}nav{gap:9px}nav i{display:none}}
+@media(max-width:680px){.branchLabel{display:none}#branch{max-width:95px}nav{gap:9px}nav i{display:none}}
 #fields>div{white-space:pre-wrap;line-height:1.65;overflow-wrap:anywhere}
 #mergeTools,#resolve{flex-wrap:wrap}#source,#destination{max-width:35%;overflow:hidden;text-overflow:ellipsis}
+#branchCompare{gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--line);font-size:13px}
+#branchCompare select{max-width:min(230px,35vw);font:12px var(--mono)}
+#branchCompare button{font-size:12px;padding:5px 9px}
+.commitLine .delta:empty{display:none}
+.commitLine span.delta:not(.commitMsg){font:600 12px var(--mono)}
+.commitLine span.delta.minus:not(.commitMsg){color:#924408;background:#fff1df}
 #network:not([hidden]){display:flex;align-items:flex-start;overflow:auto}
 .branchChart{position:sticky;left:0;flex:none;padding:0 0 0 4px;background:#f6f9fc;border-right:1px solid var(--line);min-height:100%}
 .branchChart svg{display:block;width:auto;height:auto}
@@ -162,8 +171,10 @@ input[type=checkbox]{width:auto;accent-color:var(--green);cursor:pointer}
 #importBox #firstRow{width:82px}
 
 @media(max-width:680px){#summary{display:none}#rules .row{gap:4px}#rules select{padding:6px 1px}}
-[data-guest] :is(#adminLink,#create,#branch,.branchLabel,#sql,#manage,#newTable,#structureBar,#addIndex,#merge),html:not([data-guest]) #restart,.past :is(#insert,#create,#branch,.branchLabel,#manage,#newTable,#importBtn,#basketBtn,nav button:not(#data):not(#nodes)),body:not(.past) #timeBar{display:none!important}
-[data-guest] #restart{margin-left:auto}#adminLink{color:#007582;font-size:13px}
+[data-guest] :is(#manage,#newTable,#structureBar,#addIndex,#merge),html:not([data-guest]) #restart,.past :is(#insert,#create,#branch,.branchLabel,#manage,#newTable,#importBtn,#basketBtn,nav button:not(#data):not(#nodes)),body:not(.past) #timeBar{display:none!important}
+#home,#tour,#clock,#restart,#lesson,#merge{display:none!important}
+html[data-readonly] :is(#insert,#basketBtn,#manage,#newTable,#structureBar,#addIndex,#importBtn){display:none!important}
+[data-guest] #restart{margin-left:auto}
 #timeBar{background:#fff5dd;border-radius:8px;padding:6px 12px}
 #mdBox{width:min(1100px,96vw)}
 #mdPanes>.writer,#mdPanes>#previewMD{height:68dvh;overflow:auto}
@@ -179,7 +190,7 @@ html:not([data-guest]) :is(#home,#tour,#clock,#lesson){display:none!important}
 #lesson{flex-wrap:wrap;padding:14px;background:#edf8f1;border:1px solid #cce7d9;border-radius:10px}
 #lesson div{flex:1;min-width:180px;line-height:1.6}#lesson small{display:block;color:#36594e}
 #lesson strong{color:#065e49}
-@media(max-width:820px){[data-guest] header{flex-wrap:wrap;gap:7px;padding:8px 12px}[data-guest] body{grid-template-rows:auto minmax(0,1fr)}[data-guest] #connection,[data-guest] .brand span{display:none}[data-guest] aside.open{top:90px}[data-guest] main{overflow:auto}[data-guest] #panel{min-height:180px}}
+@media(max-width:820px){[data-guest] header{flex-wrap:wrap;gap:7px;padding:8px 12px}[data-guest] body{grid-template-rows:auto minmax(0,1fr)}[data-guest] .brand span{display:none}[data-guest] aside.open{top:90px}[data-guest] main{overflow:auto}[data-guest] #panel{min-height:180px}}
 #failure:empty{display:none}
 #dialog.rowEdit{width:min(860px,95vw);padding:26px 30px;max-height:95dvh;box-shadow:0 15px 60px #102f3026}
 .rowEdit #form{gap:18px;grid-template-columns:minmax(0,1fr)}
@@ -298,7 +309,7 @@ progress{accent-color:var(--green);height:12px;max-width:100%}
 header{box-shadow:inset 0 3px #04577b;padding-inline:14px;gap:9px;background:white}
 .logo{display:block;width:48px;height:44px;object-fit:contain}
 .brand{color:#073f60;white-space:nowrap}.brand span{color:#007987}
-#home,#adminLink{color:var(--green);margin-left:10px}
+#home{color:var(--green);margin-left:10px}
 #schema,#range,#number,#metrics,#branch,#database{font:12px var(--mono);font-variant-numeric:tabular-nums}
 #database{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis}
 #schema{background:#edf3f8;color:#395976;border:1px solid #dce6ed;padding:3px 6px;border-radius:4px}
@@ -356,7 +367,7 @@ td+td,th+th{border-color:#e2eaf0}th{height:38px;background:#eef4f8;color:#29475e
 @media(max-width:1100px){#gridHelp{display:none}#importBtn{margin-left:auto}}
 footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 #metrics{border-left:1px solid #c8d6e0;padding-left:10px}
-@media(max-width:900px){#metrics,#adminLink{display:none}main{padding:10px;gap:9px}header{gap:6px;padding-inline:8px}}
+@media(max-width:900px){#metrics{display:none}main{padding:10px;gap:9px}header{gap:6px;padding-inline:8px}}
 @media(max-width:680px){.logo{width:35px;height:33px}.brand span,#schema{display:none}main>.row{flex-wrap:wrap}footer{padding:4px}#range,#number,footer select{font-size:11px}header .brand{font-size:15px}}
 .fieldEditors{display:flex;align-self:start;gap:4px}
 .fieldEditors button{font:12px system-ui;padding:6px;color:var(--green)}
@@ -435,28 +446,32 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 @media(max-width:670px){#transferList section{grid-template-columns:54px minmax(0,1fr)}#transferList section>:nth-child(n+3){grid-column:1/-1;justify-self:start}#transferList small{max-width:100%}#transferScope{font-size:11px}#transferBtn{padding:6px}}
 header{overflow-x:auto}header>*{flex-shrink:0}
 .language{font-size:12px;white-space:nowrap;color:var(--green);flex:none}
-#form>#heading{padding-right:76px}
-#form>.language{position:absolute;right:20px;top:16px}
-dialog .row>.language{margin-left:auto}
-dialog .language+.push{margin-left:0}
 :lang(en) nav{gap:15px}
 :lang(en) nav button{white-space:nowrap}
-${storageCSS}
+${hub?"":storageCSS}
+.brand a{color:inherit;text-decoration:none}
+[data-app=pollyhub] header{box-shadow:inset 0 3px #00796e}
+[data-app=pollyhub] .brand span{display:inline;font-weight:700}
+${accountCSS}
+${reviewCSS}
+${workflowCSS}
 </style>
 <header>
 <button id="menu" aria-label="数据库浏览器">☰</button>
 <img class="logo" src="${mark}" alt="">
-<div class="brand">PollyDB <span>Studio</span></div>
-<a class="wide" id="adminLink" target="_blank" rel="noopener noreferrer" href="http://127.0.0.1:19876/">访客体验 ↗</a><a id="home" href="/">体验首页</a><button id="tour">操作引导</button><small id="clock"></small><button id="restart">重置</button>
+<div class="brand"><a href="${hub?'/':'/admin'}" target="_blank" rel="noopener">${hub?'Polly<span>Hub</span>':'PollyDB <span>Studio</span>'}</a></div>
+<button id="connection" popovertarget="accountMenu">正在连接…</button>
+<a id="home" href="/">体验首页</a><button id="tour">操作引导</button><small id="clock"></small><button id="restart">重置</button>
 <small class="push branchLabel">⑂ 分支</small>
 <select id="branch" aria-label="切换分支"></select><button id="create" title="新建分支">＋ 分支</button>
-<small id="connection">正在连接…</small>
+<button id="review">合并申请</button>
 ${languageButton}
 </header>
+${accountHTML(!hub)}
 <aside><div class="label">数据库浏览器</div>
-<div class="row db"><i data-icon="db"></i><span id="database">—</span></div>
+<div class="row db"><i data-icon="db"></i><span id="database" hidden>—</span><select id="dbPicker" aria-label="切换数据库" style="flex:1;min-width:0;font:600 14px var(--mono)"></select><button id="tabMode" hidden title="在新标签页打开" aria-pressed="true">↗</button><button hidden id="createDb" title="新建数据库">+</button></div>
 <button id="files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 19V5h7l2 3h9v11zM3 10h18"/></svg>文件库</button>
-<button hidden id="storage"><i data-icon="db"></i>存储管理</button>
+${hub?'':'<button hidden id="storage"><i data-icon="db"></i>存储管理</button>'}
 <div class="row tools" style="margin-bottom:12px"><select id="nsFilter" aria-label="筛选 Schema"><option value="">全部 Schema</option></select><button id="manage">管理</button></div>
 <label class="row search"><i data-icon="search"></i><input type="search" id="search" placeholder="搜索数据表" aria-label="搜索数据表"></label>
 <div class="row label">数据表 <span id="count"></span><button id="newTable">＋ 建表</button></div>
@@ -484,8 +499,8 @@ ${languageButton}
 <div class="row" id="resolve" hidden>全部冲突统一采用<select id="resolution"><option value="">选择解决方式</option><option value="SOURCE">来源分支</option><option value="TARGET">目标分支</option></select></div>
 <div class="row" id="compare" hidden><select id="from" aria-label="旧版本"></select> → <select id="to" aria-label="新版本"></select><button id="compareGo">对比</button></div>
 <div id="editor" hidden><div id="query"></div>
-<div class="row"><small>SELECT · 最多 200 行</small><span id="queryPosition"></span><span hidden id="sqlStale">下方为上次查询结果</span>
-<button class="push" id="example">示例 SQL</button>
+<div class="row"><small>只读 SELECT · 最多 200 行</small><span id="queryPosition"></span><span hidden id="sqlStale">下方为上次查询结果</span>
+<select id="sqlShelf" class="push" style="max-width:180px" aria-label="SQL 历史与收藏"></select><button id="sqlStar" title="收藏 SQL">☆</button><button id="example">示例 SQL</button>
 <button id="completeSQL" title="显示补全建议 · Ctrl + Space">补全</button>
 <button id="formatSQL" title="格式化 SQL · Shift + Alt + F">格式化</button>
 <button id="run" class="primary" title="运行 SQL · Ctrl / ⌘ + Enter"><i data-icon="play"></i>运行<span class="wide" id="runKey">⌘ ↵</span></button></div></div>
@@ -493,10 +508,11 @@ ${languageButton}
 <div class="row" id="indexBar" hidden><small>按字段顺序查看索引，主键和唯一约束受保护。</small><button class="push primary" id="addIndex">＋ 新建索引</button></div>
 <div class="row" id="batchBar" hidden><strong id="picked"></strong><button class="push" id="bulkUpdate">批量编辑</button><button class="danger" id="bulkDelete">批量删除</button><button id="unpick">取消选择</button></div>
 <div class="row" id="structureBar" hidden><button id="addField">＋ 添加字段</button><button id="rename">重命名表</button><button id="moreDDL">Schema 管理</button></div>
-<section id="storagePanel" hidden></section>
+${hub?'':'<section id="storagePanel" hidden></section>'}
 <div id="fileTools" hidden><small id="fileCount"></small>
 <div class="row"><select id="fileVersion" aria-label="文件快照"></select><button id="filePrev" hidden>上一页</button><button id="fileNext" hidden>下一页</button><button id="findFileHistory">按路径查历史</button><button id="uploadFile" class="primary push">↑ 上传文件</button></div></div>
 <div id="uploadTasks" hidden></div>
+<div class="row" id="branchCompare" hidden></div>
 <div id="notice" role="status"></div>
 <div class="panel" id="fileList" hidden><div id="fileRows"></div><div class="row" id="fileSelection"></div></div>
 <div class="panel" id="network" hidden></div>
@@ -586,6 +602,7 @@ ${languageButton}
 <div id="importError" class="danger" role="alert"></div>
 <div class="row"><small>仅加入暂存区，确认提交后写入。</small><button id="importApply" class="primary push" disabled>加入暂存区</button></div>
 </form></dialog>
+${reviewHTML}
 <dialog id="exportBox"><form id="exportForm" class="stack">
 <div class="row"><h2>导出数据</h2><button type="button" class="push" data-close="exportBox">关闭</button></div>
 <small id="exportTarget"></small>
@@ -606,8 +623,12 @@ function validator(fn){
   return `(...args)=>(document.documentElement.lang==="en"?(${english(fn.toString())}):(${fn.toString()}))(...args)`;
 }
 const browserTransfer=`((factory)=>({csv:factory().csv,parse:(...args)=>factory().parse(...args)}))(${validator(transfer)})`;
-const script=`(${client.toString()})(${validator(ddl)},${browserTransfer},${validator(nodePlan)},${fileBrowser.toString()},${dataGrid.toString()},${validator(graphHistory)},${blobBrowser.toString()},${transferCenter.toString()},${storageView.toString()},${localeScript()});`;
-export const guestPage=basePage+vendors+"<script>"+script+"</script></html>";
-export const page=guestPage.replace(' data-guest="yes"','');
+function renderWorkspace(hub){
+  const menu=`($,ui,el,request)=>(${accountMenu.toString()})($,ui,el,request,${hub?"null":adminAccounts.toString()})`;
+  const script=`(${client.toString()})(${validator(ddl)},${browserTransfer},${validator(nodePlan)},${fileBrowser.toString()},${dataGrid.toString()},${validator(graphHistory)},${validator(compareGraph)},${blobBrowser.toString()},${transferCenter.toString()},${hub?"null":storageView.toString()},${menu},args=>(${reviewPage.toString()})(${reviewWorkflow.toString()},args),${localeScript()});`;
+  return basePage(hub)+vendors+"<script>"+script+"</script></html>";
+}
+export const guestPage=renderWorkspace(true);
+export const page=renderWorkspace(false);
 export const guestEnglish=guestPage.replace('lang="zh-CN"','lang="en"');
 export const pageEnglish=page.replace('lang="zh-CN"','lang="en"');

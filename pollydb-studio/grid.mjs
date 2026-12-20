@@ -2,7 +2,7 @@
 export function dataGrid({ui,$,el,button,blobs,table,rows,offset,sort,dir,order,stage,changes,readOnly,notice,edit,markdown,picks,pickAll,checked}){
   let host=$("sheet");
   const freeze=$("freeze"), fields=table.columns;
-  const pref="studio-grid:"+JSON.stringify([$("database").textContent,table.sqlName,fields.map(c=>c.name)]);
+  const pref="studio-grid:"+JSON.stringify([document.documentElement.dataset.owner,document.documentElement.dataset.oid,$("database").textContent,table.sqlName,fields.map(c=>c.name)]);
   let layout={widths:[],frozen:0};
   try{const saved=JSON.parse(localStorage.getItem(pref));if(Array.isArray(saved?.widths)&&Number.isInteger(saved.frozen)&&saved.frozen>=0&&saved.frozen<fields.length)layout=saved}catch{}
   const save=()=>{try{localStorage.setItem(pref,JSON.stringify(layout))}catch{}};

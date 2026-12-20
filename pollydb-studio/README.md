@@ -1,15 +1,256 @@
-# PollyDB Studio
+# PollyHub and PollyDB Studio
+
+Both applications run in the existing `pollydb-local` Workbench project.
+They share one vhttpd listener, database catalog, session cookie and transfer proxies.
+Signing out ends the shared session. Each application checks the user's
+current identity and role on every authenticated request.
+
+| Entry | Application | Responsibilities |
+| --- | --- | --- |
+| `/`, `/api/*` | PollyHub | Public discovery, signup, dashboard, personal Forks, PR submission and database requests |
+| `/admin`, `/admin/api/*` | PollyDB Studio | Administration, schema, storage, review, publishing and approvals |
+
+`main.mjs` dispatches exact path prefixes and keeps the health probe and
+internal PR bridge separate. Add application routes and access policies
+in `pollyhub.mjs` or `studio.mjs`. `session.mjs` handles authentication.
+`workspace.mjs` provides shared SQL, data, review and file operations.
+The Hub enforces main read-only access even for signed-in administrators.
+Use Studio for direct main writes. Account management, publishing and
+database approvals require a system administrator.
+
+`hub-pages.mjs` renders the collaboration pages. `publishing-page.mjs`
+renders the Studio publishing and approvals page. The shared workspace
+template builds separate clients and includes user and storage management
+only in Studio.
 
 Use the header language button to switch between Simplified Chinese (default) and English. The browser remembers this choice for Studio and the demo on the same host. Switching updates labels in place, including inside dialogs. Editor content, selections and undo history stay in the current tab. Only UI labels and known API messages are translated. Run `node examples/studio/locale.mjs` from the repository root to check both locales.
 
-Workbench application using vhttpd 0.9.5 and the built-in vjsx node profile.
-The database bridge uses setInterval while waiting for async results.
-The script profile in this runtime lacks that timer.
+To repeat the browser checks with disposable data, set `CHROME` to a Chromium
+executable and `STUDIO_APPS_BROWSER_TEST=examples/studio/apps-browser.cjs`
+when running `python3 examples/studio/pr-integration.py`. The test covers
+both workspaces, the user list, publishing settings and shared sign-out.
 
-In a local Workbench environment, configure a PostgreSQL resources named
-`pollydb` and `playground` before installing `app.json`. Keep credentials in the environment.
-The local test instance uses loopback port 15474 and database `studio`.
-Use a dedicated socket path for each environment.
+## Meta-managed deployments
+
+Configure a secured pollyd with a dedicated POLLYTREE_META_DIR and a
+persistent [studio] state_dir shared with Workbench. A fresh instance can
+start with zero business databases. Connect Studio to postgres and open
+/admin/instance as the system administrator. Create the first database there.
+
+For local-only repositories, an operator can provision a complete trusted
+repository at POLLYTREE_META_DIR/attachments/<name>. Choose **Attach existing**
+in Studio or run the following statements on the postgres management database
+as a system administrator. Each statement runs outside a transaction.
+
+```sql
+ATTACH DATABASE inventory;
+DETACH DATABASE inventory;
+ATTACH DATABASE inventory;
+```
+
+A detached database is hidden from connection catalogs. Reattachment uses
+its existing location. Detachment does not evict in-flight jobs or release
+background maintenance locks. Stop pollyd before moving any files.
+
+To enroll a legacy local PollyTree repository in place, stop the instance,
+back up Meta, the repository, config and Studio state, then use the same
+POLLYTREE_META_DIR with the new pollyd. Pick one matching command below.
+The optional S3 URI must identify the original dedicated object prefix.
+Never assign a shared prefix to separate GC workers.
+
+```sh
+pollyd attach inventory /srv/inventory
+pollyd attach inventory /srv/inventory s3://example-bucket/inventory
+```
+
+Compare the returned OID with the old pg_database row. Remove the migrated
+[[databases]] blocks, blob_store.databases and the legacy prefix once all
+local repositories have been enrolled. Keep the bucket, credentials,
+endpoint, managed_prefix and GC settings. Remove studio.database when
+unused by legacy webhooks. Restart pollyd, verify grants, data and object
+reads. Configured webhook targets still use database names. Review them
+and publication settings after a rename. The daemon rejects top-level TOML database mounts, even when
+CLI arguments also specify databases. Offline operators can also use
+`pollyd detach inventory` and `pollyd attach inventory`.
+
+Set TEST_META_ATTACH=1 when running examples/studio/pr-integration.py to
+exercise adoption, cold BLOB reads, attachment and restart.
+
+## Discovery and account enrollment
+
+Studio lists the databases visible on this listener from
+`pg_catalog.pg_database`. With the Studio bridge enabled, pollyd discovers
+created and attached repositories through Meta. Check them from
+psql with `\l`, then use `\c name`, `\dt` and `\d table`.
+The account's current grants determine which databases appear in the
+dashboard. Studio lists only those the account can administer.
+
+Use `/admin?db=name` or `/?db=name`. Each editor tab pins a database on
+its requests and checks permissions again. The Studio picker opens a new
+tab to preserve the current editor and transfers. System administrators
+can create a private database with the + button. An explicit inaccessible
+database fails closed. Reviews are stored separately for each database.
+Configure the pollydb resource against the postgres management database.
+Leave STUDIO_POOL_DATABASE unset with this configuration. Studio uses
+STUDIO_PG_CLIENT for business connections. The db query parameter selects
+the signup and publishing target. Authenticated PollyHub users get Reader
+access in the web app to public projects with open registration. Native
+clients require database grants. Anonymous reads follow the published tables.
+
+The picker can switch in place when idle. Active transfers keep their tab.
+Other open tabs under the same account can show progress. Control tasks
+from their originating tab. SQL drafts live in session storage. History
+and favorites use browser local storage scoped by account and database.
+Avoid sensitive literals on shared computers. Older unscoped drafts are
+not automatically imported.
+
+Open /admin/instance as a system administrator for the catalog and grant
+matrix. Managed databases can be renamed, archived, recycled and restored.
+Recycling preserves the data and reserves the name. Detaching keeps the registered path, OID and grants. New databases can inherit the instance backend
+or use local storage. Hybrid databases share instance credentials and can
+override cache capacity, automatic GC, interval and quarantine duration.
+
+Backups reside in STUDIO_STATE_DIR/database-backups/<64 lowercase hex digits>.
+For export, copy the entire completed directory to secure storage. For import,
+place a trusted complete directory there, reload the instance page and
+choose a new database name. Backups include historical referenced blobs.
+Plan for local disk space. Clones and imports start private with independent
+permissions. Back up Meta, grants and Studio collaboration state separately.
+
+Configure each additional PR webhook in pollyd TOML and restart pollyd.
+Use a separate secret environment variable per destination. Delivery state
+and recent attempts are kept under the private Studio state directory.
+
+```toml
+[[studio.webhooks]]
+database = "example"
+url = "https://hooks.example.org/polly"
+secret_env = "EXAMPLE_WEBHOOK_SECRET"
+```
+
+File and BLOB control
+requests follow the selected database. The fixed Workbench proxy routes
+carry the destination in the signed query for other databases. The server
+checks the database against its mounts and S3 allowlist. The initial
+database retains its existing transfer URLs and upload checkpoints.
+
+On a secured named server set `databases = "*"` in `[s3_api]` to include
+the listener's explicit and managed databases. An explicit array limits
+this further. The Studio service account needs the relevant grants.
+For hybrid storage, set `managed_prefix = "managed"` in `[blob_store]`.
+Choose a dedicated namespace in the same bucket. New hybrid databases
+use `managed/<immutable Meta ID>/`, each with its own cache limit,
+migration checkpoint, quarantine and GC journal. The configured limit is
+per prefix. Preserve these settings and the database mount records on
+restart. With no managed prefix, new databases use local storage.
+
+The system administrator opens Storage in the selected Studio tab.
+The panel and action confirmations identify the database. Explicit mounts
+sharing a legacy prefix still share that prefix's cache and GC.
+To test both storage modes run `python3 examples/studio/pr-integration.py`
+with and without `TEST_MINIO=/path/to/minio`. The optional MinIO test
+uses a disposable data directory and requires curl with SigV4 support.
+
+Run `make studio-pg` from the repository root with V and libpq installed.
+Set `STUDIO_PG_CLIENT` to the absolute path of `build/studio-pg` for the
+Workbench runtime. It uses the local postgres management passfile entry,
+opens a libpq session per transaction and exchanges queries over pipes.
+No additional network listener is needed.
+
+Open `/` or
+`/explore` without signing in. In the system administrator's account menu
+open **Publishing & signup** (`/admin/community`). New and existing
+databases default to private with signup by approval. Set
+`STUDIO_PUBLICATION_DIR` to the absolute `publications` subdirectory of
+the associated PollyDB Meta root. Keep it private to the two services.
+Back up this directory alongside Meta and the Studio state directory.
+
+Publish a project at `/{namespace}/{database}` by selecting Public and
+choosing all tables or a selection. All tables automatically includes future tables. The namespace is a display label and does not change
+ownership. Studio matches both the configured database name and OID and
+checks each selected table's name, columns and primary key on every read. In selected mode, re-select
+a table after a schema change. Anonymous users can read the selected
+current main data and schema in pages of 25 rows. Text previews are limited
+to 2,000 characters per cell. BLOB cells show length only. History
+(messages and authors, up to 100 commits) and PR summaries (titles,
+authors and status) have separate switches. Anonymous SQL, file access,
+branch access and PR discussions are excluded. The daemon exposes only
+published metadata on unauthenticated GET /repos/pollytree/{database}.
+Switch back to private to stop new public reads.
+
+Use `/signup` to choose a username and password. Approved applicants
+sign in at `/login` within seven days of approval. The first successful
+Studio login provisions the PollyDB account and grants Reader access.
+Pending applications store a salted password verifier. Rejection and
+provisioning discard it. Expired verifiers are discarded on the next
+enrollment operation. Existing receipt links and invitations still use
+their original activation links. Open signup creates the account and signs the user in at
+submission. It requires a public project. Activation grants **Reader on the
+entire database**, even on tables hidden from anonymous users. Review
+that scope before enabling signup. Making a project private does not revoke
+existing accounts or administrator-issued invitations. Use Users to remove
+grants or disable accounts. Fork and PR switches control new Studio forks
+and submissions, including the PR API. Existing branches remain intact.
+
+The listener remains loopback-only. Anonymous access here means no login
+on the local service. This configuration does not expose a public Internet
+endpoint. The collaboration homepage is `/`. Signed-out visitors see public databases and signed-in users see their personal dashboard.
+Run `python3 examples/studio/pr-integration.py` for the disposable
+publication, enrollment and collaboration tests.
+
+## Database requests
+
+Signed-in contributors can request a new database on the dashboard.
+Only the system administrator can approve or reject requests under
+`/admin/community`. Approval creates an independent PollyTree database
+and grants its applicant Admin on that database only. Select the new name in the dashboard, Studio or a PostgreSQL client. The named daemon needs the Studio bridge, an available postgres
+management connection and persistent Studio state. Back up the Meta registry and the
+`database-requests` directory together.
+A grant failure after creation is flagged for manual review. A failed or
+repeated create never grants permissions on an existing database.
+
+## Personal dashboard
+
+Contributor sign-in at `/login` opens `/`. The account menu
+also opens it in a new tab. Create or reopen your Fork, inspect its last
+eight commits, compare it with main, and filter your PRs by status.
+The comparison uses the same 48-commit graph as Studio. Incomplete
+history can leave counts unavailable. Forks use the existing identity-bound
+branches in this database. The display name `username / database` does
+not change branch IDs, permissions, or transfer and staging keys.
+Use `/?fork=mine&view=graph` or `/?fork=mine&view=history`
+for direct access. PR links select only requests visible to the current user.
+
+## Collaborative Studio
+
+Studio uses one loopback HTTP listener on port 19874 by default. Open
+`/?view=data` to inspect the shared `main` branch or work on your own fork.
+Open `/admin` to review applications, inspect table differences, select
+a conflict policy, and merge. Both entries use existing PollyDB accounts.
+
+Configure the `pollydb` PostgreSQL resource for the initial database. Use a
+PollyDB database administrator as the server-side service account. Grant
+guest accounts the database's READER role so their direct PostgreSQL
+connections also remain read-only. Grant reviewers ADMIN explicitly.
+In the admin workspace, administrators can edit main directly and merge
+approved requests. Guest sessions can edit only their own fork. For the
+same admin-only main policy on direct connections set `POLLYD_ADMIN_BRANCH=main`
+in the authenticated pollyd service environment. Existing stricter branch
+policies still apply. Set these in the vhttpd process environment:
+
+| Variable | Value |
+| --- | --- |
+| `STUDIO_AUTH_DATABASE` | Optional legacy database name for default ordering and unscoped review state. |
+| `STUDIO_LEGACY_OID` | Pin the original unscoped PR journal to its numeric database OID across renames. Overrides name matching. |
+| `STUDIO_LOCAL_SYSADMIN` | Optional local bootstrap account for legacy databases without explicit grants. Requires a valid password and live superuser status on every session check. Leave unset for grant-only access. |
+| `STUDIO_GRANT_DATABASE` | Registry name for the same database if its connection alias differs. Defaults to `STUDIO_AUTH_DATABASE`. Verify both names refer to the same data directory. |
+| `STUDIO_DB_USER` | Name of the configured service account. Studio protects this account from changes in the user list. |
+| `STUDIO_MANAGEMENT_PASSFILE` | Absolute path to a private libpq password file for the service account on the postgres management database. |
+| `STUDIO_AUTH_PGPORT` | Same local PostgreSQL port as the resource |
+| `STUDIO_PSQL` | Absolute path to `psql`, or omit if it is on PATH |
+| `STUDIO_STATE_DIR` | Private, persistent absolute directory for sessions and merge requests |
+
+For example:
 
 ```toml
 [resources.db.pollydb]
@@ -18,24 +259,100 @@ host = "127.0.0.1"
 port = 15474
 username = "${env.STUDIO_DB_USER}"
 password = "${env.STUDIO_DB_PASSWORD}"
-database = "studio"
-pool_size = 2
+database = "postgres"
+pool_size = 3
 options = {socket = "/tmp/pollydb-studio.sock", pool_name = "studio"}
 ```
 
+Use a state directory owned by the Studio process and excluded from source
+control and deployment bundles. Keep it across restarts. Login delegates
+password validation to the local PollyDB server through `psql`. Studio
+stores opaque 30-minute sessions and checks the database role and active
+account on each application request. The listener remains loopback-only.
+
+Each guest gets one named server-side fork, created only on request from
+`main`. Submitting a merge request records the current commit. Further
+edits to the fork require a new submission. Reviewers must refresh if either
+head changes. For conflicts, choose whether conflicting rows should use
+`main` or the submitted version. Non-conflicting changes are still merged.
+
+The previous 19876 listener and anonymous playground sessions are retired.
+Existing playground content is left in its original database. Choose which
+database should be shared and grant access to it explicitly before deploying.
+Configure the existing `studio` S3 endpoint for file operations on this database.
+
+## Merge request review
+
+Open `/?fork=mine#review` with an existing fork, or select **Submit merge request**
+on your branch. Only committed changes are compared. Enter a short title and
+an optional description after reviewing the tables. The submitted source and
+the current main head must still match the preview.
+
+Open `/admin#review` on main. Select a pending request to review or use
+**Compare branch** for a read-only comparison. Both sides show changes from
+their common ancestor, not a prediction of the merged table. The table counts
+use `POLLY_DIFF`. Details show 40 changes per page. Tables without primary
+keys or with more than 2,000 rows in either snapshot show row keys and
+operations only. Use the + beside a field or row key to start a discussion. Both
+participants can reply, resolve and reopen threads. The activity panel records
+the author, revision, decisions and timestamps. Discussion records are stored
+under STUDIO_STATE_DIR outside database tables.
+
+An author may withdraw a pending request or resubmit after changes are
+requested. A new commit supersedes the prior request. Its discussion and
+original comparison remain available in the history selector. Administrators
+can request changes or reject with notes. To approve, select main or source
+for every conflicting key. Approval records those choices against both heads.
+Merge is a separate action. A moved main head requires fresh approval.
+Rejected and withdrawn requests may be resubmitted from Current branch.
+The server checks request versions and rejects competing updates.
+Run `node examples/studio/reviews.mjs` to test review logic without live writes.
+
+## User management
+
+On `/admin`, open the account menu beside the logo and select **Users**.
+Only the verified `STUDIO_LOCAL_SYSADMIN` account can open this panel.
+Studio lists roles and grants on the business connection. Account creation,
+password resets, grants and revocations use a separate authenticated
+`postgres` connection on the same loopback port through psql 16 or later.
+Use the same `STUDIO_DB_USER` as the Workbench resource, with system
+administrator rights. Database admins and guest sessions cannot call this API.
+
+In secured named mode, pollyd provides the management endpoint only to system
+administrators. Do not mount a business database named `postgres` for this
+deployment. Store a
+libpq password file outside the application bundle with owner-only permissions
+(0600) and a matching entry such as
+`127.0.0.1:15474:postgres:studio_admin:<service password>`. Set
+`STUDIO_MANAGEMENT_PASSFILE` to its absolute path. Keep the password file in
+sync with the Workbench resource when rotating the service password.
+
+Create a login with a 12–1024 byte password. Click **No access** on its row
+to assign Reader, Writer or Database admin on this database. Choose **No access**
+again to revoke its database grant. Readers and writers use the guest entry.
+Writers can also write via direct PostgreSQL connections, subject to branch
+policy. Database admins can access both entries. This panel never grants
+system-wide administration.
+
+The account list includes disabled users. Filter by Enabled or Disabled.
+Disabling blocks new logins across databases and invalidates Studio sessions
+on this instance. Re-enabling restores login with the existing grants.
+
+Password resets apply across databases. Changes to passwords or roles through
+this panel invalidate the affected account's Studio sessions on this instance.
+System administrators and the configured service user are protected. Rotate
+service credentials together with the Workbench connection configuration.
+Run `node examples/studio/users.mjs` for mock tests. Run
+`node examples/studio/users-integration.mjs` with the built CLI and daemon
+to exercise a temporary named database, including the password lifecycle,
+grant changes and management access checks.
+
 ## Local development
 
-Open http://127.0.0.1:19874/ in the browser. The application is scoped to
-the database of the Workbench resource. The browser lists user tables through
-pg_catalog. Sorting and pagination are done on the server. The table browser uses a separate NULL indicator for each field.
-In SQL Console, the vhttpd dbx adapter returns strings, including an empty
-string for SQL NULL. Give duplicate output columns distinct aliases.
-
-The SQL Console runs one SELECT as a derived table with a 200-row display
-limit and a 12-second session timeout. It rejects comments and multiple
-statements. Ctrl+Enter or Cmd+Enter runs the current query. The SQL filter
-is a convenience for local development, not a database permission boundary.
-Keep this listener local and use a restricted database account before sharing.
+Run `GET /api/health` to check the Studio listener. Use `/?view=data` or
+`/admin` for authenticated browser and API requests. The table browser
+reads the selected branch and uses server-side sorting and pagination.
+Historical snapshots remain read-only.
 
 Prepare the locked frontend dependencies from the repository root with Node.js and npm:
 
@@ -53,7 +370,21 @@ node pollydb-studio/.desktop-build-frontend.mjs
 The build calls the native esbuild executable and writes the browser vendor modules.
 The deployed Studio continues to use the vjsx engine declared in its component configuration.
 
-The admin editor uses CodeMirror 6 with the PostgreSQL dialect and
+## SQL Console
+
+Open `/admin?sql` or `/?sql` and sign in. Both consoles run one SELECT on
+the selected live branch. The guest entry is limited to main and the signed-in
+user's fork. The admin entry requires an ADMIN grant. Historical snapshots
+remain read-only and do not expose this console. The server checks the session,
+current grants and branch before executing a query in a read-only transaction.
+Queries use the Studio service connection, so the console restricts sources
+to the current database's user tables and allows only selected SQL functions.
+System catalogs, branch/history functions, AS OF, writes, multiple statements,
+comments and unsupported SQL syntax are rejected. Use unique result aliases.
+The input limit is 16,000 characters. Results show at most 200 rows and the
+dbx transaction timeout is 12 seconds. A SQL NULL appears as an empty string.
+
+The editor uses CodeMirror 6 with the PostgreSQL dialect and
 sql-formatter. Typing or Ctrl+Space shows keywords and catalog entries.
 Tab accepts a suggestion. Shift+Alt+F formats the whole query as one
 undoable edit without running it. The editor keeps custom SQL across table
@@ -101,6 +432,11 @@ before retrying a timed-out write. The SQL Console stays SELECT-only.
 History shows up to 100 first-parent commits. Diff compares the selected
 table by primary key between commits or branch heads using AS OF COMMIT.
 Both versions must fit the current schema and have at most 2,000 rows each.
+In Graph, pick Base and Compare to highlight unique commits (+ on Compare,
+− on Base). Swap reverses the comparison without switching the active branch.
+Table diff opens the current table at the two selected tips. Guests only see
+main and their own fork. Counts are hidden when ancestry is incomplete.
+
 Graph imports up to 48 reachable commits from the current and other branch
 heads into Gitgraph.js. Gitgraph owns branch layout, paths and merge nodes.
 Studio supplies a child-before-parent git2json history, displays all branch
@@ -201,66 +537,15 @@ Run `node examples/studio/index-filter.mjs` only on a disposable preview
 on port 19875 with the original products sample. It creates and drops an
 ordinary index and verifies protected primary keys and filtering.
 
-## Visitor sandbox and documents
+## Guest documents and snapshots
 
-Use a separate pollyd data directory, metadata directory, account and pool.
-Initialize an empty repository with polly, register examples/studio/documents.yml
-on main before loading data, then load sample.sql, documents.sql and nodes.sql in order
-through the playground PG connection. Keep main as the shared seed.
+Guest users can inspect table history and snapshots from main or their own
+fork. Create a fork before editing rows or files. The Markdown and JSON
+editors and the Node Explorer can be used on shared data when the database
+has the relevant tables and indexes.
 
-```toml
-[resources.db.playground]
-kind = "pgsql"
-host = "127.0.0.1"
-port = 15476
-username = "${env.PLAYGROUND_DB_USER}"
-password = "${env.PLAYGROUND_DB_PASSWORD}"
-database = "playground"
-pool_size = 3
-options = {socket = "/tmp/pollydb-playground.sock", pool_name = "playground"}
-```
-
-The component declares both listeners. For upgrades from single-listener
-versions, back up the old installation and install the application afresh.
-Workbench preserves only previously assigned listener addresses on update.
-
-Open http://127.0.0.1:19876/ for the demo landing page. It allocates no branch.
-Choose 跟着做一次 (/studio?guide=1) for the five-step walkthrough or 自由探索
-(/studio) to browse directly. The guide prepares an edit of public.docs row 2.
-The visitor must confirm the commit. History, Diff and the read-only snapshot
-use the actual commit IDs. Exit the guide to keep exploring.
-
-The countdown uses the four-hour deadline. At expiry the server rejects the
-token, the browser clears the draft and guide and returns to the landing page.
-An open workspace also requests removal of the expired branch. Manual 重置
-requires confirmation, removes the branch and starts again from main.
- A four-hour bearer
-token lives in sessionStorage. A duplicated tab can inherit the same session.
-Use 重置 for a fresh branch. Remaining expired refs are removed lazily on session
-creation, up to two at a time. Objects remain in storage. Keep secrets out of
-the sandbox. SQL, branch administration, merge and DDL are disabled there.
-This local setup still needs an authenticated gateway, rate limits and storage
-management before public hosting. Never expose the management listener.
-
-编辑 opens a row form with the table's columns in schema order. Existing
-primary keys are read-only. Text fields can open a CodeMirror 6 Markdown or JSON editor in editing,
-split or preview mode. JSON syntax errors block Apply in that editor. JSON
-formatting and compaction change whitespace without number conversion.
-Click a heading or JSON tree item to see the node SQL for the saved table
-data. The JSON preview is bounded to 400 entries and 10 levels.
-Markdown has a live preview and formatting toolbar. Press Ctrl/Command + B or I
-there to format a selection. Apply the value to the field, then use the
-stage or commit buttons to save. 阅读 opens a safe preview of headings, paragraphs,
-lists, quotes, emphasis and code. HTML and links stay plain text. Apply the
-source back to the form before staging or committing. Full-text search uses
-POLLY_FTS on the visitor docs.body index and returns up to 50 rows. Other
-tables, all-field mode and snapshots use a case-insensitive AND scan across
-text columns. History → 快照 pins table reads, filters, search and exports to
-one commit using the current catalog. Schema changes are not reconstructed.
-返回最新 reloads the live branch.
-
-Run node examples/studio/visitor.mjs to test isolation and snapshots.
-It creates three visitor branches, writes to the first one and resets all three.
+The old anonymous visitor fixtures in `examples/studio` apply to the retired
+playground setup.
 
 ## Node Explorer
 
@@ -561,3 +846,9 @@ See [Blob Store configuration](../docs/pollytree_s3_api.md).
 
 Run `CHROME=/path/to/chromium PORT=19874 node examples/studio/storage.cjs`
 to check navigation and live translation on a seeded local preview.
+
+## Pull request API and CLI
+
+See [Studio pull requests](../docs/pull-requests.md) to configure pollyd and use
+the CLI for row discussions, reviews, conflict decisions and merges with this
+Studio review journal. The same guide covers optional signed webhook delivery.

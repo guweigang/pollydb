@@ -13,7 +13,7 @@ export function metadata(rows) {
   return rows.map(row=>Object.fromEntries(Object.entries(row).map(([k,v])=>[k.toUpperCase(),v])));
 }
 
-export async function inBranch(db, branch, callback) {
+export async function inBranch(db, branch, callback, {readOnly=false}={}) {
   const target = branchName(branch);
   // Keep the same dbx session throughout. SWITCH must run outside a SQL
   // transaction, so replace the driver's initial empty transaction.
@@ -26,6 +26,7 @@ export async function inBranch(db, branch, callback) {
     await query("ROLLBACK");
     await query("SWITCH BRANCH "+target);
     await query("BEGIN");
+    if(readOnly)await query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     const branches = metadata((await query("SELECT * FROM POLLY_BRANCHES()")).rows);
     const current = branches.find(b=>b.BRANCH_NAME===branch && ["t","true","1"].includes(b.IS_CURRENT));
     if (!current) throw Error("当前分支不匹配，请刷新");
@@ -161,12 +162,22 @@ export async function merge(query,target,body) {
   if(plan.SOURCE_COMMIT===plan.BASE_COMMIT || plan.SOURCE_COMMIT===plan.TARGET_COMMIT)
     throw Error("来源分支已包含在目标版本中");
   let resolution="";
-  if(Number(plan.CONFLICT_COUNT)){
+  const params=[body.sourceHead,body.head];
+  if(body.choices&&Number(plan.CONFLICT_COUNT)){
+    if(plan.conflicts.length!==Number(plan.CONFLICT_COUNT)||plan.conflicts.length!==Object.keys(body.choices).length)
+      throw Error("请逐行解决全部冲突");
+    params.push(plan.conflicts.map(({ROW_KEY_HEX:key})=>{
+      const side=body.choices[key];
+      if(!/^[a-f0-9]+$/.test(key)||!["SOURCE","TARGET"].includes(side))throw Error("请逐行解决全部冲突");
+      return key+":"+side;
+    }).join(","));
+    resolution=" ON CONFLICT USE PER_KEY $3";
+  }else if(Number(plan.CONFLICT_COUNT)){
     if(!["SOURCE","TARGET"].includes(body.resolution))throw Error("请先选择冲突解决方式");
     resolution=" ON CONFLICT USE "+body.resolution;
   }
   await query("MERGE BRANCH "+branchName(body.source)+" INTO "+branchName(target)+
-    " EXPECT SOURCE $1 TARGET $2"+resolution,[body.sourceHead,body.head]);
+    " EXPECT SOURCE $1 TARGET $2"+resolution,params);
 }
 
 async function details(query,ids) {

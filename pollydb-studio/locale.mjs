@@ -56,36 +56,24 @@ function createLocale(messages,api){
     const key=title.textContent;
     bind(title.firstChild,tr=>tr(key));
   }
-  const main=document.getElementById("language");
-  for(const dialog of document.querySelectorAll("dialog")){
-    const heading=dialog.querySelector("h2");
-    if(!heading)continue;
-    const toggle=main.cloneNode(false);
-    toggle.removeAttribute("id");
-    heading.after(toggle);
-  }
-  const toggles=document.querySelectorAll(".language");
-  function updateButtons(){
+  const button=document.getElementById("language");
+  function updateButton(){
     const en=root.lang==="en";
-    for(const button of toggles){
-      button.lang=en?"zh-CN":"en";
-      button.textContent=en?"中文":"English";
-      button.title=en?"Switch to Chinese":"切换到英文";
-    }
+    button.lang=en?"zh-CN":"en";
+    button.textContent=en?"中文":"English";
+    button.title=en?"Switch to Chinese":"切换到英文";
   }
-  updateButtons();
-  for(const button of toggles){
-    // Avoid blurring a live editor (including Tabulator's commit-on-blur cells).
-    button.onmousedown=event=>event.preventDefault();
-    button.onclick=()=>{
-      root.lang=root.lang==="en"?"zh-CN":"en";
-      document.cookie="pollydb_locale="+root.lang+"; Max-Age=31536000; Path=/; SameSite=Lax";
-      walk(node=>bindings.get(node)?.forEach(update=>update()));
-      bindings.get(title?.firstChild)?.forEach(update=>update());
-      updateButtons();
-      window.dispatchEvent(new Event("studio-language-change"));
-    };
-  }
+  updateButton();
+  // Avoid blurring a live editor (including Tabulator's commit-on-blur cells).
+  button.onmousedown=event=>event.preventDefault();
+  button.onclick=()=>{
+    root.lang=root.lang==="en"?"zh-CN":"en";
+    document.cookie="pollydb_locale="+root.lang+"; Max-Age=31536000; Path=/; SameSite=Lax";
+    walk(node=>bindings.get(node)?.forEach(update=>update()));
+    bindings.get(title?.firstChild)?.forEach(update=>update());
+    updateButton();
+    window.dispatchEvent(new Event("studio-language-change"));
+  };
   return {t,set,option,api:value=>root.lang==="en"&&Object.hasOwn(api,value)?api[value]:value};
 }
 
@@ -101,6 +89,19 @@ export function english(template){
 }
 
 const messages={
+  "在新标签页打开":"Open in a new tab",
+  "在当前标签页打开":"Open in this tab",
+  "收藏 SQL":"Save SQL",
+  "SQL 历史与收藏":"History & favorites",
+  "收藏":"Favorites",
+  "最近查询":"Recent queries",
+  "清空查询历史":"Clear history",
+  "其他工作区":"Other workspaces",
+  "有传输正在运行，已在新标签页打开":"Opened in a new tab to keep transfers running",
+  "实例管理":"Instance administration",
+  "切换数据库":"Switch database",
+  "新建数据库":"Create database",
+  "输入新数据库名称":"Enter a new database name",
   "数据库浏览器": "Database browser",
   "访客体验 ↗": "Try demo ↗",
   "体验首页": "Demo home",
@@ -133,6 +134,14 @@ const messages={
   "节点查询": "Node query",
   "历史记录": "History",
   "差异": "Diff",
+  "基准分支": "Base",
+  "对比分支": "Compare",
+  "交换分支": "Swap branches",
+  "当前表差异": "Table diff",
+  "历史不完整，无法统计": "Incomplete history · counts unavailable",
+  "版本相同": "Identical",
+  "领先": "Ahead",
+  "落后": "Behind",
   "分支图谱": "Graph",
   "合并": "Merge",
   "字段": "Column",
@@ -157,7 +166,7 @@ const messages={
   "旧版本": "Old version",
   "新版本": "New version",
   "对比": "Compare",
-  "SELECT · 最多 200 行": "SELECT · Up to 200 rows",
+  "只读 SELECT · 最多 200 行": "Read-only SELECT · Up to 200 rows",
   "下方为上次查询结果": "Showing previous results",
   "示例 SQL": "Example SQL",
   "显示补全建议 · Ctrl + Space": "Show completions · Ctrl + Space",
@@ -392,6 +401,117 @@ const messages={
   " / 共 ": " / Total ",
   "连接数据库…": "Connecting to database…",
   "本地已连接": "Connected",
+  "用户管理": "Users",
+  "用户名": "Username",
+  "退出": "Sign out",
+  "创建用户": "Create user",
+  "重置密码": "Reset password",
+  "分配权限": "Assign access",
+  "新密码": "New password",
+  "确认密码": "Confirm password",
+  "12 至 1024 字节": "12 to 1024 bytes",
+  "数据库权限": "Database access",
+  "读写用户": "Writer",
+  "无权限": "No access",
+  "保存": "Save",
+  "已保存": "Saved",
+  "两次密码不一致": "Passwords do not match",
+  "创建后请单独分配数据库权限。": "Assign database access separately after creating the account.",
+  "密码对所有数据库生效，原工作台会话将失效。": "This changes the password for all databases and signs the user out of Studio.",
+  "仅修改当前库的权限。读写用户可通过数据库连接直接写入。": "Applies to this database only. Writers can write through direct database connections.",
+  "已创建，请点击无权限分配角色。": "Created. Click No access to assign a role.",
+  "← 返回工作台": "\u2190 Back to workspace",
+  "合并申请": "Merge requests",
+  "选择申请或比较分支": "Select request or compare branches",
+  "申请分支": "Source branch",
+  "主分支": "Main branch",
+  "冲突": "Conflicts",
+  "合并申请标题": "Merge request title",
+  "概括本次修改": "Summarize your changes",
+  "申请说明": "Description",
+  "说明修改原因、影响范围和需要留意的地方": "Explain why, what is affected and what to check",
+  "请选择冲突处理方式": "Choose a conflict policy",
+  "冲突保留 main": "Keep main for all conflicts",
+  "冲突采用申请分支": "Use source for all conflicts",
+  "该表无法比较，请检查结构或版本": "Cannot compare this table. Check the schema and revisions.",
+  "此表没有变化": "No changes in this table",
+  "正在读取差异…": "Loading changes\u2026",
+  "行键": "Row key",
+  "大表或无主键表仅列出行键和操作": "Showing row keys and operations only for large tables or tables without a primary key.",
+  "操作 / 主键": "Operation / key",
+  "分支已变化，请重新预览": "Branch changed. Refresh the preview.",
+  "张变更表": "changed tables",
+  "行变更": "changed rows",
+  "张表未能比较": "unavailable tables",
+  "没有可比较的数据表": "No tables to compare",
+  "提交合并申请": "Submit merge request",
+  "确认合并到 main": "Merge into main",
+  "分支没有可提交的变更": "No changes to submit",
+  "已提交，等待管理员审核": "Submitted for review",
+  "请先提交暂存区中的修改": "Commit your staged changes first",
+  "仅比较分支，未提交合并申请": "Comparison only. No merge request selected.",
+  "存在冲突，合并时需统一选择处理方式": "Conflicts found. One resolution applies to all conflicts.",
+  "比较分支": "Compare branch",
+  "暂无待审核申请": "No pending requests",
+  "已合并到 main": "Merged into main",
+  "讨论与记录": "Discussion & activity",
+  "评论内容": "Comment",
+  "编写评论…": "Write a comment\u2026",
+  "发送评论": "Post comment",
+  "审核意见或补充说明": "Review notes or additional context",
+  "待审核": "Pending review",
+  "要求修改": "Request changes",
+  "已批准": "Approved",
+  "已拒绝": "Rejected",
+  "已撤回": "Withdrawn",
+  "已合并": "Merged",
+  "分支已更新": "Superseded",
+  "重新提交": "Resubmit",
+  "行评论": "Row comment",
+  "回复": "Reply",
+  "标记已解决": "Resolve",
+  "重新打开": "Reopen",
+  "撤回申请": "Withdraw",
+  "批准申请": "Approve",
+  "拒绝申请": "Reject",
+  "合并到 main": "Merge into main",
+  "待解决冲突": "Unresolved conflicts",
+  "已解决": "Resolved",
+  "未解决": "Open",
+  "请填写审核意见": "Enter a review note",
+  "添加行评论": "Add a row comment",
+  "请选择": "Choose a side",
+  "保留主分支": "Keep main",
+  "采用申请分支": "Use source",
+  "冲突处理": "Resolution",
+  "请根据审核意见修改后重新提交": "Changes requested. Review the feedback before resubmitting.",
+  "来源分支已有新提交，此处保留原版本": "The source changed. You are viewing an earlier revision.",
+  "请在冲突页逐行选择保留的版本": "Choose a side for each conflict under Conflicts.",
+  "存在冲突，管理员将逐行审核": "Conflicts require individual review.",
+  "当前分支": "Current branch",
+  "已要求修改": "Changes requested",
+  "管理员将逐行处理冲突": "An administrator will resolve each conflict.",
+  "已提交新版本": "New revision submitted",
+  "探索": "Explore",
+  "个人工作台": "Dashboard",
+  "创建 Fork": "Create fork",
+  "打开我的 Fork": "Open my fork",
+  "公开与注册": "Publishing & signup",
+  "账号状态": "Account status",
+  "全部状态": "All statuses",
+  "已启用": "Enabled",
+  "已禁用": "Disabled",
+  "启用": "Enable",
+  "禁用": "Disable",
+  "没有符合条件的账号": "No matching accounts",
+  "禁用后将禁止登录所有数据库，当前工作台会话将失效。数据库权限保留。": "This blocks login to all databases and ends current Studio sessions. Database grants are retained.",
+  "启用后可使用原有权限重新登录。": "This restores login with the existing database grants.",
+  "系统管理员": "System admin",
+  "数据库管理员": "Database admin",
+  "只读用户": "Reader",
+  "当前分支不可写": "You cannot edit this branch",
+  "main · 只读": "main · Read only",
+  "我的分支": "My branch",
   "访客 · 独立分支": "Visitor · Private branch",
   "连接失败": "Connection failed",
   "执行中…": "Running…",
@@ -731,6 +851,31 @@ const messages={
 
 // Translate only API status labels and errors, never query results or user content.
 export const apiLabels={
+  "申请正在更新，请稍后重试": "Another update is in progress. Try again.",
+  "申请或分支已变化，请刷新": "The request or branch changed. Refresh to continue.",
+  "申请已更新，请刷新": "Request changed. Refresh to continue.",
+  "请填写审核意见": "Enter a review note",
+  "请先批准当前版本": "Approve the current revision first",
+  "请先重新提交申请": "Resubmit this request first",
+  "请逐行解决全部冲突": "Choose a side for every conflict",
+  "评论最多 2000 字": "Comments are limited to 2,000 characters",
+  "请检查行和评论": "Check the row and comment",
+  "变更行已失效": "Row changed. Refresh to continue.",
+  "找不到评论": "Comment not found",
+  "请填写评论": "Enter a comment",
+  "找不到合并申请": "Merge request not found",
+
+  "分支没有可提交的变更": "No changes to submit",
+
+  "用户名仅支持字母、数字、下划线和短横线": "Use letters, numbers, underscores or hyphens for the username.",
+  "用户名已存在": "Username already exists",
+  "此账号受保护或不存在": "Account is protected or unavailable",
+  "密码长度须为 12 至 1024 字节": "Password must contain 12 to 1024 bytes",
+  "无效的数据库角色": "Invalid database role",
+  "权限已变更，请刷新后重试": "Permissions changed. Refresh and try again.",
+  "无效的用户操作": "Invalid user operation",
+  "用户操作失败，请刷新核对账号和权限": "Operation failed. Refresh and verify the account and permissions.",
+
   "仅支持本地同源请求": "Only local same-origin requests are supported",
   "文件控制请求限 128 KiB": "File control request limit: 128 KiB",
   "单次提交过大，请分批提交": "Commit too large. Split it into batches.",
@@ -760,6 +905,8 @@ export const apiLabels={
   "查询参数不完整": "Incomplete query parameters",
   "分页或排序参数无效": "Invalid page or sort parameters",
   "缺少筛选条件": "Missing filters",
+  "仅允许查询当前分支的用户表，请使用单条只读 SELECT 和受支持的函数。": "Use a single read-only SELECT on user tables in this branch with supported functions.",
+  "查询失败，请检查 SQL 语法、表名和字段名。": "Query failed. Check the syntax, table and column names.",
   "请输入 16000 字符以内的 SQL": "SQL limit: 16000 characters",
   "仅支持一条 SELECT 查询，请移除注释、写操作和多余分号。": "Use one SELECT statement. Remove comments, writes and extra semicolons.",
   "体验分支已重置": "Demo branch reset",

@@ -20,3 +20,20 @@ export function graphHistory(nodes,branches,head){
   }
   return history;
 }
+
+// The graph is bounded. Never infer divergence from a missing parent.
+export function compareGraph(history,base,head){
+  const sides=new Map([[base,1]]);
+  sides.set(head,(sides.get(head)||0)|2);
+  const ahead=new Set(),behind=new Set();
+  for(const {node} of history){
+    const id=node.COMMIT_CID,side=sides.get(id);
+    if(!side)continue;
+    sides.delete(id);
+    if(side===1)behind.add(id);
+    if(side===2)ahead.add(id);
+    for(const parent of node.parents)sides.set(parent,(sides.get(parent)||0)|side);
+  }
+  if(sides.size&&base!==head)return null;
+  return {ahead,behind};
+}

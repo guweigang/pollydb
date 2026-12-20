@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {graphHistory} from "../../pollydb-studio/graph.mjs";
+import {graphHistory,compareGraph} from "../../pollydb-studio/graph.mjs";
 import {graphJS} from "../../pollydb-studio/graph-vendor.mjs";
 import {runInNewContext} from "node:vm";
 
@@ -25,3 +25,11 @@ assert.deepEqual(ordered.at(-1).commit.parents,["outside"]);
 assert.throws(()=>graphHistory([node("x","y"),node("y","x")],[],"x"),/异常/);
 assert.deepEqual(graphHistory([],[],null),[]);
 console.log("Gitgraph bundle, refs, merges, ordering and truncated history passed");
+
+assert.equal(compareGraph(ordered,"e","f"),null);
+const full=graphHistory([...nodes,node("outside")],branches,"e");
+const delta=compareGraph(full,"e","f");
+assert.deepEqual([...delta.ahead],["f"]);
+assert.deepEqual([...delta.behind].sort(),["c","d","e"]);
+assert.equal(compareGraph(full,"e","e").ahead.size,0);
+assert.equal(compareGraph(full,"b","e").ahead.size,3);

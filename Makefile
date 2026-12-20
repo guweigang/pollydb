@@ -10,6 +10,11 @@ clean-demos:
 	rm -f build/demos/agentview build/demos/agentview.exe build/demos/ai_pr_demo build/demos/ai_pr_demo.exe
 	rm -f build/.runner-agentview build/.runner-agentview.exe build/.runner-ai_pr_demo build/.runner-ai_pr_demo.exe
 
+.PHONY: studio-pg
+studio-pg:
+	mkdir -p build
+	"$(V)" -o build/studio-pg cmd/studio_pg
+
 pollyapp-macos:
 	bash scripts/package_macos_app.sh
 

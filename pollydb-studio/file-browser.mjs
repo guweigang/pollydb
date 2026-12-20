@@ -14,6 +14,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
   }
   function writable(){
     if(context().snapshot)throw Error(ui.t("快照只读"));
+    if(!context().writable)throw Error(ui.t("当前分支不可写"));
     if(context().pending)throw Error(ui.t("请先提交或清空暂存区，文件操作会产生独立提交。"));
   }
   async function change(op,key,params){
@@ -113,7 +114,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
     if(job!==ticket)return;
     $("fileStatus").textContent="";
     tools.append(el("small",cid.slice(0,10)+" · "+size(file.size)),button(tr=>tr("下载"),()=>saveFile(file,cid)));
-    if(!context().snapshot&&cid!==context().head){
+    if(context().writable&&!context().snapshot&&cid!==context().head){
       tools.append(button(tr=>tr("恢复此版本"),attempt(async()=>{
         writable();
         let etag="";
@@ -125,7 +126,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
     }
     if(!current){
       content.append(preview(file));
-      if(!context().snapshot&&cid===context().head&&/\.(md|markdown|json)$/i.test(key)){
+      if(context().writable&&!context().snapshot&&cid===context().head&&/\.(md|markdown|json)$/i.test(key)){
         const value=text(file);
         if(value!==null)tools.append(button(tr=>tr("编辑文件"),attempt(()=>{
           writable();
@@ -215,7 +216,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
   function checkpoint(blob=false){
     const {session,branch}=context();
     const storage=session?sessionStorage:localStorage;
-    const key=(blob?"studio-blob-uploads:":"studio-uploads:")+JSON.stringify([$("database").textContent,branch,session]);
+    const key=(blob?"studio-blob-uploads:":"studio-uploads:")+JSON.stringify([$("database").textContent,branch,session,...(document.documentElement.dataset.owner?[document.documentElement.dataset.owner,document.documentElement.dataset.oid]:[])]);
     const read=()=>JSON.parse(storage.getItem(key)||"[]");
     return {read,save(task,remove=false){
       const tasks=read().filter(t=>t.id!==task.id);
@@ -234,7 +235,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
   function tasks(){
     center.render();
     const box=$("uploadTasks");
-    box.replaceChildren();box.hidden=!!context().snapshot;
+    box.replaceChildren();box.hidden=!context().writable||!!context().snapshot;
     if(box.hidden)return;
     for(const t of checkpoint().read()){
       const row=el("div","");row.className="row uploadTask";
@@ -274,6 +275,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
     const check=()=>{
       if(!blob)return writable();
       if(context().snapshot)throw Error(ui.t("快照只读"));
+      if(!context().writable)throw Error(ui.t("当前分支不可写"));
     };
     check();
     const transfer=(op,key,args,...rest)=>api(op,key,blob?{...args,blob:true}:args,...rest);
@@ -452,7 +454,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
   function component(src,global,label){
     let pending;
     return ()=>pending??=new Promise((resolve,reject)=>{
-      const script=el("script","");script.src="/assets/studio-"+src+".js";
+      const script=el("script","");script.src=(location.pathname==="/"?"":"/admin")+"/assets/studio-"+src+".js";
       script.onload=()=>{if(window[global])resolve();else script.onerror()};
       script.onerror=()=>{pending=null;script.remove();reject(Error(label+ui.t("加载失败，请刷新重试")))};
       document.head.append(script);
@@ -464,7 +466,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
     const ticket=++generation;
     const {snapshot}=context();
     $("fileTools").hidden=false;$("fileList").hidden=true;
-    $("uploadFile").hidden=!!snapshot;
+    $("uploadFile").hidden=!context().writable||!!snapshot;
     $("filePrev").hidden=$("fileNext").hidden=true;
     $("fileVersion").disabled=true;
     $("fileCount").textContent="";
@@ -485,7 +487,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
           button(tr=>tr("预览"),attempt(()=>inspect(file.key,r.cid,"",file))),
           button(tr=>tr("历史"),attempt(()=>history(file.key))),
           button(tr=>tr("下载"),attempt(()=>saveFile(file,r.cid))));
-        if(!snapshot){
+        if(context().writable&&!snapshot){
           const del=button(tr=>tr("删除"),attempt(async()=>{
             writable();
             if(confirm(ui.t("删除 ")+file.key+ui.t(" 并创建提交？旧版本仍保留。")))await change("delete",file.key,{etag:file.etag});
@@ -527,5 +529,5 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
         }};
     }));
   }
-  return {jobs,blobTask,discardBlob,blobUpload:blob=>upload(null,blobTask(blob.key),blob),open,clear(){generation++;unmount?.();unmount=null;$("uploadTasks").hidden=true;$("fileList").hidden=$("fileTools").hidden=true},reset(){folder="";cursor="";trail=[]}};
+  return {busy:()=>active.size>0,jobs,blobTask,discardBlob,blobUpload:blob=>upload(null,blobTask(blob.key),blob),open,clear(){generation++;unmount?.();unmount=null;$("uploadTasks").hidden=true;$("fileList").hidden=$("fileTools").hidden=true},reset(){folder="";cursor="";trail=[]}};
 }

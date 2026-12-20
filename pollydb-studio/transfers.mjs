@@ -57,7 +57,27 @@ export function downloadWorker(){
 
 export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}){
   const box=$("transfers"),list=$("transferList"),running=new Map();
-  const tasks=JSON.parse(sessionStorage.getItem("studio-downloads")||"[]");
+  const database=document.documentElement.dataset.database;
+  const {owner:actor,oid}=document.documentElement.dataset;
+  const downloadKey=actor?"studio-downloads:"+JSON.stringify([actor,oid,database]):"studio-downloads";
+  const peers=new Map(),tabID=crypto.randomUUID();
+  const channel=actor&&typeof BroadcastChannel!=="undefined"?new BroadcastChannel("polly-transfers:"+actor):null;
+  function announce(){
+    if(!channel||!$("database").textContent||$("database").textContent!==database)return;
+    const jobs=uploads().jobs().map(j=>({name:j.name,pos:j.pos,total:j.total,status:j.status,upload:true}));
+    for(const t of visible())jobs.push({name:t.name,pos:t.pos,total:t.total,status:running.get(t.id)?.status||(t.done?"已完成":"已暂停")});
+    channel.postMessage({tabID,database,branch:scope().branchLabel||scope().branch,jobs});
+  }
+  if(channel){
+    channel.onmessage=({data})=>{
+      if(data.ask){announce();return}
+      if(data.jobs?.length)peers.set(data.tabID,{...data,at:Date.now()});else peers.delete(data.tabID);
+      if(box.open)render();
+    };
+    setInterval(()=>{announce();for(const [id,t] of peers)if(Date.now()-t.at>15000)peers.delete(id)},3000);
+    addEventListener("pagehide",()=>channel.postMessage({tabID,jobs:[]}));
+  }
+  const tasks=JSON.parse(sessionStorage.getItem(downloadKey)||"[]");
   const receipts=[];
   function completed(name,detail,total,status){
     const {branch,session}=scope();
@@ -67,7 +87,7 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
   }
   const size=n=>n>=2**30?(n/2**30).toFixed(2)+" GiB":n>=2**20?(n/2**20).toFixed(1)+" MiB":n>=1024?(n/1024).toFixed(1)+" KiB":n+" B";
   const visible=()=>tasks.filter(t=>t.owner===scope().session&&t.branch===scope().branch);
-  const save=()=>sessionStorage.setItem("studio-downloads",JSON.stringify(tasks));
+  const save=()=>sessionStorage.setItem(downloadKey,JSON.stringify(tasks));
   const validID=id=>/^[a-f0-9-]{36}$/.test(id);
   // Session storage disappears on tab close, OPFS does not. Sweep old
   // temporary files owned by Studio, leaving this tab's checkpoints alone.
@@ -136,7 +156,7 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
         anchor(t,link.get);t.native=true;return finish();
       }
       save();
-      const worker=state.worker=new Worker("/assets/transfer-worker.js");
+      const worker=state.worker=new Worker((location.pathname==="/"?"":"/admin")+"/assets/transfer-worker.js");
       let time=performance.now(),base;
       worker.onerror=e=>finish(e.message||"浏览器无法启动下载任务");
       worker.onmessage=async({data})=>{
@@ -160,6 +180,7 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
   }
   function show(){
     $("transferError").textContent="";
+    channel?.postMessage({ask:true});
     if(!box.open)box.showModal();
     render();
   }
@@ -183,7 +204,7 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
     const total=up.length+down.filter(t=>!t.done&&!t.native).length;
     ui.set($("transferBtn"),tr=>tr("传输中心")+(total?" · "+total:""));
     if(!box.open)return;
-    ui.set($("transferScope"),tr=>scope().branch+tr(" · 上传 ")+up.length+tr(" / 下载 ")+down.length);
+    ui.set($("transferScope"),tr=>(database?database+" / ":"")+(scope().branchLabel||scope().branch)+tr(" · 上传 ")+up.length+tr(" / 下载 ")+down.length);
     list.replaceChildren();
     for(const t of down){
       const s=running.get(t.id),controls=[];
@@ -217,6 +238,9 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
     for(const t of receipts.filter(t=>t.branch===scope().branch&&t.session===scope().session)){
       row("↑ 上传",t.name,t.detail,t.total,t.total,t.status,[action(tr=>tr("移除记录"),()=>receipts.splice(receipts.indexOf(t),1))],true);
     }
+    if(peers.size)list.append(el("b",tr=>tr("其他工作区")));
+    for(const peer of peers.values())for(const task of peer.jobs)
+      row(task.upload?"↑ 上传":"↓ 下载",task.name,peer.database+" / "+peer.branch,task.pos,task.total,task.status,[],task.pos===task.total);
     if(!list.children.length)list.append(el("p",tr=>tr("暂无传输任务。可从文件库或 BLOB 字段上传、下载。")));
   }
   $("transferBtn").onclick=show;
@@ -233,7 +257,7 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
       running.get(t.id)?.worker?.terminate();running.delete(t.id);
       removeFile(t).catch(()=>{});
     }
-    sessionStorage.removeItem("studio-downloads");
+    sessionStorage.removeItem(downloadKey);
   }
   async function media(element,source,cid,total,alive,initial){
     const task={owner:scope().session,branch:scope().branch,source,cid,total};
@@ -251,5 +275,5 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
     element.onerror=()=>{if(alive()&&link&&Date.now()>=link.until)refresh()};
     if(link)element.src=link.get;else await refresh();
   }
-  return {download,show,render,reset,media,completed,preview:async(source,cid,total)=>head({owner:scope().session,branch:scope().branch,source,cid,total})};
+  return {busy:()=>running.size>0||uploads().busy(),download,show,render,reset,media,completed,preview:async(source,cid,total)=>head({owner:scope().session,branch:scope().branch,source,cid,total})};
 }

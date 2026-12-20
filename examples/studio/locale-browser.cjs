@@ -18,8 +18,16 @@ const click=id=>js('document.getElementById("'+id+'").click()');
 const assert=require("node:assert/strict");
 await wait('document.querySelector(".tabulator-row")');
 const toggle=async (scope,lang)=>{
-  const [x,y]=await js(`(()=>{const r=document.querySelector("${scope} .language").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()`);
-  for(const type of ["mousePressed","mouseReleased"])await send("Input.dispatchMouseEvent",{type,x,y,button:"left",clickCount:1});
+  assert.equal(await js('document.querySelectorAll(".language").length'),1);
+  assert.ok(await js('!!document.querySelector("header > #language")'));
+  if(scope==="header"){
+    const [x,y]=await js(`(()=>{const r=document.querySelector("${scope} .language").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()`);
+    for(const type of ["mousePressed","mouseReleased"])await send("Input.dispatchMouseEvent",{type,x,y,button:"left",clickCount:1});
+  }else{
+    // A modal makes the header inert. Exercise live localization programmatically.
+    assert.equal(await js('document.querySelector("dialog .language")'),null);
+    await click("language");
+  }
   await sleep(130);
   assert.equal(await js('document.documentElement.lang'),lang);
   assert.equal(await js('window.pageIdentity===document'),true);
