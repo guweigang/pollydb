@@ -13,6 +13,8 @@ struct RepositoryEndpoint {
 }
 
 struct RepositoryHttpHandler {
+	studio         StudioBridge
+	managed_dir    string
 	request_gate   ?&sync.RwMutex
 	root_dir       string
 	default_branch string
@@ -91,7 +93,10 @@ fn (handler RepositoryHttpHandler) repository_endpoint(name string) !(Repository
 			default_branch: detect_default_branch(entry.location)
 		}, true
 	}
-	endpoint := handler.repositories[name] or { return RepositoryEndpoint{}, false }
+	endpoint := handler.repositories[name] or {
+		entry := studio_database(handler.security or { return RepositoryEndpoint{}, false }, handler.managed_dir, name) or { return RepositoryEndpoint{}, false }
+		return RepositoryEndpoint{root_dir:entry.location, default_branch:detect_default_branch(entry.location)}, true
+	}
 	return endpoint, true
 }
 
@@ -113,5 +118,6 @@ fn start_http(handler RepositoryHttpHandler, addr string) ! {
 		listener: listener
 		handler:  handler
 	}
+	start_studio_hook(handler)!
 	spawn server.listen_and_serve()
 }

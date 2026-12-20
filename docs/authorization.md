@@ -33,7 +33,10 @@ SELECT * FROM POLLY_AUDIT_LOG('projects', 50);
 ```
 
 Each database grants one role per user. Granting a role replaces the existing role.
-Users can change their own password, issue and revoke their own HTTP tokens, and
+Users with a live database grant can issue and revoke their own HTTP tokens
+through that database connection without access to the postgres management
+database. See [Studio pull requests](pull-requests.md) for CLI examples.
+Users can change their own password and
 list their own memberships and token metadata. The token value is returned once.
 `NOLOGIN` also disables the account's HTTP tokens. A database administrator can
 manage memberships of existing users in that database and read its audit log.

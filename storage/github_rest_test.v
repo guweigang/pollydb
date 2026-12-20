@@ -31,6 +31,16 @@ fn test_github_ref_creation_and_fast_forward() ! {
 		data:   json2.encode(GitHubCreateReference{ ref: 'refs/heads/topic', sha: one.snapshot.commit.cid })
 	})
 	assert create.status_code == 201
+	for pair, expected in {'topic...main':'ahead', 'main...topic':'behind', 'main...main':'identical'} {
+		response := handle_github_repository_request(root, 'main', http.Request{ url: base + '/compare/' + pair })
+		assert response.status_code == 200
+		comparison := json2.decode[GitHubComparison](response.body)!
+		assert comparison.status == expected
+		if expected == 'ahead' {
+			assert comparison.commits[0].sha == two.snapshot.commit.cid
+			assert comparison.merge_base_commit.sha == one.snapshot.commit.cid
+		}
+	}
 	for cid in [two.snapshot.commit.cid, one.snapshot.commit.cid] {
 		update := handle_github_repository_request(root, 'main', http.Request{
 			method: .patch

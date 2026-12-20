@@ -46,13 +46,6 @@ uri = "s3://polly-test/production"
 region = "ap-southeast-1"
 databases = ["orders"]
 cache_dir = "cache"
-[[databases]]
-name = "orders"
-engine = "pollytree"
-[[databases]]
-name = "archive"
-engine = "file"
-path = "data/archive.pollydb"
 ')!
 	config := parse_daemon_options(['--config', path])!
 	assert config.pg_port == 15432
@@ -61,8 +54,7 @@ path = "data/archive.pollydb"
 	assert config.s3.selects('orders')
 	assert !config.s3.selects('archive')
 	assert config.s3.cache_dir == os.join_path(dir, 'cache')
-	assert config.databases[0].location == ''
-	assert config.databases[1].location == os.join_path(dir, 'data', 'archive.pollydb')
+	assert config.discover_from_meta && config.databases.len == 0
 
 	override := parse_daemon_options(['--pg-port', '0', '--s3-databases', '*', '--config', path,
 		'--db', 'scratch=memory', '--s3-cache-dir', './local-cache'])!
@@ -207,4 +199,17 @@ fn test_create_database_registers_live_memory_and_durable_storage() ! {
 	assert blocked
 	admin.query('ROLLBACK')!
 	assert 'blocked' !in catalog.database_names()!
+}
+
+fn test_toml_mounts_are_rejected_even_with_cli_overrides() ! {
+	path := os.join_path(os.temp_dir(), 'pollyd-mounts-${rand.uuid_v4()}.toml')
+	defer { os.rm(path) or {} }
+	os.write_file(path, '[[databases]]\nname="old"\nengine="memory"\n')!
+	for args in [['--config',path], ['--config',path,'--db','new=memory']] {
+		parse_daemon_options(args) or {
+			assert err.msg().contains('pollyd attach')
+			continue
+		}
+		assert false, 'unexpected TOML mount'
+	}
 }

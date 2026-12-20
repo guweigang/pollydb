@@ -7,13 +7,9 @@ import time
 fn (api S3ApiHandler) sweep_multipart_uploads() {
 	for {
 		time.sleep(api.config.multipart_gc_interval_seconds * time.second)
-		entries := if api.discover {
-			api.registry.connectable_databases() or {
-				eprintln('pollyd S3 multipart sweep: database registry unavailable')
-				continue
-			}
-		} else {
-			api.entries
+		entries := api.bucket_entries() or {
+			eprintln('pollyd S3 multipart sweep: database registry unavailable')
+			continue
 		}
 		for name, entry in entries {
 			if api.exposes(name, entry) {

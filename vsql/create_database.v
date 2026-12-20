@@ -4,7 +4,14 @@ import time
 
 pub type CreateDatabaseHandler = fn (string, string) !
 
+pub type MountDatabaseHandler = fn (string, string) !
+
+pub fn (mut conn Connection) set_mount_database_handler(handler MountDatabaseHandler) {
+	conn.mount_database_handler = handler
+}
+
 struct CreateDatabaseStatement {
+	action string
 	name   string
 	engine string
 }
@@ -62,6 +69,12 @@ fn parse_create_database(tokens []Token) !CreateDatabaseStatement {
 fn (stmt CreateDatabaseStatement) execute(mut conn Connection, elapsed_parse time.Duration) !Result {
 	if conn.pg_transaction_status() != `I` {
 		return error_with_code('CREATE DATABASE cannot run inside a transaction', sqlstate_to_int('25001'))
+	}
+	if stmt.action != '' {
+		mount := conn.mount_database_handler or { return error_with_code('requires a management connection', sqlstate_to_int('0A000')) }
+		timer := start_timer()
+		mount(stmt.action, stmt.name)!
+		return new_result_msg(stmt.action.to_upper() + ' DATABASE', elapsed_parse, timer.elapsed())
 	}
 	handler := conn.create_database_handler or {
 		return error_with_code('CREATE DATABASE is unavailable on this connection', sqlstate_to_int('0A000'))

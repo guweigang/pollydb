@@ -8,10 +8,10 @@ import toml
 
 struct DaemonConfig {
 mut:
+	studio StudioBridge
 	pg_port     int = 5432
 	http_addr   string
 	trust_local bool
-	databases   []NamedDatabase
 	s3          S3Options
 	s3_api      S3ApiOptions
 	blob_store  S3Options
@@ -19,6 +19,7 @@ mut:
 
 struct S3Options {
 mut:
+	managed_prefix string
 	cache_max_bytes i64 = 1073741824
 	jobs storage.BlobMaintenanceOptions
 	uri         string
@@ -80,6 +81,32 @@ fn read_daemon_config(path string) !DaemonConfig {
 				port := value.i64()
 				config.pg_port = if port >= 0 && port <= 65535 { int(port) } else { -1 }
 			}
+			'studio' {
+				if value !is map[string]toml.Any { return error('studio must be a table') }
+				for key, item in value {
+					match key {
+						'database' { config.studio.database = config_string(item, 'studio.database')! }
+						'state_dir' { config.studio.state_dir = resolve_daemon_path(base, config_string(item, 'studio.state_dir')!) }
+						'webhooks' {
+							if item !is []toml.Any { return error('expected [[studio.webhooks]]') }
+							for hook in item {
+								if hook !is map[string]toml.Any { return error('invalid webhook') }
+								name := config_string(hook.as_map()['database'] or { return error('missing webhook database') }, 'database')!
+								if !pollymeta.valid_database_name(name) || config.studio.webhooks.any(it.database == name) { return error('invalid or duplicate webhook database') }
+								config.studio.webhooks << HookConfig{name, config_string(hook.as_map()['url'] or { return error('missing webhook URL') }, 'url')!, config_string(hook.as_map()['secret_env'] or { return error('missing webhook secret') }, 'secret_env')!}
+							}
+						}
+						'webhook_url' { config.studio.webhook_url = config_string(item, 'studio.webhook_url')! }
+						'webhook_secret_env' { config.studio.webhook_secret_env = config_string(item, 'studio.webhook_secret_env')! }
+						'port' {
+							if (item !is int && item !is i64) || item.i64() < 1 || item.i64() > 65535 { return error('invalid studio.port') }
+							config.studio.port = int(item.i64())
+						}
+						else { return error('unknown studio field ${key}') }
+					}
+				}
+				if config.studio.state_dir == '' { return error('studio requires state_dir') }
+			}
 			'http_addr' { config.http_addr = config_string(value, field)! }
 			'trust_local' {
 				if value is bool {
@@ -88,7 +115,7 @@ fn read_daemon_config(path string) !DaemonConfig {
 					return error('trust_local must be a boolean')
 				}
 			}
-			'databases' { config.databases = read_config_mounts(value, base)! }
+			'databases' { return error('top-level databases is unsupported. Register repositories in Meta with pollyd attach') }
 			's3' { config.s3 = read_s3_config(value, base)! }
 			'blob_store' { config.blob_store = read_blob_store_config(value, base)! }
 			's3_api' { config.s3_api = read_s3_api_config(value, base)! }
@@ -103,32 +130,6 @@ fn config_string(value toml.Any, field string) !string {
 		return value.clone()
 	}
 	return error('${field} must be a string')
-}
-
-fn read_config_mounts(value toml.Any, base string) ![]NamedDatabase {
-	if value !is []toml.Any {
-		return error('databases must be an array of tables')
-	}
-	mut databases := []NamedDatabase{cap: value.len}
-	for entry in value {
-		if entry !is map[string]toml.Any {
-			return error('databases entries must be tables')
-		}
-		for key, _ in entry {
-			if key !in ['name', 'engine', 'path'] {
-				return error('unknown databases field ${key}')
-			}
-		}
-		name := config_string(entry['name'] or { return error('database name is required') }, 'databases.name')!
-		engine := config_string(entry['engine'] or { return error('database engine is required') }, 'databases.engine')!
-		path := if path_value := entry['path'] {
-			config_string(path_value, 'databases.path')!
-		} else {
-			''
-		}
-		databases << new_named_database(name, engine, path, 'path' in entry, base)!
-	}
-	return databases
 }
 
 fn read_s3_config(value toml.Any, base string) !S3Options {

@@ -130,13 +130,12 @@ def main():
             config = root / f'node-{index}.toml'
             config.write_text(
                 f'pg_port={pg_port}\nhttp_addr="127.0.0.1:{port_number()}"\n'
-                f'[[databases]]\nname="objects"\nengine="pollytree"\npath="{repo}"\n'
-                '[[databases]]\nname="ram"\nengine="memory"\n'
                 f'[s3_api]\naddr="127.0.0.1:{port}"\naccess_key_id="{ACCESS}"\n'
                 'user="admin"\ndatabases="*"\n'
                 + (s3 + f'databases=["objects"]\ncache_dir="{root / f"cache-{index}"}"\n'
                    if endpoint else ''))
-            _, stop = start_node(stack, pollyd, config, env, port, root / f'node-{index}.log')
+            _, stop = start_node(stack, pollyd, config, env, port, root / f'node-{index}.log',
+                                 ['--db',f'objects=pollytree:{repo}','--db','ram=memory'])
             return client(port), stop, pg_port, port
 
         api, stop, pg_port, api_port = node(1)

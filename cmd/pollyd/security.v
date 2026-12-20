@@ -15,6 +15,7 @@ struct HubSession {
 	registry pollymeta.Registry
 	user     pollyhub.User
 	database ?pollymeta.Database
+	aliases map[string]pollymeta.Database
 }
 
 fn bootstrap_sysadmin(registry pollymeta.Registry, name string, password string) ! {
@@ -100,7 +101,7 @@ fn (session HubSession) check_pg(state pollyhub.SecurityState, request vsql.SqlA
 		return
 	}
 	if entry := session.database {
-		if session.registry.is_managed_bucket(entry) {
+		if session.registry.is_managed_bucket(entry) || session.registry.is_managed_database(entry) {
 			entries := session.registry.connectable_databases()!
 			current := entries[entry.connection_name] or { return error('bucket is archived') }
 			if current.id != entry.id {
@@ -119,7 +120,16 @@ fn (session HubSession) check_pg(state pollyhub.SecurityState, request vsql.SqlA
 		.direct { pollyhub.HeadAccess.direct }
 		.merge { pollyhub.HeadAccess.merge }
 	}
-	state.authorize_head(database_id, request.branch, head)!
+	authorize_branch_head(state, caller.name, database_id, request.branch, head)!
+}
+
+// Optional administrator-only branch for collaborative deployments. Existing
+// repository policies still apply, including read-only and merge-only modes.
+fn authorize_branch_head(state pollyhub.SecurityState, actor string, database_id string, branch string, access pollyhub.HeadAccess) ! {
+	if access != .observe && branch != '' && branch == os.getenv('POLLYD_ADMIN_BRANCH') {
+		state.authorize(state.active_user(actor)!, database_id, .admin)!
+	}
+	state.authorize_head(database_id, branch, access)!
 }
 
 fn configure_hub_session(mut connection vsql.Connection, session HubSession) {
@@ -151,6 +161,13 @@ fn configure_hub_session(mut connection vsql.Connection, session HubSession) {
 	})
 }
 
+fn (session HubSession) resolve_database(name string) !pollymeta.Database {
+	if entry := session.aliases[name] {
+		return entry
+	}
+	return hub_database(session.registry, name)
+}
+
 fn hub_database(registry pollymeta.Registry, name string) !pollymeta.Database {
 	for entry in registry.databases()! {
 		if entry.connection_name == name {
@@ -180,12 +197,13 @@ fn (session HubSession) execute(command vsql.SecurityCommand) ![]vsql.BackendRow
 		entry.id
 	} else {
 		if entry := session.database {
-			if command.action !in [.restore_owner, .restore_grant] || command.database != entry.connection_name {
+			if command.action !in [.create_token, .revoke_token]
+				&& (command.action !in [.restore_owner, .restore_grant] || command.database != entry.connection_name) {
 				return error_with_code('use the postgres management connection', vsql.sqlstate_to_int('42501'))
 			}
 		}
 		if command.database != '' {
-			hub_database(session.registry, command.database)!.id
+			session.resolve_database(command.database)!.id
 		} else {
 			''
 		}
@@ -242,7 +260,12 @@ fn (session HubSession) check_management(state pollyhub.SecurityState, caller po
 	}
 	match command.action {
 		.grant, .revoke, .branch_mode { state.authorize(user, database_id, .admin)! }
-		.create_token, .revoke_token {}
+		.create_token, .revoke_token {
+			// Check again inside the security update, including for pooled sessions.
+			if entry := session.database {
+				state.authorize(caller, entry.id, .reader)!
+			}
+		}
 		.password {
 			if user.name != command.name && !user.sysadmin {
 				return error('system administrator privileges are required')
@@ -348,7 +371,7 @@ fn (session HubSession) query_security(state pollyhub.SecurityState, caller poll
 		}
 		return rows
 	}
-	database := hub_database(session.registry, command.database)!
+	database := session.resolve_database(command.database)!
 	if command.action == .audit {
 		state.authorize(caller, database.id, .admin)!
 		for item in session.registry.security_audit(database.id, command.limit)! {

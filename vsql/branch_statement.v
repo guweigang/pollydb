@@ -32,6 +32,7 @@ pub enum BranchConflictStrategy {
 	reject
 	source
 	target
+	per_key
 }
 
 pub struct BranchChange {
@@ -177,15 +178,24 @@ fn parse_merge_branch(tokens []Token) !BranchStatement {
 	}
 	target_commit, end := parse_branch_commit(tokens, offset + 1)!
 	mut strategy := BranchConflictStrategy.reject
+	mut choices := BranchCommit{}
 	if end != tokens.len {
-		if tokens.len != end + 4 || tokens[end].token != token_on
+		if tokens.len < end + 4 || tokens[end].token != token_on
 			|| tokens[end + 1].token != token_conflict || !database_keyword(tokens[end + 2], 'USE') {
-			return sqlstate_42601('expected ON CONFLICT USE SOURCE or ON CONFLICT USE TARGET')
+			return sqlstate_42601('expected ON CONFLICT USE SOURCE, TARGET or PER_KEY')
 		}
-		strategy = match tokens[end + 3].token {
-			token_source { .source }
-			token_target { .target }
-			else { return sqlstate_42601('expected SOURCE or TARGET conflict strategy') }
+		if database_keyword(tokens[end + 3], 'PER_KEY') {
+			value, last := parse_branch_commit(tokens, end + 4)!
+			if last != tokens.len { return sqlstate_42601('expected conflict choices') }
+			strategy = .per_key
+			choices = value
+		} else {
+			if tokens.len != end + 4 { return sqlstate_42601('unexpected conflict arguments') }
+			strategy = match tokens[end + 3].token {
+				token_source { .source }
+				token_target { .target }
+				else { return sqlstate_42601('expected SOURCE, TARGET or PER_KEY conflict strategy') }
+			}
 		}
 	}
 	return BranchStatement{
@@ -195,6 +205,7 @@ fn parse_merge_branch(tokens []Token) !BranchStatement {
 			action:   .merge
 			strategy: strategy
 		}
+		argument: choices
 		source_commit: source_commit
 		target_commit: target_commit
 	}

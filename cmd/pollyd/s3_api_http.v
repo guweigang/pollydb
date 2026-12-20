@@ -73,6 +73,11 @@ fn (api S3ApiHandler) serve_connection(mut conn net.TcpConn) {
 			operation_query.delete(field)
 		}
 	}
+	// Route metadata is signed. Strip it only from the local framing
+	// copy so the part streams to disk before authentication.
+	if req.url.all_before('?') == '/studio/_parts' {
+		operation_query.delete('polly-db')
+	}
 	stream_part := s3_api_multipart_operation(req.method, operation_query) == .upload
 	max_size := if stream_part {
 		storage.s3_multipart_max_part_size

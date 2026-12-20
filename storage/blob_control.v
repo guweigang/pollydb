@@ -10,6 +10,7 @@ import time
 struct BlobControls {
 	mutex &sync.Mutex = sync.new_mutex()
 mut:
+	policy BlobPolicy
 	active      map[string]bool
 	retrying    map[string]bool
 	gc_running  bool
@@ -17,7 +18,8 @@ mut:
 	gc_finished i64
 }
 
-const blob_controls = &BlobControls{}
+// All prefixes share the in-flight digest fence. Serialize scans only.
+const collection_lock = sync.new_mutex()
 
 fn (worker BlobWorker) request_path(root string) string {
 	return os.join_path(repository_layout_dir(root), 'blob-jobs', worker.backend.id, 'requested')
@@ -27,8 +29,8 @@ fn (worker BlobWorker) gc_available() bool {
 	return worker.jobs.exclusive && worker.backend.store.prefix != ''
 }
 
-fn reserve_collection() bool {
-	mut controls := blob_controls
+fn (worker BlobWorker) reserve_collection() bool {
+	mut controls := worker.controls
 	mut mutex := controls.mutex
 	mutex.@lock()
 	defer { mutex.unlock() }
@@ -38,12 +40,15 @@ fn reserve_collection() bool {
 }
 
 fn (worker BlobWorker) run_collection(source string) {
+	mut scan := collection_lock
+	scan.@lock()
+	defer { scan.unlock() }
 	mut outcome := 'completed'
 	worker.gc_pass(source) or {
 		eprintln('blob-gc: ${err}')
 		outcome = 'failed'
 	}
-	mut controls := blob_controls
+	mut controls := worker.controls
 	mut mutex := controls.mutex
 	mutex.@lock()
 	defer { mutex.unlock() }
@@ -53,7 +58,7 @@ fn (worker BlobWorker) run_collection(source string) {
 }
 
 fn (worker BlobWorker) migration_enabled(root string) bool {
-	mut controls := blob_controls
+	mut controls := worker.controls
 	mut mutex := controls.mutex
 	mutex.@lock()
 	defer { mutex.unlock() }
@@ -61,7 +66,7 @@ fn (worker BlobWorker) migration_enabled(root string) bool {
 }
 
 fn (worker BlobWorker) migration_state(root string, mut status BlobStatus) {
-	mut controls := blob_controls
+	mut controls := worker.controls
 	mut mutex := controls.mutex
 	mutex.@lock()
 	defer { mutex.unlock() }
@@ -74,7 +79,7 @@ fn (worker BlobWorker) migration_state(root string, mut status BlobStatus) {
 }
 
 fn (worker BlobWorker) change_migration(root string, action string) ! {
-	mut controls := blob_controls
+	mut controls := worker.controls
 	mut mutex := controls.mutex
 	mutex.@lock()
 	defer { mutex.unlock() }
@@ -121,14 +126,14 @@ fn (backend BlobS3) clear_cache() ! {
 
 pub fn control_blobs(location string, action string, sysadmin bool) ! {
 	root := os.real_path(location)
-	worker := blob_monitor.worker or { return error_with_code('no blob store', 409) }
+	worker := blob_worker(root) or { return error_with_code('no blob store', 409) }
 	if root !in worker.roots { return error_with_code('not mounted', 409) }
 	if worker.roots.len > 1 && !sysadmin { return error_with_code('shared prefix', 403) }
 	match action {
 		'start', 'pause', 'resume' { worker.change_migration(root, action)! }
 		'clear-cache' { worker.backend.clear_cache()! }
 		'gc' {
-			if !worker.gc_available() || !reserve_collection() {
+			if !worker.gc_available() || !worker.reserve_collection() {
 				return error_with_code('GC unavailable', 409)
 			}
 			spawn worker.run_collection('manual')

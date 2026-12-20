@@ -57,6 +57,7 @@ mut:
 	current_catalog         string
 	catalog_display_name    string
 	create_database_handler ?CreateDatabaseHandler
+	mount_database_handler ?MountDatabaseHandler
 	access_handler          ?SqlAccessHandler
 	access_result_handler   ?SqlAccessResultHandler
 	access_batch_result_handler ?SqlAccessBatchResultHandler
@@ -196,6 +197,12 @@ fn (mut conn Connection) prepare_tokens(input []Token, source string, pg_identif
 		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}
 	}
 
+	if tokens.len >= 2 && (database_keyword(tokens[0],'ATTACH') || database_keyword(tokens[0],'DETACH')) && database_keyword(tokens[1],'DATABASE') {
+		if tokens.len != 3 { return sqlstate_42601('expected a single database name') }
+		stmt := parse_create_database(tokens[2..])!
+		action := if database_keyword(tokens[0],'ATTACH') { 'attach' } else { 'detach' }
+		return PreparedStmt{CreateDatabaseStatement{...stmt, action:action},map[string]Value{},explain,&conn,t.elapsed()}
+	}
 	if tokens.len >= 2 && tokens[0].token == token_create && database_keyword(tokens[1], 'DATABASE') {
 		stmt := parse_create_database(tokens[2..])!
 		return PreparedStmt{stmt, map[string]Value{}, explain, &conn, t.elapsed()}

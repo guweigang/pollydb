@@ -105,11 +105,23 @@ fn (mut backend PollyBackend) apply_branch_change(mut db storage.PersistentDatab
 	match change.action {
 		.merge {
 			strategy := match change.strategy {
-				.reject { storage.BranchMergeStrategy.reject }
+				.reject, .per_key { storage.BranchMergeStrategy.reject }
 				.source { storage.BranchMergeStrategy.source }
 				.target { storage.BranchMergeStrategy.target }
 			}
-			db.merge_branch_heads(target, source, strategy, storage.ChunkConfig.default(), storage.CommitMeta{
+			mut choices := map[string]storage.BranchMergeStrategy{}
+			if change.strategy == .per_key {
+				for entry in change.argument.split(',') {
+					key, side := entry.split_once(':') or { return error_with_code('invalid conflict choice', 22023) }
+					if key == '' || key in choices { return error_with_code('invalid or duplicate conflict key', 22023) }
+					choices[key] = match side {
+						'SOURCE' { storage.BranchMergeStrategy.source }
+						'TARGET' { storage.BranchMergeStrategy.target }
+						else { return error_with_code('invalid conflict side', 22023) }
+					}
+				}
+			}
+			db.merge_branch_heads_with_choices(target, source, strategy, choices, storage.ChunkConfig.default(), storage.CommitMeta{
 				author:    if backend.actor == '' { 'sql' } else { backend.actor }
 				message:   backend.commit_message or { 'merge ${change.source} into ${change.target}' }
 				timestamp: time.now().unix()

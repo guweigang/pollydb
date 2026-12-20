@@ -112,7 +112,7 @@ fn s3_api_delete_objects(req http.Request, entry pollymeta.Database, state polly
 			statuses[i] = 400
 			continue
 		}
-		state.authorize_head(entry.id, location.branch, .direct) or {
+		authorize_branch_head(state, actor, entry.id, location.branch, .direct) or {
 			statuses[i] = 403
 			continue
 		}

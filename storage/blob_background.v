@@ -21,6 +21,7 @@ pub mut:
 }
 
 struct BlobWorker {
+	controls &BlobControls
 	roots   []string
 	backend BlobS3
 	dir     string
@@ -36,19 +37,33 @@ pub fn start_blob_jobs(locations []string, jobs BlobMaintenanceOptions) ! {
 		return error('automatic GC needs a dedicated non-empty prefix and exclusive_prefix=true')
 	}
 	dir := blob_job_dir(roots, backend.id)
-	worker := BlobWorker{roots, backend, dir, jobs}
+	worker := BlobWorker{&BlobControls{}, roots, backend, dir, jobs}
 	mut monitor := blob_monitor
-	monitor.worker = worker
+	mut guard := monitor.mutex
+	guard.@lock()
+	defer { guard.unlock() }
+	for root in roots {
+		if root in monitor.workers { return error('duplicate blob worker') }
+	}
 	if worker.gc_available() {
 		os.mkdir_all(dir)!
 		mut fence := blob_fence
+		mut fence_guard := fence.mutex
+		fence_guard.@lock()
 		fence.enabled = true
-		if jobs.gc { spawn worker.gc_loop() }
+		fence_guard.unlock()
 	}
-	mut controls := blob_controls
+	mut controls := worker.controls
+	controls.policy = BlobPolicy{backend.limit, jobs.gc, jobs.interval, jobs.quarantine}
+	path := os.join_path(dir,'policy.json')
+	if os.is_file(path) {
+		worker.set_policy(json2.decode[BlobPolicy](os.read_file(path)!)!,false)!
+	}
 	for root in roots {
+		monitor.workers[root] = worker
 		controls.active[root] = jobs.migrate || os.exists(worker.request_path(root))
 	}
+	if worker.gc_available() { spawn worker.gc_loop() }
 	spawn worker.migration_loop()
 }
 
@@ -59,14 +74,20 @@ struct QuarantinedBlob {
 }
 
 fn (worker BlobWorker) gc_loop() {
+	mut last := i64(0)
 	for {
-		if reserve_collection() { worker.run_collection('auto') }
-		time.sleep(worker.jobs.interval * time.second)
+		p := worker.policy()
+		if p.automatic && time.utc().unix() - last >= p.interval && worker.reserve_collection() {
+			worker.run_collection('auto')
+			last = time.utc().unix()
+		}
+		time.sleep(time.second)
 	}
 }
 
 fn (worker BlobWorker) gc_pass(source string) ! {
 	path := os.join_path(worker.dir, 'quarantine.json')
+	quarantine := worker.policy().quarantine
 	mut previous := map[string]QuarantinedBlob{}
 	if os.exists(path) {
 		previous = json2.decode[map[string]QuarantinedBlob](os.read_file(path)!)!
@@ -82,7 +103,7 @@ fn (worker BlobWorker) gc_pass(source string) ! {
 		old := previous[item.digest] or { QuarantinedBlob{item.etag, now, item.size} }
 		if !fence.reserve(item.digest) { continue }
 		if deleted < worker.jobs.batch && old.etag == item.etag && old.since > 0
-			&& now - old.since >= worker.jobs.quarantine {
+			&& now - old.since >= quarantine {
 			recorded_delete(worker.backend.store, worker.dir, item, source) or {
 				fence.finish_delete()
 				return err
@@ -120,7 +141,7 @@ fn (worker BlobWorker) migration_loop() {
 				eprintln('blob-migrate: ${err}')
 				false
 			}
-			mut controls := blob_controls
+			mut controls := worker.controls
 			mut mutex := controls.mutex
 			mutex.@lock()
 			controls.retrying[root] = failed

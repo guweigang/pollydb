@@ -221,6 +221,9 @@ fn (handler PollyLinkSidecarHandler) github_read_repo(mut repo PersistentReposit
 			commits_url:    base + '/commits{/sha}'
 		}))
 	}
+	if path[0] == 'compare' {
+		return github_compare(mut repo, base, path[1..].join('/'), url)
+	}
 	if path[0] == 'branches' {
 		if path.len > 1 {
 			branch_name := urllib.path_unescape(path[1..].join('/')) or { return github_error(.not_found, 'Branch not found') }

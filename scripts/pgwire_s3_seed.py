@@ -167,9 +167,9 @@ def run(args, env, desired=0):
     assert (proc.returncode == 0) == (desired == 0), f'{args}: {proc.stdout} {proc.stderr}'
     return proc
 
-def start_node(stack, exe, config, env, port, log_path):
+def start_node(stack, exe, config, env, port, log_path, args=()):
     log = stack.enter_context(log_path.open('w+'))
-    process = subprocess.Popen([exe, '--config', str(config)], env=env, stdout=log, stderr=log)
+    process = subprocess.Popen([exe, '--config', str(config), *args], env=env, stdout=log, stderr=log)
 
     def stop():
         if process.poll() is None:
@@ -272,13 +272,12 @@ def main():
             pg_port = port_number()
             cfg = root / f'{mode}.toml'
             node_env = dict(env, POLLYTREE_META_DIR=str(root / f'{mode}-meta'))
-            named = ('\n[[databases]]\nname="orders"\nengine="pollytree"\n'
-                     '[[databases]]\nname="scratch"\nengine="memory"\n') if mode == 'named' else ''
+            args = ['--db','orders=pollytree','--db','scratch=memory'] if mode == 'named' else []
             selection = '["orders"]' if mode == 'named' else '"*"'
             cfg.write_text(f'pg_port={pg_port}\nhttp_addr="127.0.0.1:0"\ntrust_local=true\n'
-                           + settings + f'databases={selection}\ncache_dir="{mode}-cache"\n' + named)
+                           + settings + f'databases={selection}\ncache_dir="{mode}-cache"\n')
             take_reads()
-            log, stop = start_node(stack, pollyd, cfg, node_env, pg_port, root / f'{mode}.log')
+            log, stop = start_node(stack, pollyd, cfg, node_env, pg_port, root / f'{mode}.log', args)
             try:
                 args = connect(psql, pg_port)
                 assert run(args + ['-c', 'SELECT id FROM items'], env).stdout.strip() == '42'

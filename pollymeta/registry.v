@@ -36,6 +36,7 @@ pub:
 	state           string
 	created_at      i64
 	connection_name string
+	blob_binding string
 	name            string
 }
 
@@ -145,6 +146,9 @@ fn initialize_catalog(mut db storage.PersistentDatabase) ! {
 			'author',
 			'message',
 		], ['write_count', 'occurred_at', 'recorded_at'])!)!
+	}
+	if !db.has_table('database_storage') {
+		db.register_table(meta_table('database_storage','id',['id','backend'],[])!)!
 	}
 	if !db.has_table(names_table) {
 		db.register_table(meta_table(names_table, 'id', ['id', 'name'], [])!)!
@@ -450,6 +454,12 @@ fn read_database_rows(session storage.DatabaseSession, mut db storage.Persistent
 		return []
 	}
 	rows := session.scan_table(mut db, database_table, 0)!
+	mut backends := map[string]string{}
+	if db.has_table('database_storage') {
+	for item in session.scan_table(mut db, 'database_storage', 0)! {
+		backends[item.data.get('id')! as string] = item.data.get('backend')! as string
+	}
+	}
 	mut names := map[string]string{}
 	for item in session.scan_table(mut db, names_table, 0)! {
 		names[item.data.get('id')! as string] = item.data.get('name')! as string
@@ -458,7 +468,7 @@ fn read_database_rows(session storage.DatabaseSession, mut db storage.Persistent
 	for item in rows {
 		entry := database_from_row(item.data)!
 		if !entry.is_system {
-			entries << Database{ ...entry, name: names[entry.id] }
+			entries << Database{ ...entry, name: names[entry.id], blob_binding: backends[entry.id] }
 		}
 	}
 	entries.sort(a.created_at < b.created_at)

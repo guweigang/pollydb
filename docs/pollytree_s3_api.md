@@ -6,7 +6,7 @@
 
 `[blob_store]` 只改变文件和 SQL BLOB 内容的存放位置。表、行、分支、提交历史、对象目录、上传会话和提交回执仍由本地 PollyTree 管理。`[s3]` 用于整库挂载，不能与 `[blob_store]` 同时选择同一个库。`[s3_api]` 是客户端入口，Studio 文件管理器和 BLOB 上传仍走原有的 vhttpd Proxy 与该入口。
 
-在已有的本地数据库配置中追加以下内容。示例假设已配置名为 `studio` 的本地 PollyTree 库。
+以下示例以 `pollyd --config pollyd.toml --db studio=pollytree:./studio` 启动。Studio 的 Meta 托管模式请参阅 [Studio 部署说明](../pollydb-studio/README.md#meta-managed-deployments)。
 
 ```toml
 [blob_store]
@@ -21,7 +21,7 @@ databases = ["studio"]
 # endpoint = "http://127.0.0.1:9000"
 ```
 
-- 可用 `uri = "s3://pollydb-assets/production/blobs"` 代替 `bucket` 和 `prefix`。省略 `databases` 时选择所有显式指定的本地库，混合引擎请指定名称。单个位置参数指定仓库时省略此项。不支持仅从 Meta 自动发现的库。
+- 可用 `uri = "s3://pollydb-assets/production/blobs"` 代替 `bucket` 和 `prefix`。省略 `databases` 时选择所有显式指定的本地库，混合引擎请指定名称。单个位置参数指定仓库时省略此项。Meta 托管模式使用独立的存储绑定。
 - 预先创建桶，为进程设置 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和可选的 `AWS_SESSION_TOKEN`。后端需要读取对象和条件写入对象的权限。与整库 S3 后端使用同一组 AWS 环境变量，和前端 `[s3_api]` 签名凭据分离。默认使用 AWS 区域端点，现有客户端只接受回环地址作为自定义 endpoint，可用于本机 MinIO。
 - 省略配置或单独设置 `backend = "local"` 保持本地模式。开启 S3 后不会自动迁移或删除旧的本地内容。备份和恢复时必须保留本地仓库、已有的本地 `object-blobs`、对应 S3 前缀及其配置。直接关闭配置不会把远端内容复制回本地。访问同一库的所有 pollyd 进程须配置相同的后端，不带该配置的离线工具无法直接读取远端块。
 - 内容块和大文件清单按 SHA-256 写入 `<prefix>/object-blobs/<digest>`，同一前缀内共享相同内容。分片持久化后才确认，文件完成上传或 SQL 绑定票据时先写清单再发布引用。传输会话绑定端点、桶和前缀，切换后端前应先完成或取消上传。
@@ -73,15 +73,15 @@ batch_size = 1000
 
 ### 手动存量迁移
 
-维护命令使用配置里的 `[[databases]]` 和 `[blob_store]` 选择本地库。先备份仓库、S3 数据和配置。未启用后台任务和独占前缀时可在服务运行中预览，手动命令执行写操作前须停止所有相关服务、离线写入工具和其他主机上的写入者。新版混合模式守护进程持有本地共享锁，维护命令执行写操作时需要独占全部选中仓库。
+维护命令通过 `--db` 和 `[blob_store]` 选择本地库。共享前缀时需逐一提供所有引用库。先备份仓库、S3 数据和配置。未启用后台任务和独占前缀时可在服务运行中预览，手动命令执行写操作前须停止所有相关服务、离线写入工具和其他主机上的写入者。新版混合模式守护进程持有本地共享锁，维护命令执行写操作时需要独占全部选中仓库。
 
 ```sh
 # 预览本地文件数、去重后块数和原始字节数
-build/pollyd blob-migrate --config pollyd.toml
+build/pollyd blob-migrate --config pollyd.toml --db studio=pollytree:./studio
 # 复制并校验，保留原件
-build/pollyd blob-migrate --config pollyd.toml --apply
+build/pollyd blob-migrate --config pollyd.toml --db studio=pollytree:./studio --apply
 # 可选，确认备份和远端可用后再执行
-build/pollyd blob-migrate --config pollyd.toml --apply --prune-local
+build/pollyd blob-migrate --config pollyd.toml --db studio=pollytree:./studio --apply --prune-local
 ```
 
 迁移扫描本地 `object-blobs` 中以 SHA-256 命名的所有块和清单，包括历史内容和可能已无引用的块。预览只校验本地文件。执行时逐块读取远端，缺失时条件写入并回读校验。已存在的块也要通过哈希检查。全部验证成功才进入可选的本地清理阶段，清理前再次检查每个本地文件。中断后可重跑，已完成的写入和删除不会回滚。迁移不改写表、提交或分支。
@@ -90,9 +90,9 @@ build/pollyd blob-migrate --config pollyd.toml --apply --prune-local
 
 ```sh
 # 预览候选摘要、数量和字节数
-build/pollyd blob-gc --config pollyd.toml
+build/pollyd blob-gc --config pollyd.toml --db studio=pollytree:./studio
 # 仅在确认下述条件后执行
-build/pollyd blob-gc --config pollyd.toml --apply --exclusive-prefix
+build/pollyd blob-gc --config pollyd.toml --db studio=pollytree:./studio --apply --exclusive-prefix
 ```
 
 **仅对独占且非空的前缀执行回收。** `--exclusive-prefix` 表示操作者确认已列出共享该前缀的全部仓库，且扫描期间没有其他写入者。本地锁无法检查其他主机、未配置的库或离线备份。若备份仍依赖同一前缀，请先独立备份所需对象。预览和执行需要列举桶及读取对象的权限，执行还需支持带 `If-Match` 的删除和相应权限。
@@ -109,11 +109,6 @@ build/pollyd blob-gc --config pollyd.toml --apply --exclusive-prefix
 pg_port = 5432
 http_addr = "127.0.0.1:19191"
 
-[[databases]]
-name = "objects"
-engine = "pollytree"
-path = "./objects"
-
 [s3_api]
 addr = "127.0.0.1:19192"
 region = "us-east-1"
@@ -125,7 +120,7 @@ databases = ["objects"]
 
 ```sh
 export POLLY_S3_API_SECRET='replace-with-your-secret'
-pollyd --config ./pollyd.toml
+pollyd --config ./pollyd.toml --db objects=pollytree:./objects
 ```
 
 `databases` 也可以设为 `"*"`，公布服务账号可读的已挂载 PollyTree 库。可以在同一进程中挂载 file 和 memory 库。部署到网络时，在监听地址前配置 TLS 反向代理，并让代理保留参与签名的 Host、路径和查询参数。S3 API 的凭据与后端 S3 的凭据分别配置。

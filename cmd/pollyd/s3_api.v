@@ -17,6 +17,7 @@ import time
 const s3_api_xml_ns = 'http://s3.amazonaws.com/doc/2006-03-01/'
 
 struct S3ApiHandler {
+	managed_dir string
 	config         S3ApiOptions
 	backend_config S3Options
 	registry       pollymeta.Registry
@@ -91,28 +92,40 @@ fn (api S3ApiHandler) dispatch(req http.Request, payload S3ApiPayload, mut trans
 	user := state.active_user(actor) or {
 		return s3_api_error(req, .forbidden, 'AccessDenied', 'Access denied')
 	}
-	entries := if api.discover {
-		api.registry.connectable_databases() or {
-			return s3_api_error(req, .service_unavailable, 'ServiceUnavailable', 'Database registry unavailable')
-		}
-	} else {
-		api.entries
-	}
 	path := req.url.all_before('?')
 	if path == '/' && req.method == .get && query.len == 0 {
+		entries := api.bucket_entries() or {
+			return s3_api_error(req, .service_unavailable, 'ServiceUnavailable', 'Database registry unavailable')
+		}
 		return api.list_buckets(entries, state, user)
 	}
 	if !path.starts_with('/') || path == '/' {
 		return s3_api_error(req, .not_implemented, 'NotImplemented', 'Unsupported S3 operation')
 	}
 	parts := path[1..].split_nth('/', 2)
-	name := parts[0]
+	mut name := parts[0]
 	key := if parts.len == 2 { parts[1] } else { '' }
+	// Workbench streams both operations through fixed proxy paths. The
+	// destination is part of the already authenticated canonical query.
+	if name == 'studio' && key in ['_parts', '_download'] && 'polly-db' in query {
+		name = query['polly-db']
+		query.delete('polly-db')
+	}
 	if key == '' && req.method == .put && query.len == 0 {
 		return api.create_bucket(req, name, user)
 	}
+	entries := if api.discover {
+		api.registry.connectable_databases() or {
+			return s3_api_error(req, .service_unavailable, 'ServiceUnavailable', 'Database registry unavailable')
+		}
+	} else { api.entries }
 	entry := entries[name] or {
-		return s3_api_error(req, .not_found, 'NoSuchBucket', 'Bucket does not exist')
+		if !api.allows_bucket(name) || api.managed_dir == '' {
+			return s3_api_error(req, .not_found, 'NoSuchBucket', 'Bucket does not exist')
+		}
+		studio_database(api.registry, api.managed_dir, name) or {
+			return s3_api_error(req, .not_found, 'NoSuchBucket', 'Bucket does not exist')
+		}
 	}
 	if !api.exposes(name, entry) {
 		return s3_api_error(req, .not_found, 'NoSuchBucket', 'Bucket does not exist')
@@ -201,7 +214,7 @@ fn (api S3ApiHandler) dispatch(req http.Request, payload S3ApiPayload, mut trans
 			return s3_api_error(req, .method_not_allowed, 'MethodNotAllowed', 'Commit snapshots are immutable')
 		}
 		if operation in [.create, .upload, .complete] {
-			state.authorize_head(entry.id, location.branch, .direct) or {
+			authorize_branch_head(state, user.name, entry.id, location.branch, .direct) or {
 				return s3_api_error(req, .forbidden, 'AccessDenied', 'Branch is protected')
 			}
 		}
@@ -243,7 +256,7 @@ fn (api S3ApiHandler) dispatch(req http.Request, payload S3ApiPayload, mut trans
 		if location.commit != '' {
 			return s3_api_error(req, .method_not_allowed, 'MethodNotAllowed', 'Commit snapshots are immutable')
 		}
-		state.authorize_head(entry.id, location.branch, .direct) or {
+		authorize_branch_head(state, user.name, entry.id, location.branch, .direct) or {
 			return s3_api_error(req, .forbidden, 'AccessDenied', 'Branch is protected')
 		}
 		if req.method == .delete {
@@ -563,4 +576,23 @@ fn s3_api_unsigned(value string) !u64 {
 		return error('expected unsigned integer')
 	}
 	return strconv.parse_uint(value, 10, 64)
+}
+
+fn managed_entries(registry pollymeta.Registry, dir string, explicit map[string]pollymeta.Database) !map[string]pollymeta.Database {
+	mut result := map[string]pollymeta.Database{}
+	for name, entry in registry.connectable_databases()! {
+		if name in explicit || name != entry.name || entry.engine != 'pollytree' || entry.is_system || entry.is_s3() { continue }
+		if dir != '' && registry.is_managed_database(entry) { result[name] = entry }
+	}
+	return result
+}
+
+fn (api S3ApiHandler) bucket_entries() !map[string]pollymeta.Database {
+	if api.discover { return api.registry.connectable_databases()! }
+	if api.managed_dir == '' { return api.entries }
+	mut entries := api.entries.clone()
+	for name, entry in managed_entries(api.registry, api.managed_dir, api.entries)! {
+		if api.allows_bucket(name) { entries[name] = entry }
+	}
+	return entries
 }

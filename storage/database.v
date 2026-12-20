@@ -3452,18 +3452,30 @@ pub enum BranchMergeStrategy {
 
 // merge_branch_heads merges the two previewed commits and checks both heads again at publication.
 pub fn (mut database PersistentDatabase) merge_branch_heads(target Branch, source Branch, strategy BranchMergeStrategy, cfg ChunkConfig, meta CommitMeta) !BranchUpdate {
+	return database.merge_branch_heads_with_choices(target, source, strategy, map[string]BranchMergeStrategy{}, cfg, meta)
+}
+
+// Explicit choices are keyed by the same physical key hex returned by the preview.
+// Validate the entire set before publishing one two-parent merge commit.
+pub fn (mut database PersistentDatabase) merge_branch_heads_with_choices(target Branch, source Branch, strategy BranchMergeStrategy, choices map[string]BranchMergeStrategy, cfg ChunkConfig, meta CommitMeta) !BranchUpdate {
 	database.engine.repository.repo.require_branch_head(target)!
 	database.engine.repository.repo.require_branch_head(source)!
 	result := database.engine.merge_branches(target.name, source.name, cfg)!
+	if choices.len > 0 && choices.len != result.conflicts.len {
+		return error_with_code('conflict choices do not match preview', 22023)
+	}
 	mut tree := result.tree
 	if result.conflicts.len != 0 {
-		if strategy == .reject {
-			return error_with_code('merge has ${result.conflicts.len} conflicts', 23000)
-		}
-		resolutions := if strategy == .source {
-			result.conflicts.map(ConflictResolution.use_theirs(it.key))
-		} else {
-			result.conflicts.map(ConflictResolution.use_ours(it.key))
+		mut resolutions := []ConflictResolution{cap: result.conflicts.len}
+		for conflict in result.conflicts {
+			decision := if choices.len == 0 { strategy } else {
+				choices[conflict.key.hex()] or { return error_with_code('missing conflict choice', 22023) }
+			}
+			match decision {
+				.reject { return error_with_code('merge has ${result.conflicts.len} conflicts', 23000) }
+				.source { resolutions << ConflictResolution.use_theirs(conflict.key) }
+				.target { resolutions << ConflictResolution.use_ours(conflict.key) }
+			}
 		}
 		tree = result.resolve_conflicts(resolutions, cfg)!.tree
 	}

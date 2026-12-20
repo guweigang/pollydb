@@ -86,18 +86,16 @@ def main():
         cfg = work/'pollyd.toml'
         cfg.write_text(f'''pg_port={pg}
 http_addr="127.0.0.1:{port_number()}"
-[[databases]]
-name="objects"
-engine="pollytree"
-path="repo"
 [s3_api]
 addr="127.0.0.1:{port}"
 access_key_id="{ACCESS}"
 user="admin"
 databases=["objects"]
 ''')
+        mounts = ['--db', 'objects=pollytree:' + str(work/'repo')]
+
         def start():
-            return start_node(stack, exe, cfg, env, port, work/'node.log')[1]
+            return start_node(stack, exe, cfg, env, port, work/'node.log', mounts)[1]
 
         def sql(query, fail=False):
             return run(['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-d',
@@ -215,7 +213,7 @@ databases=["objects"]
             return prefix + sha256(data).hexdigest()
 
         def maintain(command, *flags, fail=False):
-            return run([exe, 'blob-'+command, '--config', str(cfg), *flags], env, int(fail)).stdout
+            return run([exe, 'blob-'+command, '--config', str(cfg), *mounts, *flags], env, int(fail)).stdout
 
         sql("INSERT INTO assets VALUES (3, X'1234')")
         sql("UPDATE assets SET payload=X'5678' WHERE id=3")

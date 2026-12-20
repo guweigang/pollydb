@@ -124,35 +124,19 @@ pollyd --s3-uri s3://polly-prod/production \
 pollyd --config ./pollyd.toml --pg-port 15432 --s3-databases '*'
 ```
 
-显式挂载模式可将上述 TOML 的 S3 名单改为 `databases = ["orders"]`，再加入以下条目。示例假设 `orders` 已在 S3 导入或创建。`inventory` 使用本地路径。
+常规部署通过 Meta 管理数据库。TOML 顶层不再接受数据库挂载列表。临时指定启动库时，使用 `--db` 参数。以下示例假设 orders 已导入 S3，inventory 和 archive 位于本地。
 
-```toml
-[[databases]]
-name = "orders"
-engine = "pollytree"
-
-[[databases]]
-name = "inventory"
-engine = "pollytree"
-path = "./data/inventory"
-
-[[databases]]
-name = "archive"
-engine = "file"
-path = "./data/archive.pollydb"
-
-[[databases]]
-name = "scratch"
-engine = "memory"
+```sh
+pollyd --config ./pollyd.toml --s3-databases orders \
+  --db orders=pollytree --db inventory=pollytree:./data/inventory \
+  --db archive=file:./data/archive.pollydb --db scratch=memory
 ```
-
-对应的 CLI 条目为 `--db orders=pollytree`、`--db inventory=pollytree:./data/inventory`、`--db archive=file:./data/archive.pollydb` 和 `--db scratch=memory`。S3 挂载从远端绑定确定仓库位置，本地 `pollytree` 和 `file` 仍要求路径。
 
 | 配置项 | 合并与校验规则 |
 | --- | --- |
 | 优先级 | 显式 CLI 参数 > TOML > 内置默认值。两个解析器先保留字段是否出现，合并后统一应用默认值和校验。 |
 | 库选择器 | CLI 整体替换 TOML 的 `[s3].databases`。校验空条目、重复库名和 `*` 混搭名单。显式名单中的已知 `file` 或 `memory` 库报配置错误。 |
-| 显式挂载列表 | 提供一组 `--db` 时整体替换 TOML 的 `[[databases]]`。同一来源的重复库名报错。`*` 在此模式下只选择显式挂载的 `pollytree` 库。 |
+| 显式挂载列表 | 通过 `--db` 指定。重复库名报错。`*` 在此模式下只选择显式挂载的 `pollytree` 库。 |
 | 路径 | TOML 相对路径以文件所在目录为基准，CLI 相对路径以进程启动目录为基准。S3 缓存按部署前缀与仓库 ID 隔离。 |
 | S3 必填项 | 选择器启用 S3 时要求 `uri`、`region` 和 `cache_dir`。未配置 S3 选择器时使用本地后端。 |
 | 启动模式 | 保留现有单库、`--db` 和 Meta 启动方式。S3 库名选择器用于 `--db` 和 Meta 模式。校验模式冲突和未知 TOML 字段。 |

@@ -21,12 +21,14 @@ fn pollyd_version_string() string {
 			}
 		}
 	}
-	return '0.1.0'
+	return '0.2.0'
 }
 
 const usage = 'Usage:
   pollyd --version
   pollyd auth-bootstrap USER  # reads the password from stdin
+  pollyd attach NAME PATH [s3://bucket/prefix]
+  pollyd detach NAME
   pollyd auth-import DATABASE
   pollyd [--pg-port PORT] [--http-addr ADDR]
   pollyd [--pg-port PORT] REPOSITORY [BRANCH [HTTP_ADDR]]
@@ -35,8 +37,8 @@ const usage = 'Usage:
   pollyd --db NAME=ENGINE[:PATH] [--db NAME=ENGINE[:PATH] ...]
          [--pg-port PORT] [--http-addr ADDR]
   pollyd --config PATH [OPTIONS]
-  pollyd blob-migrate --config PATH [--apply [--prune-local]]
-  pollyd blob-gc --config PATH [--apply --exclusive-prefix]
+  pollyd blob-migrate --config PATH --db NAME=pollytree:PATH [--apply [--prune-local]]
+  pollyd blob-gc --config PATH --db NAME=pollytree:PATH [--apply --exclusive-prefix]
   pollyd s3-import --config PATH --database NAME --from REPOSITORY
 
 PostgreSQL listens on 127.0.0.1:5432 by default.
@@ -46,6 +48,7 @@ for the pollytree and file engines. Memory databases use NAME=memory.
 Without a database argument, pollyd discovers durable databases from Meta.'
 
 struct DaemonOptions {
+	studio             StudioBridge
 	engine             pollysql.Engine
 	database           string
 	branch             string
@@ -119,22 +122,21 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 	if pg_port < 0 || pg_port > 65535 {
 		return error('invalid PostgreSQL port: ${pg_port}')
 	}
-	if databases.len == 0 {
-		databases = config.databases.clone()
-	}
 	s3.validate()!
 	if trust_local && s3.peer_name != '' {
 		return error('Polly-Link S3 sync requires authenticated pollyd')
 	}
 	validate_database_mounts(databases, s3)!
-	if config.blob_store.uri != '' && databases.len == 0 && (engine != .pollytree || positional.len == 0) {
+	meta_studio := config.studio.state_dir != '' && !explicit_engine && positional.len == 0
+	if !meta_studio && config.blob_store.uri != '' && databases.len == 0 && (engine != .pollytree || positional.len == 0) {
 		return error('blob_store requires explicit local PollyTree repositories')
 	}
-	if databases.len > 0 {
+	if databases.len > 0 || meta_studio {
 		if positional.len != 0 || explicit_engine {
 			return error('--db cannot be combined with --engine or positional database arguments')
 		}
 		return DaemonOptions{
+			studio:      config.studio
 			databases:   databases
 			pg_port:     pg_port
 			trust_local: trust_local
@@ -146,6 +148,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 	}
 	if !explicit_engine && positional.len == 0 {
 		return DaemonOptions{
+			studio:             config.studio
 			discover_from_meta: true
 			pg_port:            pg_port
 			trust_local:        trust_local
@@ -169,6 +172,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				return error('expected at most a repository, branch, and HTTP address')
 			}
 			return DaemonOptions{
+				studio:      config.studio
 				engine:      engine
 				database:    if positional.len > 0 {
 					os.real_path(positional[0])
@@ -194,6 +198,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				return error('the file engine requires one .pollydb path')
 			}
 			return DaemonOptions{
+				studio:      config.studio
 				engine:      engine
 				database:    os.abs_path(positional[0])
 				pg_port:     pg_port
@@ -205,6 +210,7 @@ fn parse_daemon_options(args []string) !DaemonOptions {
 				return error('the memory engine does not take a database path')
 			}
 			return DaemonOptions{
+				studio:      config.studio
 				engine:      engine
 				pg_port:     pg_port
 				trust_local: trust_local
@@ -276,12 +282,12 @@ fn run_daemon(options DaemonOptions) ! {
 		storage.mount_blob_s3(root, options.blob_store.object_store()!, options.blob_store.cache_dir,
 			options.blob_store.cache_max_bytes)!
 	}
-	storage.start_blob_jobs(roots, options.blob_store.jobs)!
+	if roots.len > 0 { storage.start_blob_jobs(roots, options.blob_store.jobs)! }
 	if options.discover_from_meta {
 		run_meta_databases(options, secured)!
 		return
 	}
-	if options.databases.len > 0 {
+	if options.databases.len > 0 || options.studio.state_dir != '' {
 		run_named_databases(options, secured)!
 		return
 	}
@@ -327,6 +333,10 @@ fn main() {
 			eprintln('pollyd: ${err}')
 			exit(1)
 		}
+		return
+	}
+	if args.len > 0 && args[0] in ['attach','detach'] {
+		bind_repository(args) or { eprintln('pollyd: ${err}'); exit(1) }
 		return
 	}
 	if args.len > 0 && args[0] == 's3-import' {

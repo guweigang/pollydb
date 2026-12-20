@@ -8,14 +8,7 @@ fn test_blob_store_selects_only_explicit_local_repositories() ! {
 	os.mkdir_all(dir)!
 	defer { os.rmdir_all(dir) or {} }
 	path := os.join_path(dir, 'pollyd.toml')
-	base := '[[databases]]
-name="assets"
-engine="pollytree"
-path="repo"
-[[databases]]
-name="other"
-engine="memory"
-[blob_store]
+	base := '[blob_store]
 '
 	for value in ['backend="local"',
 		'backend="s3"
@@ -25,7 +18,7 @@ prefix="content/"
 cache_dir="cache"
 databases=["assets"]'] {
 		os.write_file(path, base + value)!
-		opts := parse_daemon_options(['--config', path])!
+		opts := parse_daemon_options(['--config', path, '--db', 'assets=pollytree:' + os.join_path(dir, 'repo'), '--db', 'other=memory'])!
 		if value.contains('local') {
 			assert blob_roots(opts)!.len == 0
 		} else {
@@ -47,7 +40,7 @@ databases=["assets"]'] {
 region="us-east-1"
 bucket="fixture-bucket"
 ' + extra)!
-		opts := parse_daemon_options(['--config', path]) or { continue }
+		opts := parse_daemon_options(['--config', path, '--db', 'assets=pollytree:' + os.join_path(dir, 'repo'), '--db', 'other=memory']) or { continue }
 		blob_roots(opts) or { continue }
 		assert false, 'accepted invalid blob_store config: ${extra}'
 	}
@@ -58,11 +51,7 @@ fn test_blob_jobs_require_explicit_gc_ownership_and_bounded_options() ! {
 	os.mkdir_all(dir)!
 	defer { os.rmdir_all(dir) or {} }
 	path := os.join_path(dir, 'pollyd.toml')
-	base := '[[databases]]
-name="assets"
-engine="pollytree"
-path="repo"
-[blob_store]
+	base := '[blob_store]
 backend="s3"
 region="us-east-1"
 bucket="fixture-bucket"
@@ -79,10 +68,10 @@ concurrency=17', '[blob_store.migration]
 max_bytes_per_second=0', '[blob_store.migration]
 prune_local=1'] {
 		os.write_file(path, base + extra)!
-		parse_daemon_options(['--config', path]) or { continue }
+		parse_daemon_options(['--config', path, '--db', 'assets=pollytree:' + os.join_path(dir, 'repo'), '--db', 'other=memory']) or { continue }
 		assert false, 'accepted invalid blob job options: ${extra}'
 	}
 	os.write_file(path, base)!
-	defaults := parse_daemon_options(['--config', path])!.blob_store.jobs
+	defaults := parse_daemon_options(['--config', path, '--db', 'assets=pollytree:' + os.join_path(dir, 'repo'), '--db', 'other=memory'])!.blob_store.jobs
 	assert !defaults.gc && !defaults.migrate && !defaults.prune
 }

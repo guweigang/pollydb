@@ -77,7 +77,7 @@ def main():
             run([pollyd, 's3-import', '--config', str(import_config), '--database', 'objects',
                  '--from', str(repo)], env)
         else:
-            s3 = f'[[databases]]\nname="objects"\nengine="pollytree"\npath="{repo}"\n'
+            s3 = ''
 
         credentials = root / 'credentials.toml'
         primary_secret = root / 'primary.key'
@@ -101,7 +101,8 @@ def main():
             node_env = dict(env, POLLYTREE_META_DIR=str(root / f'{name}-meta'))
             subprocess.run([pollyd, 'auth-bootstrap', 'admin'], input=b'fixture-admin-password\n',
                            env=node_env, check=True, capture_output=True)
-            start_node(cleanup, pollyd, config, node_env, port, root / f'node-{name}.log')
+            start_node(cleanup, pollyd, config, node_env, port, root / f'node-{name}.log',
+                       [] if endpoint else ['--db', f'objects=pollytree:{repo}'])
             return port
 
         port_a, port_b = node('a', 180), node('b', 4)

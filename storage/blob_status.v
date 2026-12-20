@@ -4,15 +4,24 @@ import crypto.sha256
 import json2
 import os
 import time
+import sync
 
-// Only the daemon publishes this immutable binding, before starting listeners.
+// Managed repositories can be added while the listener is running.
 @[heap]
 struct BlobMonitor {
+	mutex &sync.Mutex = sync.new_mutex()
 mut:
-	worker ?BlobWorker
+	workers map[string]BlobWorker
 }
 
 const blob_monitor = &BlobMonitor{}
+
+fn blob_worker(root string) ?BlobWorker {
+	mut guard := blob_monitor.mutex
+	guard.@lock()
+	defer { guard.unlock() }
+	return blob_monitor.workers[os.real_path(root)] or { return none }
+}
 
 fn blob_job_dir(roots []string, id string) string {
 	group := sha256.hexhash(roots.map(os.real_path(it)).sorted().join('\x00'))
@@ -104,7 +113,7 @@ pub fn blob_status(root string, offset int, history_offset int, sysadmin bool) !
 	mut status := BlobStatus{}
 	status.local_files, status.local_bytes = blob_usage(os.join_path(repository_layout_dir(root), blob_dir))!
 	backend := blob_s3(root) or { return json2.encode(status) }
-	worker := blob_monitor.worker or { return error('missing blob worker') }
+	worker := blob_worker(root) or { return error('missing blob worker') }
 	if worker.roots.len > 1 && !sysadmin { return error_with_code('shared prefix', 403) }
 	status.mode = 'hybrid'
 	worker.migration_state(os.real_path(root), mut status)
@@ -138,8 +147,8 @@ pub fn blob_status(root string, offset int, history_offset int, sysadmin bool) !
 	} else {
 		'running'
 	}
-	status.gc_enabled = worker.jobs.gc
-	status.quarantine_seconds = worker.jobs.quarantine
+	status.gc_enabled = worker.policy().automatic
+	status.quarantine_seconds = worker.policy().quarantine
 	path := os.join_path(worker.dir, 'quarantine.json')
 	if os.exists(path) {
 		blocks := json2.decode[map[string]QuarantinedBlob](os.read_file(path)!)!

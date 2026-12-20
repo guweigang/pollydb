@@ -49,6 +49,10 @@ pub fn migrate_blobs(roots []string, store AwsS3Store, apply bool, prune bool) !
 // Commit IDs can be opened directly even when a branch has moved. Walk every
 // retained commit, including the journal overlay, without checkpointing it.
 fn mark_repository_blobs(root string, backend BlobS3, mut live map[string]bool) ! {
+	mark_snapshot_blobs(root,root,backend,mut live)!
+}
+
+fn mark_snapshot_blobs(root string, source string, backend BlobS3, mut live map[string]bool) ! {
 	mut guard := acquire_repository_io(root)!
 	mut locked := true
 	defer { if locked { guard.release() } }
@@ -110,8 +114,11 @@ fn mark_repository_blobs(root string, backend BlobS3, mut live map[string]bool) 
 		live[digest] = true
 		if ref.starts_with(blob_manifest_prefix) {
 			// Bypass the evictable cache. A missing manifest must stop the sweep.
-			data := if os.is_file(blob_path(root, digest)) {
-				read_blob_block(root, digest, -1)!
+			data := if os.is_file(blob_path(source, digest)) {
+				if os.is_link(blob_path(source,digest)) { return error('linked manifest') }
+				read_blob_block(source, digest, -1)!
+			} else if backend.id == '' && source != root {
+				return error('manifest absent from backup')
 			} else {
 				backend.fetch(digest)!
 			}

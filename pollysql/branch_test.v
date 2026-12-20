@@ -365,3 +365,33 @@ fn test_sql_repository_sync_preserves_catalog_and_rejects_divergence() ! {
 	assert rejected
 	assert sql_branch_head(mut target, 'main')! == target_head
 }
+
+fn test_sql_merge_per_key() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-choices-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	mut conn := branch_test_repository(root)!
+	defer { conn.close() }
+	conn.query("INSERT INTO items VALUES (2, 'base')")!
+	conn.query('CREATE BRANCH review FROM main')!
+	conn.query("UPDATE items SET name = 'target'")!
+	conn.query('SWITCH BRANCH review')!
+	conn.query("UPDATE items SET name = 'source'")!
+	conn.query('SWITCH BRANCH main')!
+	preview := preview_branch_merge(mut conn)!
+	mut conflicts := conn.query("SELECT * FROM POLLY_MERGE_CONFLICTS('main','review') ORDER BY row_key_hex")!
+	first := (conflicts.next() or { return error('first') }).get_string('ROW_KEY_HEX')!
+	second := (conflicts.next() or { return error('second') }).get_string('ROW_KEY_HEX')!
+	mut stmt, count := conn.prepare_pg('MERGE BRANCH review INTO main EXPECT SOURCE $1 TARGET $2 ON CONFLICT USE PER_KEY $3')!
+	assert count == 3
+	for value in ['${first}:SOURCE', '${first}:TARGET,${first}:SOURCE', '${first}:TARGET,dead:SOURCE', '${second}:SOURCE,${first}:TARGET'] {
+		stmt.query(vsql.pg_parameters([preview.get('SOURCE_COMMIT')!, preview.get('TARGET_COMMIT')!,vsql.new_varchar_value(value)])) or {
+			assert !value.starts_with(second + ':')
+			assert sql_branch_head(mut conn,'main')! == preview.get_string('TARGET_COMMIT')!
+			continue
+		}
+		assert value.starts_with(second + ':')
+	}
+	mut rows := conn.query('SELECT name FROM items ORDER BY id')!
+	assert (rows.next() or {return error('row1')}).get_string('NAME')! == 'target'
+	assert (rows.next() or {return error('row2')}).get_string('NAME')! == 'source'
+}

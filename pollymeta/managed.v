@@ -89,18 +89,18 @@ pub fn (registry Registry) create_managed_database(name string, engine string, i
 	return registry.create_managed_database_owned(name, engine, system_user_id, initialize)
 }
 
-pub fn (registry Registry) create_managed_database_owned(name string, engine string, owner_user_id string, initialize ManagedDatabaseCreator) !Database {
+pub fn (registry Registry) create_managed_database_owned(name string, engine string, owner_user_id string, initialize ManagedDatabaseCreator, namespace ...string) !Database {
 	return registry.create_managed_entry(name, engine, owner_user_id, false, fn [initialize] (path string) !string {
 		initialize(path)!
 		return ''
-	})
+	}, namespace[0] or { '' })
 }
 
 pub fn (registry Registry) create_managed_bucket(name string, owner_user_id string, initialize ManagedBucketCreator) !Database {
 	return registry.create_managed_entry(name, 'pollytree', owner_user_id, true, initialize)
 }
 
-fn (registry Registry) create_managed_entry(name string, engine string, owner_user_id string, bucket bool, initialize ManagedBucketCreator) !Database {
+fn (registry Registry) create_managed_entry(name string, engine string, owner_user_id string, bucket bool, initialize ManagedBucketCreator, namespace ...string) !Database {
 	if !valid_database_name(name) || internal_database_alias(name) {
 		return error('invalid database name: ${name}')
 	}
@@ -121,7 +121,7 @@ fn (registry Registry) create_managed_entry(name string, engine string, owner_us
 	session := db.open_session(registry_branch)!
 	session.get_row(mut db, users_table, owner_user_id.bytes())!
 	for entry in read_registry_databases(mut db)! {
-		if entry.state == 'archived' {
+		if entry.state == 'archived' && !registry.is_managed_database(entry) {
 			continue
 		}
 		if (entry.name == name && (entry.engine != 'memory' || entry.state == 'open'))
@@ -155,6 +155,16 @@ fn (registry Registry) create_managed_entry(name string, engine string, owner_us
 	} else {
 		sha256.hexhash('${engine}\x00${location}')
 	}
+	base := namespace[0] or { '' }
+	binding_uri := if base in ['','local'] { base } else { base + id }
+	if binding_uri.starts_with('s3://') {
+		for other in read_registry_databases(mut db)! {
+			if other.blob_binding.starts_with('s3://') && (binding_uri == other.blob_binding ||
+				binding_uri.starts_with(other.blob_binding+'/') || other.blob_binding.starts_with(binding_uri+'/')) {
+				return error('object namespace already assigned')
+			}
+		}
+	}
 	now := time.utc().unix_nano()
 	entry := Database{
 		id:              id
@@ -167,6 +177,7 @@ fn (registry Registry) create_managed_entry(name string, engine string, owner_us
 		state:           'open'
 		created_at:      now
 		connection_name: name
+		blob_binding: binding_uri
 	}
 	mut writes := storage.TypedWriteSet.new()
 	writes.put(database_table, entry.id.bytes(), entry.row())
@@ -174,6 +185,12 @@ fn (registry Registry) create_managed_entry(name string, engine string, owner_us
 	binding.set('id', entry.id)
 	binding.set('name', name)
 	writes.put(names_table, entry.id.bytes(), binding)
+	if binding_uri != '' {
+		mut backend_row := storage.TypedRowData.new()
+		backend_row.set('id',entry.id)
+		backend_row.set('backend',binding_uri)
+		writes.put('database_storage',entry.id.bytes(),backend_row)
+	}
 	append_event(mut writes, Change{
 		id:          rand.uuid_v4()
 		database_id: entry.id

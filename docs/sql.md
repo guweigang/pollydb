@@ -295,6 +295,29 @@ queries are already queued. See the [libpq pipeline reference](https://www.postg
 
 ## Repository REST API
 
+### Compare two branches or commits
+
+Use `polly compare ./mydb main...feature/pricing` for an offline repository.
+For a running database, use the daemon's repository URL and a read-authorized
+`POLLYHUB_TOKEN` (HTTPS or loopback). Append `--json` to either command.
+
+```sh
+polly remote compare http://127.0.0.1:19174/repos/pollytree/studio main...feature/pricing
+```
+
+`GET /repos/pollytree/{database}/compare/{base}...{head}` accepts branch
+names or full commit IDs. The result contains `base_commit`, `head_commit`,
+`merge_base_commit`, `status` (identical, ahead, behind or diverged),
+`ahead_by`, `behind_by`, `total_commits` and the commits reachable only
+from head, parents before children. Shared ancestors count once. This
+compares history, not row data or file patches. Use Studio for table diffs.
+Totals cover all pages. REST defaults to page 1 and 30 entries, with
+`per_page` up to 100. The CLI displays the first 100. Use fixed IDs for
+stable pagination. Unknown refs or unrelated histories return 404. Invalid
+pagination or more than 50,000 reachable commits returns 422.
+
+### Repository resources
+
 The default PollyTree daemon serves GitHub REST resource paths under
 `/repos/pollytree/{repo}`. Repository names come from the hosted directory
 names. The root repository uses the name of its directory in single-database mode.
@@ -305,6 +328,7 @@ With Meta discovery or explicit named databases, the repository resource uses it
 | GET | Repository resource path |
 | GET | `/branches`, `/branches/{branch}` |
 | GET | `/commits`, `/commits/{ref}`, `/git/commits/{sha}` |
+| GET | `/compare/{base}...{head}` |
 | GET | `/git/ref/heads/{branch}` |
 | POST | `/git/refs` |
 | PATCH | `/git/refs/heads/{branch}` |
@@ -653,6 +677,11 @@ MERGE BRANCH review INTO main EXPECT SOURCE $1 TARGET $2
 `ON CONFLICT USE SOURCE` takes the source value for each conflicting key.
 `ON CONFLICT USE TARGET` keeps the target value for each conflicting key.
 Both merge the nonconflicting changes and check the same two expected heads.
+
+For individual choices use `ON CONFLICT USE PER_KEY $3`. Bind a comma-separated
+list such as `ab01:SOURCE,ab02:TARGET` using the full `ROW_KEY_HEX` values
+from `POLLY_MERGE_CONFLICTS`. Each key must occur exactly once. The engine
+validates the complete set and both heads before publishing one merge commit.
 
 A branch write publishes on commit. An explicit transaction may contain one
 branch write and read-only queries. `ROLLBACK` discards the branch change.

@@ -44,6 +44,14 @@ fn hub_http_response(status http.Status, message string) http.Response {
 
 fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, req http.Request) http.Response {
 	path := req.url.all_before('?')
+	if req.method == .get && path == '/' {
+		mut resp := http.new_response(
+			status: .ok
+			body:   '{"service":"pollyd","status":"ok","auth":"required","health":"/health","repos":"/repos/pollytree/{database}"}'
+		)
+		resp.header = http.new_header(key: .content_type, value: 'application/json')
+		return resp
+	}
 	if req.method == .get && path == '/health' {
 		return hub_http_response(.ok, 'ok')
 	}
@@ -62,6 +70,8 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 			database = single
 		} else if mounted := handler.entries[name] {
 			database = mounted
+		} else if handler.managed_dir != '' {
+			database = studio_database(registry, handler.managed_dir, name) or { return hub_http_response(.not_found, 'unknown repository') }
 		} else if handler.registry != none {
 			database = hub_database(registry, name) or { return hub_http_response(.not_found, 'unknown repository') }
 		} else {
@@ -88,6 +98,25 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	}
 	state := registry.read_security() or { return hub_http_response(.service_unavailable, 'authorization unavailable') }
 	authorization := req.header.get(.authorization) or { '' }
+	// Anonymous discovery is limited to explicitly published metadata.
+	// All subresources still require their existing repository grants.
+	if authorization == '' && req.method == .get && !sidecar && parts.len == 4 && !s3 {
+		if profile := registry.public_profile(database, name) {
+			mut resp := http.new_response(status: .ok, body: json2.encode({
+				'name': name
+				'full_name': 'pollytree/' + name
+				'owner': profile.owner
+				'visibility': profile.visibility
+				'description': profile.description
+				'license': profile.license
+				'default_branch': 'main'
+			}))
+			resp.header = http.new_header(key: .content_type, value: 'application/json')
+			resp.header.add(.cache_control, 'no-store')
+			return resp
+		}
+		return hub_http_response(.not_found, 'unknown repository')
+	}
 	user := state.authenticate_token(pollyhub.extract_bearer_token(authorization)) or {
 		audit_hub(registry, '', database.id, '', 'authenticate', 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.unauthorized, 'invalid bearer token')
@@ -95,7 +124,11 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	if s3 {
 		return handler.handle_s3_peer(registry, state, user, database, name, routed)
 	}
-	body := if req.method != .get {
+	pull := !sidecar && parts.len >= 5 && parts[4] == 'pulls'
+	if pull && handler.studio.state_dir == '' {
+		return hub_http_response(.not_found, 'Pull requests are not configured for this database')
+	}
+	body := if !pull && req.method != .get {
 		json2.decode[HubHttpBody](req.data) or { return hub_http_response(.bad_request, 'invalid request body') }
 	} else {
 		HubHttpBody{}
@@ -108,12 +141,16 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 		audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.forbidden, err.msg())
 	}
-	state.authorize_head(database.id, check.branch, check.head) or {
+	authorize_branch_head(state, user.name, database.id, check.branch, check.head) or {
 		audit_hub(registry, user.name, database.id, check.branch, check.operation, 'http', false) or { return hub_http_response(.service_unavailable, 'could not persist authorization audit event') }
 		return hub_http_response(.forbidden, err.msg())
 	}
 	default_branch := detect_default_branch(database.location)
-	response := if check.operation == 'merge_branch' {
+	response := if pull {
+		handler.studio.forward_pull(name, database.pg_oid, user, check.operation, parts, req) or {
+			hub_http_response(.service_unavailable, 'Studio unavailable')
+		}
+	} else if check.operation == 'merge_branch' {
 		hub_http_merge(database, user, body, default_branch)
 	} else {
 		storage.handle_authorized_repository_http(database.location, default_branch, name, user.name, state.branch_modes(database.id), routed, sidecar)
@@ -152,6 +189,9 @@ fn http_repository_access(req http.Request, parts []string, sidecar bool, body H
 			return HubHttpAccess{ operation: 'repository_read' }
 		}
 		return error('repository HTTP operation unavailable')
+	}
+	if parts.len >= 5 && parts[4] == 'pulls' {
+		return pull_access(req.method, parts)
 	}
 	if req.method == .get {
 		return HubHttpAccess{ operation: 'repository_read' }

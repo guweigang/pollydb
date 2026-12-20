@@ -9,6 +9,7 @@ import pollylink
 import pollysql
 import query as queryapi
 import storage
+import time
 import strconv
 import term
 
@@ -690,6 +691,20 @@ fn cli_render_merge_report(report storage.RootHashMergeReport) string {
 fn (cli PollyDbCli) usage() string {
 	return 'Usage:
   # Git-like Porcelain Commands
+  polly pr list [--state open|closed|all]
+  polly pr create --title TITLE [--body TEXT] [--head OWN_FORK] [--sha COMMIT]
+  polly pr diff ID [--table schema.table [--side source|target] [--page N]]
+  polly pr view|comments|reviews ID
+  polly pr comment ID --table schema.table --key KEY --body TEXT [--field FIELD] [--side source|target] [--page N]
+  polly pr reply ID --thread THREAD --body TEXT
+  polly pr resolve|reopen-thread ID --thread THREAD
+  polly pr approve ID [--choices FILE] [--body TEXT]
+  polly pr reject|request-changes ID --body TEXT
+  polly pr close|withdraw|resubmit|reopen ID
+  polly pr merge ID
+  All pr commands accept --repo URL (or POLLY_REPO) and --json. Set POLLYHUB_TOKEN.
+  polly compare [root_dir] BASE...HEAD [--json]
+  polly remote compare REPO_URL BASE...HEAD [--json]
   polly sql [--engine pollytree] [root_dir] [branch] <sql>
   polly sql --engine file <path> [<sql>]
   polly sql --engine memory [<sql>]
@@ -966,7 +981,7 @@ Environment:
   POLLYDB_MEMORY_PREVIEW  Set to 1 to preview AgentView memory cards without persisting reflections.
 
 Output:
-  --json  Emit machine-readable JSON for schema preview/plan/register commands.
+  --json  Emit machine-readable JSON for compare and schema preview/plan/register commands.
 '
 }
 
@@ -1192,14 +1207,13 @@ fn (mut cli PollyDbCli) normalize_porcelain_args() {
 	}
 	if cmd == 'merge' && cli.args.len > 1 {
 		sub := cli.args[1]
-		if sub == 'preview' {
-			cli.args = ['merge-preview'].clone()
-			cli.args << cli.args[2..].clone()
-		} else if sub != 'base' && sub != 'report' && sub != 'branch' {
-			cli.args = ['merge-branch'].clone()
-			cli.args << cli.args[1..].clone()
+		if sub in ['base', 'preview', 'report', 'branch'] && cli.args.len > 2 {
+			rest := cli.args[2..].clone()
+			cli.args = ['merge-' + sub]
+			cli.args << rest
+		} else if cli.args.len > 2 {
+			cli.args[0] = 'merge-branch'
 		}
-		return
 	}
 }
 
@@ -1210,6 +1224,10 @@ fn (mut cli PollyDbCli) run() ! {
 		return
 	}
 	command := cli.args[0]
+	if command == 'pr' { return cli.run_pr() }
+	if command == 'compare' || (command == 'remote' && cli.args.len > 1 && cli.args[1] == 'compare') {
+		return cli.run_compare(command == 'remote')
+	}
 	if command == 'backup' {
 		return cli.run_backup()
 	}
@@ -1323,6 +1341,12 @@ fn (mut cli PollyDbCli) run() ! {
 	}
 	if command == 'merge-report' {
 		return cli.run_merge_report()
+	}
+	if command == 'merge' && cli.args.len == 2 {
+		ctx := cli.resolve_root_context(cli.args.len, true)!
+		source := cli.args[1]
+		cli.args = ['merge-branch', ctx.root_dir, ctx.default_branch, source]
+		return cli.run_merge_branch()
 	}
 	if command == 'merge-branch' {
 		return cli.run_merge_branch()
@@ -2266,14 +2290,6 @@ fn parse_aggregate_projection_cost_hint(value string) !storage.AggregateProjecti
 		'medium' { .medium }
 		'high' { .high }
 		else { error('unknown aggregate projection cost hint: ${value}') }
-	}
-}
-
-fn parse_merge_strategy(value string) !storage.ConflictResolutionStrategy {
-	return match value {
-		'ours' { .ours }
-		'theirs' { .theirs }
-		else { error('unsupported merge strategy: ${value}') }
 	}
 }
 
@@ -3771,37 +3787,24 @@ fn (mut cli PollyDbCli) run_merge_branch() ! {
 		db.close() or {}
 	}
 	cfg := storage.ChunkConfig.default()
-	if strategy.len == 0 {
-		result := db.merge_branches(ours_branch, theirs_branch, cfg)!
-		if result.conflicts.len > 0 {
-			return error('merge has ${result.conflicts.len} conflicts; rerun with strategy ours or theirs')
-		}
-		update := db.commit_to_branch(ours_branch, result.tree, storage.CommitMeta{
-			author:    'polly-cli'
-			message:   'merge ${theirs_branch} into ${ours_branch}'
-			timestamp: 0
-		})!
-		println(cli_render_field_card('Merge Commit', [
-			CliField{'branch', update.branch.name},
-			CliField{'head_commit', update.branch.commit_cid},
-		]))
-		return
+	if ours_branch == theirs_branch { return error('cannot merge a branch into itself') }
+	mode := match strategy {
+		'' { storage.BranchMergeStrategy.reject }
+		'ours' { storage.BranchMergeStrategy.target }
+		'theirs' { storage.BranchMergeStrategy.source }
+		else { return error('unsupported merge strategy: ${strategy}') }
 	}
-	resolution_strategy := parse_merge_strategy(strategy)!
-	result := db.merge_branches(ours_branch, theirs_branch, cfg)!
-	mut resolutions := []storage.ConflictResolution{cap: result.conflicts.len}
-	for conflict in result.conflicts {
-		resolutions << match resolution_strategy {
-			.ours { storage.ConflictResolution.use_ours(conflict.key) }
-			.theirs { storage.ConflictResolution.use_theirs(conflict.key) }
-			else { storage.ConflictResolution.use_ours(conflict.key) }
-		}
-	}
-	update := db.merge_branch_into(ours_branch, theirs_branch, resolutions, cfg, storage.CommitMeta{
+	target := db.branch(ours_branch)!
+	source := db.branch(theirs_branch)!
+	suffix := if strategy == '' { '' } else { ' (${strategy})' }
+	update := db.merge_branch_heads(target, source, mode, cfg, storage.CommitMeta{
 		author:    'polly-cli'
-		message:   'merge ${theirs_branch} into ${ours_branch} (${strategy})'
-		timestamp: 0
-	})!
+		message:   'merge ${theirs_branch} into ${ours_branch}${suffix}'
+		timestamp: time.now().unix()
+	}) or {
+		if err.code() == 23000 { return error('${err.msg()}; rerun with strategy ours or theirs') }
+		return err
+	}
 	println(cli_render_field_card('Merge Commit', [
 		CliField{'branch', update.branch.name},
 		CliField{'head_commit', update.branch.commit_cid},

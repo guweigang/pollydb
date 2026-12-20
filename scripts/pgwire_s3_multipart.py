@@ -75,7 +75,7 @@ def main():
                  '--from', str(repository)], env)
             mounts = s3 + 'databases=["objects"]\n'
         else:
-            mounts = f'[[databases]]\nname="objects"\nengine="pollytree"\npath="{repository}"\n'
+            mounts = ''
 
         def node(label):
             api_port = port_number()
@@ -91,7 +91,8 @@ def main():
                             'user="admin"\ndatabases=["objects"]\n')
 
             def start():
-                _, stop = start_node(stack, pollyd, path, args, api_port, root / f'node-{label}.log')
+                _, stop = start_node(stack, pollyd, path, args, api_port, root / f'node-{label}.log',
+                                     [] if endpoint else ['--db', f'objects=pollytree:{repository}'])
                 return stop
 
             def sql(query):
