@@ -56,7 +56,8 @@ $RcTool = Get-Command "rc.exe" -ErrorAction SilentlyContinue
 if (-not $RcTool) {
     $RcTool = Get-Command "llvm-rc.exe" -ErrorAction SilentlyContinue
 }
-$ExtraLink = "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"
+# V selects the GUI entry point and subsystem when linking the native UI.
+$ExtraLink = ''
 if ($RcTool -and (Test-Path $RcPath)) {
     Write-Host "==> Compiling Windows icon/version resource ($($RcTool.Name))..."
     $ResourceDir = Split-Path -Parent $RcPath
@@ -72,7 +73,7 @@ if ($RcTool -and (Test-Path $RcPath)) {
         $RcExitCode = $LASTEXITCODE
     } finally { Pop-Location }
     if ($RcExitCode -eq 0 -and (Test-Path $ResPath)) {
-        $ExtraLink = "`"$ResPath`" $ExtraLink"
+        $ExtraLink = "`"$ResPath`""
     } elseif ($ReleaseTag) {
         throw 'Could not compile the Windows release resource.'
     }
