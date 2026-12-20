@@ -245,6 +245,11 @@ if [[ -n "$RELEASE_TAG" ]]; then
 	EXTRACTED="$VERIFY_DIR/extracted/$APP_NAME.app"
 	codesign --verify --deep --strict "$EXTRACTED"
 	test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$EXTRACTED/Contents/Info.plist")" = "$APP_VERSION"
+	DAEMON_VERSION="$(cd "$VERIFY_DIR" && "$EXTRACTED/Contents/MacOS/pollyd" --version)"
+	test "$DAEMON_VERSION" = "pollyd $APP_VERSION" || {
+		echo "Unexpected bundled daemon version: $DAEMON_VERSION" >&2
+		exit 1
+	}
 	python3 scripts/verify_macos_app.py "$EXTRACTED"
 	mv "$VERIFY_DIR/desktop.zip" "$ZIP_PATH"
 	echo "Zip: $ZIP_PATH"

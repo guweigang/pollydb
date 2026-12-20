@@ -199,7 +199,19 @@ def smoke_test_usearch(extracted):
     print(f"Extracted USearch library passed the nearest-neighbor check: {library_name}", flush=True)
 
 
-def smoke_test(extracted, suffix, pg_config):
+def verify_daemon_version(daemon, tag, env):
+    expected = f"pollyd {tag.removeprefix('v')}"
+    with tempfile.TemporaryDirectory(prefix="polly-version-") as cwd:
+        for flag in ("--version", "-V", "version"):
+            result = subprocess.run([daemon.resolve(), flag], cwd=cwd, env=env,
+                                    capture_output=True, text=True, timeout=15)
+            if result.returncode or result.stdout.strip() != expected:
+                raise RuntimeError(f"{daemon} {flag}: expected {expected!r}, "
+                                   f"got {result.stdout!r} (exit {result.returncode}): {result.stderr}")
+    print(f"Verified extracted daemon: {expected}", flush=True)
+
+
+def smoke_test(extracted, suffix, pg_config, tag):
     env = dict(os.environ)
     for name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
         env.pop(name, None)
@@ -210,6 +222,7 @@ def smoke_test(extracted, suffix, pg_config):
     env["POLLYTREE_META_DIR"] = str(extracted.parent / "smoke-meta")
     polly = extracted / f"polly{suffix}"
     daemon = extracted / f"pollyd{suffix}"
+    verify_daemon_version(daemon, tag, env)
     result = subprocess.run([polly, "sql", "--engine", "memory", "--json", "VALUES (42)"],
                             cwd=extracted.parent, env=env, check=True, text=True,
                             capture_output=True)
@@ -347,7 +360,7 @@ def main():
         if {item.name for item in extracted.iterdir()} != expected | support:
             raise RuntimeError("Headless release has unexpected contents")
         print(f"Verified headless payload: {', '.join(sorted(expected))}; no app or demos", flush=True)
-        smoke_test(extracted, suffix, args.pg_config)
+        smoke_test(extracted, suffix, args.pg_config, args.tag)
         if args.export_notices:
             shutil.copytree(notices, args.export_notices, dirs_exist_ok=True)
         print(archive)

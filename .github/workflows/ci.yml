@@ -393,7 +393,7 @@ jobs:
             Windows) flags=(-cc clang-cl) ;;
           esac
           v "${flags[@]}" run scripts/build.v polly "${flags[@]}" -d usearch
-          v "${flags[@]}" run scripts/build.v pollyd "${flags[@]}" -d usearch
+          v "${flags[@]}" run scripts/build.v pollyd "${flags[@]}" -d usearch -d "pollyd_version=${RELEASE_TAG#v}"
 
       - name: Package and verify the release binaries
         if: inputs.scope == 'release-binaries'

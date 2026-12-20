@@ -9,10 +9,14 @@ import storage
 import strconv
 import vsql
 
-const embedded_vmod = $embed_file('../../v.mod')
+const release_version = $d('pollyd_version', '')
 
 fn pollyd_version_string() string {
-	for line in embedded_vmod.to_string().split_into_lines() {
+	if release_version != '' {
+		return release_version
+	}
+	// @VMOD_FILE is a compile-time string, even for non-production builds.
+	for line in @VMOD_FILE.split_into_lines() {
 		trimmed := line.trim_space()
 		if trimmed.starts_with('version:') {
 			val := trimmed.all_after('version:').trim_space().trim("'\"")
@@ -21,7 +25,7 @@ fn pollyd_version_string() string {
 			}
 		}
 	}
-	return '0.2.0'
+	return 'unknown'
 }
 
 const usage = 'Usage:

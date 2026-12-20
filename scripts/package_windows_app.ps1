@@ -140,8 +140,11 @@ function Test-BundledApp([string]$BinDir) {
     if ($Statements.Count -ne 1 -or $Statements[0].rows.Count -ne 1 -or $Statements[0].rows[0][0] -ne '42') {
         throw 'Bundled polly returned an unexpected SQL result.'
     }
-    & (Join-Path $BinDir 'pollyd.exe') --version
+    $DaemonVersion = & (Join-Path $BinDir 'pollyd.exe') --version
     if ($LASTEXITCODE -ne 0) { throw 'Bundled pollyd failed to start.' }
+    if ($ReleaseTag -and ($DaemonVersion -join "`n") -cne "pollyd $Version") {
+        throw "Unexpected bundled pollyd version: $DaemonVersion"
+    }
 }
 
 if (-not $ReleaseTag) { Test-BundledApp $StageDir }
