@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Test release and mirror safeguards
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - uses: actions/download-artifact@v8
         with:
           path: release-assets

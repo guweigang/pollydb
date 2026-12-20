@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from release_sync import packages, version
+from release_sync import packages, validate, version
 
 
 def checksum(path):
@@ -54,6 +54,9 @@ def publish(directory, tag):
     files = inventory(directory, tag)
     files["SHA256SUMS"] = directory / "SHA256SUMS"
     expected = {n: checksum(p) for n, p in files.items()}
+    validate(files["SHA256SUMS"].read_bytes(), {
+        name: value.removeprefix("sha256:") for name, value in expected.items() if name != "SHA256SUMS"
+    })
     verify_ref(tag)
     releases = json.loads(gh("release", "list", "--limit", "100", "--json",
                              "tagName,isLatest,isDraft,isPrerelease"))

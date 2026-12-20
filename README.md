@@ -50,8 +50,27 @@ with `make agentview` or `make ai_pr_demo`; they go in `build/demos/`.
 
 ### Release packages
 
-Run the **CI** workflow with `scope=release-binaries` and an existing
-`release_tag` (`vX.Y.Z`). Select `release_platform=all` for the full matrix:
+Push a new stable `vX.Y.Z` tag from the intended master commit to GitHub.
+For example, to release v0.2.1 when ready:
+
+```sh
+git tag -a v0.2.1 -m "PollyDB v0.2.1"
+git push github v0.2.1
+```
+
+**Publish PollyDB tag** runs the test suite and the full packaging matrix.
+The release tag supplies the version compiled into `pollyd` and the desktop
+app. Each package must report the expected version after extraction.
+The workflow creates a draft with generated release notes, verifies the
+eight archives and `SHA256SUMS` against GitHub's digests, then publishes
+and calls the mirror workflow. A retry can resume an unchanged draft.
+Conflicting files stop publication. Tags such as `v0.2.1-rc1` do not publish.
+
+For a rehearsal, run **Publish PollyDB tag** manually on master. Manual runs
+use the source version from `v.mod` and stop after archive validation.
+For a single platform, run **CI** with `scope=release-binaries` and choose
+a `release_platform`. The full matrix covers Linux x86_64 and ARM64, macOS
+Intel and Apple silicon, and Windows x86_64.
 
 - `pollydb-<tag>-<platform>-<arch>.tar.gz` (ZIP on Windows): `polly` and
   `pollyd` only, plus their runtime libraries and notices.
@@ -89,7 +108,7 @@ before advancing `website/release.txt` on master. Both language pages
 read this file, with embedded v0.2.0 links as a fallback. The site uses
 [CNB](https://cnb.cool/bullsoft/pollydb) and
 [GitHub](https://github.com/guweigang/pollydb/releases) for the same binaries.
-Run `python3 scripts/test_release_sync.py` for offline tests or
+Run `python3 -m unittest discover -s scripts -p 'test_*.py'` for offline tests or
 `python3 scripts/release_sync.py verify` for a full download check.
 
 To exercise the same packaging checks on a branch before tagging, run the
