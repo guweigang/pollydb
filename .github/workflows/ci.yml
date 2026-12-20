@@ -26,6 +26,7 @@ on:
         options:
           - all
           - linux
+          - linux-arm64
           - macos-arm64
           - macos-x86_64
           - windows
@@ -62,6 +63,8 @@ jobs:
           ${{ fromJSON(
             inputs.scope == 'release-binaries' && inputs.release_platform == 'linux' &&
               '[{"name":"Linux x64","os":"ubuntu-24.04","v_flags":""}]' ||
+            inputs.scope == 'release-binaries' && inputs.release_platform == 'linux-arm64' &&
+              '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm","v_flags":""}]' ||
             inputs.scope == 'release-binaries' && inputs.release_platform == 'macos-arm64' &&
               '[{"name":"macOS Apple silicon","os":"macos-15","v_flags":""}]' ||
             inputs.scope == 'release-binaries' && inputs.release_platform == 'macos-x86_64' &&
@@ -69,7 +72,7 @@ jobs:
             inputs.scope == 'release-binaries' && inputs.release_platform == 'windows' &&
               '[{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
             inputs.scope == 'release-binaries' &&
-              '[{"name":"Linux x64","os":"ubuntu-24.04","v_flags":""},{"name":"macOS Apple silicon","os":"macos-15","v_flags":""},{"name":"macOS Intel","os":"macos-15-intel","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
+              '[{"name":"Linux x64","os":"ubuntu-24.04","v_flags":""},{"name":"Linux ARM64","os":"ubuntu-24.04-arm","v_flags":""},{"name":"macOS Apple silicon","os":"macos-15","v_flags":""},{"name":"macOS Intel","os":"macos-15-intel","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
             (inputs.scope == 'windows-agentview' || inputs.scope == 'windows-full') &&
               '[{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
             '[{"name":"Linux x64","os":"ubuntu-latest","v_flags":""},{"name":"macOS","os":"macos-latest","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]'
@@ -250,7 +253,12 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == Linux && "${{ inputs.scope }}" == release-binaries ]]; then
             # Do not limit release packages to the GitHub runner's CPU instruction set.
-            sed -i 's/-march=native/-march=x86-64/g' .ci-deps/usearch/CMakeLists.txt
+            case "$RUNNER_ARCH" in
+              ARM64) baseline=armv8-a ;;
+              X64) baseline=x86-64 ;;
+              *) echo "Unsupported Linux architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+            esac
+            sed -i "s/-march=native/-march=$baseline/g" .ci-deps/usearch/CMakeLists.txt
           fi
           cmake -S .ci-deps/usearch -B .ci-deps/usearch-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \

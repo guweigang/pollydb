@@ -302,8 +302,9 @@ def main():
     platform_name = "macos" if system == "Darwin" else system.lower()
     package = f"pollydb-{args.tag}-{platform_name}-{arch}"
     suffix = ".exe" if system == "Windows" else ""
+    linux_cpu = {"x86_64": "x86-64", "arm64": "ARM64"}.get(arch, arch)
     requirements = {
-        "Linux": "Built and tested on Ubuntu 24.04 (x86-64) with glibc.",
+        "Linux": f"Built and tested on Ubuntu 24.04 ({linux_cpu}) with glibc.",
         "Darwin": "Built and tested on macOS 15. The executables are ad-hoc signed.",
         "Windows": "Built and tested on Windows x64. Requires the Microsoft Visual C++ x64 runtime.",
     }
