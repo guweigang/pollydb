@@ -60,8 +60,11 @@ Run the **CI** workflow with `scope=release-binaries` and an existing
 - `pollydb-desktop-<tag>-windows-x86_64.zip`: portable `PollyDB.exe` with
   its matching local `polly.exe`, `pollyd.exe`, and runtime DLLs.
 
-Desktop ZIPs are extracted and smoke-tested before upload. Tags predating the
-desktop app still produce headless archives. No package includes AgentView or
+Desktop ZIPs are extracted and smoke-tested before upload. The macOS gate also
+checks that every non-system dynamic library resolves inside the app, then
+uses `psql` to write and read a row through the extracted `pollyd`.
+For local release packaging, put `psql` on `PATH` or set `PSQL` to its path.
+Tags predating the desktop app still produce headless archives. No package includes AgentView or
 other demos. The workflow uploads separate Actions artifacts by default; turn
 on `publish_release_assets` to attach them to an existing GitHub Release after
 all selected builds pass. Existing release assets are not overwritten.
