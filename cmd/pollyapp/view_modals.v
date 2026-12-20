@@ -406,8 +406,8 @@ fn build_new_db_card(app &PollyApp, p ThemePalette, frame ui.Rect) (f64, f64, ui
 		}),
 		modal_close_x_button(p, w),
 		ui.label('newdb-lbl-name', '数据库名称', ui.rect(20, 52, w - 40, 18), modal_label_style(p)),
-		ui.text_field_with_change_and_submit('newdb-name', '例如: app_dev', d.name, 'btn-newdb-create',
-			ui.rect(20, 72, w - 40, 30), modal_field_box(p), modal_input_style(p), 0),
+		ui.text_field_with_change_and_submit('newdb-name', 'btn-newdb-create', '例如: app_dev',
+			d.name, ui.rect(20, 72, w - 40, 30), modal_field_box(p), modal_input_style(p), 0),
 		ui.label('newdb-lbl-engine', '存储引擎', ui.rect(20, 110, w - 40, 18), modal_label_style(p)),
 		modal_choice_button(p, 'newdb-engine-pollytree', 'PollyTree 目录仓库', ui.rect(20,
 			130, 180, 28), is_tree),
@@ -457,9 +457,9 @@ fn build_bootstrap_card(app &PollyApp, p ThemePalette, frame ui.Rect) (f64, f64,
 		ui.text_field_with_change('boot-user', 'admin', b.username, ui.rect(20, 116, w - 40,
 			30), modal_field_box(p), modal_input_style(p), 0),
 		ui.label('boot-lbl-pass', '管理员密码', ui.rect(20, 154, w - 40, 18), modal_label_style(p)),
-		ui.with_secure_entry(ui.text_field_with_change_and_submit('boot-pass', '输入密码',
-			b.password, 'btn-bootstrap-submit', ui.rect(20, 174, w - 40, 30), modal_field_box(p),
-			modal_input_style(p), 0)),
+		ui.with_secure_entry(ui.text_field_with_change_and_submit('boot-pass',
+			'btn-bootstrap-submit', '输入密码', b.password, ui.rect(20, 174, w - 40, 30),
+			modal_field_box(p), modal_input_style(p), 0)),
 	]
 
 	if b.error_msg != '' {

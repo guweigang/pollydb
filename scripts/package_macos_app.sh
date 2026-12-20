@@ -7,7 +7,7 @@ cd "$ROOT_DIR"
 APP_NAME="PollyDB"
 BUNDLE_ID="org.bullsoft.pollydb"
 APP_VERSION="$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([^']*\)'.*/\1/p" v.mod | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.1.0}"
+APP_VERSION="${APP_VERSION:-0.2.0}"
 
 BUILD_DIR="$ROOT_DIR/build"
 APP_DIR="$BUILD_DIR/${APP_NAME}.app"

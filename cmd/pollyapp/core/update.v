@@ -5,7 +5,7 @@ import os
 import strconv
 import x.json2
 
-pub const app_version = $d('pollyapp_version', '0.1.0')
+pub const app_version = $d('pollyapp_version', '0.2.0')
 pub const app_website_url = 'https://pollydb.com'
 pub const app_bullsoft_url = 'https://www.bullsoft.org'
 pub const app_copyright = 'Copyright © Bullsoft.org'

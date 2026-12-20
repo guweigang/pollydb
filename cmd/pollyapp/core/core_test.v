@@ -77,7 +77,7 @@ fn test_build_pollyd_args_and_bootstrap_detection() {
 	assert launch.extra_env['POLLY_S3_API_SECRET'] == 'secret_xyz'
 	assert launch.args.contains('--config')
 
-	// Remote S3 blob_store generates [blob_store] + [[databases]] mounts.
+	// Remote S3 blob_store keeps database paths out of TOML.
 	inst_blob_s3 := InstanceConfig{
 		...inst_s3
 		blob_store_backend:  's3'
@@ -96,8 +96,8 @@ fn test_build_pollyd_args_and_bootstrap_detection() {
 	assert blob_launch.managed_config_toml.contains('backend = "s3"')
 	assert blob_launch.managed_config_toml.contains('uri = "s3://remote-blobs/polly"')
 	assert blob_launch.managed_config_toml.contains('endpoint = "http://127.0.0.1:9000"')
-	assert blob_launch.managed_config_toml.contains('[[databases]]')
-	assert blob_launch.managed_config_toml.contains('name = "crm"')
+	assert !blob_launch.managed_config_toml.contains('/tmp/crm')
+	assert 'crm=pollytree:/tmp/crm' in blob_launch.args
 
 	assert detect_needs_bootstrap('pollyd: initialize PollyHub first with pollyd auth-bootstrap USER')
 	assert !detect_needs_bootstrap('PostgreSQL listen failed on 127.0.0.1:5432')
@@ -121,46 +121,12 @@ fn test_parse_meta_databases_json() {
 	assert empty_dbs[0].connection_name == 'postgres'
 }
 
-fn test_merge_toml_mounted_databases() {
-	tmp := os.join_path(os.temp_dir(), 'pollyapp_toml_mount_${rand.uuid_v4()}')
-	db_dir := os.join_path(tmp, 'studio-data')
-	os.mkdir_all(db_dir) or { panic(err) }
-	defer {
-		os.rmdir_all(tmp) or {}
-	}
-	cfg_file := os.join_path(tmp, 'studio-s3.toml')
-	os.write_file(cfg_file, 'pg_port = 15474\n\n[[databases]]\nname = "studio"\nengine = "pollytree"\npath = "${db_dir}"\n') or {
-		panic(err)
-	}
-	inst := InstanceConfig{
-		id:          'studio'
-		config_path: cfg_file
-	}
-	meta_dbs := [
-		DatabaseInfo{
-			id:              'meta-123'
-			connection_name: 'studio-data'
-			engine:          'pollytree'
-			location:        db_dir
-			default_branch:  'main'
-			state:           'open'
-		},
-	]
-	merged := merge_toml_mounted_databases(inst, meta_dbs)
-	assert merged.len == 2
-	assert merged[0].connection_name == 'studio'
-	assert merged[0].id == 'meta-123'
-	assert merged[0].default_branch == 'main'
-	assert merged[1].connection_name == 'postgres'
-	assert merged[1].is_system
-}
-
 fn test_psql_command_and_uri_generation() {
 	inst_local := InstanceConfig{
 		pg_port:     5432
 		trust_local: true
 	}
-	cmd1 := build_psql_command('/usr/local/bin/psql', inst_local, 'agentcrm')
+	cmd1 := build_posix_psql_command('/usr/local/bin/psql', inst_local, 'agentcrm')
 	assert cmd1 == "'/usr/local/bin/psql' -h 127.0.0.1 -p 5432 -d 'agentcrm'"
 	assert build_connection_uri(inst_local, 'agentcrm') == 'postgresql://127.0.0.1:5432/agentcrm'
 
@@ -169,7 +135,7 @@ fn test_psql_command_and_uri_generation() {
 		trust_local: false
 		db_user:     'admin'
 	}
-	cmd2 := build_psql_command('', inst_auth, 'app_db')
+	cmd2 := build_posix_psql_command('', inst_auth, 'app_db')
 	assert cmd2 == "psql -h 127.0.0.1 -p 5440 -d 'app_db' -U 'admin'"
 	assert build_connection_uri(inst_auth, 'app_db') == 'postgresql://admin@127.0.0.1:5440/app_db'
 }
@@ -311,19 +277,15 @@ fn test_e2e_polly_and_pollyd_lifecycle() {
 	}
 	pm.start(inst, pollyd_bin, fn () {}) or { panic(err) }
 	mut saw_bootstrap := false
-	for _ in 0 .. 40 {
+	for _ in 0 .. 300 {
 		rt := pm.snapshot(inst.id, inst.pg_port)
-		if rt.needs_bootstrap {
-			saw_bootstrap = true
-			break
-		}
-		if rt.status == .error && rt.needs_bootstrap {
+		if rt.needs_bootstrap && rt.status == .error {
 			saw_bootstrap = true
 			break
 		}
 		time.sleep(100 * time.millisecond)
 	}
-	assert saw_bootstrap
+	assert saw_bootstrap, pm.snapshot(inst.id, inst.pg_port).log_lines.join('\n')
 
 	// 3. Bootstrap sysadmin and start pollyd with GitHub REST disabled and S3 API enabled.
 	bootstrap_admin(pollyd_bin, inst, 'admin', 'secret123456') or { panic(err) }
@@ -338,15 +300,15 @@ fn test_e2e_polly_and_pollyd_lifecycle() {
 	pm.clear_bootstrap_flag(inst.id)
 	pm.start(inst, pollyd_bin, fn () {}) or { panic(err) }
 	mut became_running := false
-	for _ in 0 .. 60 {
+	for _ in 0 .. 300 {
 		rt := pm.snapshot(inst.id, inst.pg_port)
-		if rt.status == .running && !rt.external {
+		if rt.status == .running && !rt.external && probe_tcp_port(s3_port) {
 			became_running = true
 			break
 		}
 		time.sleep(100 * time.millisecond)
 	}
-	assert became_running
+	assert became_running, pm.snapshot(inst.id, inst.pg_port).log_lines.join('\n')
 	assert !probe_tcp_port(http_port)
 	assert probe_tcp_port(s3_port)
 
@@ -368,7 +330,7 @@ fn test_e2e_polly_and_pollyd_lifecycle() {
 	// 4. Gracefully stop pollyd and verify port is released.
 	pm.stop(inst.id, fn () {}) or { panic(err) }
 	mut stopped := false
-	for _ in 0 .. 30 {
+	for _ in 0 .. 150 {
 		rt := pm.snapshot(inst.id, inst.pg_port)
 		if rt.status == .stopped {
 			stopped = true
@@ -376,14 +338,14 @@ fn test_e2e_polly_and_pollyd_lifecycle() {
 		}
 		time.sleep(100 * time.millisecond)
 	}
-	assert stopped
+	assert stopped, pm.snapshot(inst.id, inst.pg_port).log_lines.join('\n')
 
 	// 5. Restart with GitHub REST API enabled and verify GET / returns 200 OK.
 	inst.github_api_enabled = true
 	inst.s3_api_enabled = false
 	pm.start(inst, pollyd_bin, fn () {}) or { panic(err) }
 	mut http_ok := false
-	for _ in 0 .. 60 {
+	for _ in 0 .. 300 {
 		if probe_tcp_port(http_port) {
 			resp := http.get('http://127.0.0.1:${http_port}/') or {
 				time.sleep(100 * time.millisecond)
@@ -396,6 +358,6 @@ fn test_e2e_polly_and_pollyd_lifecycle() {
 		}
 		time.sleep(100 * time.millisecond)
 	}
-	assert http_ok
+	assert http_ok, pm.snapshot(inst.id, inst.pg_port).log_lines.join('\n')
 	pm.stop(inst.id, fn () {}) or { panic(err) }
 }

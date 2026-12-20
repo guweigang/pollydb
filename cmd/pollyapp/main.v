@@ -170,6 +170,22 @@ fn handle_event(event string) {
 		'insp-new-branch' {
 			app.inspector.new_branch_name = ui.text('insp-new-branch')
 		}
+		'insp-branch-select' {
+			target := ui.text('insp-branch-select').trim_space()
+			if target != '' && target != app.inspector.active_branch {
+				handle_inspector_switch_branch_to(mut app, target)
+			}
+		}
+		'insp-s3-branch-select' {
+			target := ui.text('insp-s3-branch-select').trim_space()
+			if target != '' && target != app.inspector.active_branch {
+				app.inspector.active_branch = target
+				app.inspector.selected_s3_row = -1
+				app.inspector.confirm_delete_s3 = false
+				app.set_inspector_feedback('', false)
+				app.load_inspector_s3_files()
+			}
+		}
 		'insp-s3-prefix' {
 			app.inspector.s3_prefix = ui.text('insp-s3-prefix')
 		}
@@ -629,7 +645,7 @@ fn submit_bootstrap_and_start(mut app PollyApp) {
 
 fn handle_inspector_component_event(mut app PollyApp, event string) bool {
 	frame := ui.bounds()
-	sheet_cfg := inspector_sheet_config(app, frame, [], -1)
+	sheet_cfg := inspector_sheet_config(app, frame, [], 1)
 	if new_size := ui.sheet_size_from_pointer(sheet_cfg, event) {
 		app.inspector.width = if new_size > 820 { 820.0 } else { new_size }
 		return true
@@ -664,9 +680,6 @@ fn handle_inspector_component_event(mut app PollyApp, event string) bool {
 			match te.kind {
 				.select_row {
 					app.inspector.selected_branch_row = te.row
-					if te.row >= 0 && te.row < app.inspector.branches.len {
-						app.inspector.active_branch = app.inspector.branches[te.row].name
-					}
 				}
 				.hover_row {
 					app.inspector.branch_hover_row = te.row
@@ -726,15 +739,32 @@ fn handle_inspector_switch_branch(mut app PollyApp) {
 		app.set_inspector_feedback('请先在表格中选中一个分支', true)
 		return
 	}
-	target := app.inspector.branches[idx].name
+	handle_inspector_switch_branch_to(mut app, app.inspector.branches[idx].name)
+}
+
+fn handle_inspector_switch_branch_to(mut app PollyApp, target string) {
 	db := app.inspected_database()
 	core.switch_branch(app.bins.polly, app.current_instance(), db.location, target) or {
 		app.set_inspector_feedback('切换分支失败: ${err}', true)
 		return
 	}
 	app.inspector.active_branch = target
+	for i, b in app.inspector.branches {
+		if b.name == target {
+			app.inspector.selected_branch_row = i
+			break
+		}
+	}
 	app.set_inspector_feedback('已切换活跃分支为 ${target}', false)
 	app.load_inspector_branches()
+}
+
+fn handle_scroll(id string) {
+	if id == ui.data_table_body_id('inspector-branches-table')
+		|| id == ui.data_table_body_id('inspector-history-table')
+		|| id == ui.data_table_body_id('inspector-s3-table') {
+		ui.request_refresh()
+	}
 }
 
 fn handle_inspector_s3_upload(mut app PollyApp) {
@@ -981,6 +1011,23 @@ fn run_ui_self_test() ! {
 			ui.validate_element_tree(tree) or {
 				return error('theme=${theme} inspector=${tab}: ${err}')
 			}
+			// Verify sheet body has non-zero hit-testable height and data tables keep persistent scrollbars.
+			probe := inspector_sheet_config(app, frame, [], 1)
+			sl := ui.sheet_layout(probe) or {
+				return error('sheet_layout failed: ${err}')
+			}
+			if sl.body.height < 200 {
+				return error('inspector sheet body height too small: ${sl.body.height}')
+			}
+			if tab == 'branches' {
+				tc := inspector_tab_bar_config(app, sl.content_width)
+				step := ui.tab_bar_update(tc, ui.tab_bar_tab_action('inspector-tabs', 's3')) or {
+					return error('tab_bar_update failed to switch to s3')
+				}
+				if !step.selected || step.state.selected != 's3' {
+					return error('tab_bar_update did not select s3')
+				}
+			}
 		}
 		app.inspector.open = false
 	}
@@ -998,6 +1045,7 @@ fn main() {
 	mut app := get_app()
 	app.init()
 	ui.on_key(handle_key)
+	ui.on_scroll(handle_scroll)
 	ui.on_window_ready(fn (handle voidptr) {
 		mut a := get_app()
 		platform_install_tray_window_hooks(handle, a.assets.win_icon_path)

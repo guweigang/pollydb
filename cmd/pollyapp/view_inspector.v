@@ -3,8 +3,22 @@ module main
 import cmd.pollyapp.core
 import ui
 
-fn inspector_ui_theme(is_dark bool) ui.ComponentTheme {
-	return ui.component_theme_default_set().theme(is_dark)
+fn inspector_ui_theme(p ThemePalette) ui.ComponentTheme {
+	return ui.ComponentTheme{
+		background:         p.main_bg
+		foreground:         p.title_text
+		muted:              if p.is_dark { u32(0x2a2a2e) } else { u32(0xf3f4f6) }
+		muted_foreground:   p.muted_text
+		border:             p.sidebar_border
+		primary:            p.btn_primary_bg
+		primary_foreground: p.btn_primary_text
+		success:            p.status_running
+		success_foreground: 0xffffff
+		warning:            p.status_starting
+		warning_foreground: 0x111827
+		danger:             p.status_error
+		danger_foreground:  0xffffff
+	}
 }
 
 fn inspector_sheet_config(app &PollyApp, frame ui.Rect, body_children []ui.Element, content_height f64) ui.SheetConfig {
@@ -38,7 +52,7 @@ fn inspector_sheet_config(app &PollyApp, frame ui.Rect, body_children []ui.Eleme
 		close_on_backdrop: true
 		close_on_escape:   true
 		backdrop:          .dim
-		theme:             inspector_ui_theme(p.is_dark)
+		theme:             inspector_ui_theme(p)
 	}
 }
 
@@ -56,7 +70,7 @@ fn inspector_tab_bar_config(app &PollyApp, body_w f64) ui.TabBarConfig {
 		variant: .segmented
 		fill:    true
 		size:    .medium
-		theme:   inspector_ui_theme(p.is_dark)
+		theme:   inspector_ui_theme(p)
 	}
 }
 
@@ -132,7 +146,7 @@ fn inspector_branches_table_config(app &PollyApp, frame ui.Rect) ui.DataTableCon
 			'暂无分支记录'
 		}
 		size:            .small
-		theme:           inspector_ui_theme(p.is_dark)
+		theme:           inspector_ui_theme(p)
 	}
 }
 
@@ -193,7 +207,7 @@ fn inspector_history_table_config(app &PollyApp, frame ui.Rect) ui.DataTableConf
 		column_dividers: true
 		empty_text:      '暂无变更历史'
 		size:            .small
-		theme:           inspector_ui_theme(p.is_dark)
+		theme:           inspector_ui_theme(p)
 	}
 }
 
@@ -261,8 +275,61 @@ fn inspector_s3_table_config(app &PollyApp, frame ui.Rect) ui.DataTableConfig {
 			'当前分支暂无 S3 文件，点击「上传文件...」添加'
 		}
 		size:            .small
-		theme:           inspector_ui_theme(p.is_dark)
+		theme:           inspector_ui_theme(p)
 	}
+}
+
+fn build_scrollable_data_table(cfg ui.DataTableConfig) ?ui.Element {
+	layout := ui.data_table_layout(cfg)
+	el := ui.data_table(cfg) or { return none }
+	body_id := ui.data_table_body_id(cfg.id)
+	needs_h_scroll := layout.content_width > layout.body.width + 0.5
+	mode := if needs_h_scroll { ui.ScrollMode.both } else { ui.ScrollMode.vertical_only }
+	return patch_scroll_element(el, body_id, mode)
+}
+
+fn patch_scroll_element(el ui.Element, target_id string, mode ui.ScrollMode) ui.Element {
+	if el.kind == .scroll && el.id == target_id {
+		return ui.Element{
+			...el
+			persistent_scrollbars: true
+			scroll_mode:           mode
+		}
+	}
+	if el.children.len == 0 {
+		return el
+	}
+	mut next_children := []ui.Element{cap: el.children.len}
+	for ch in el.children {
+		next_children << patch_scroll_element(ch, target_id, mode)
+	}
+	return ui.Element{
+		...el
+		children: next_children
+	}
+}
+
+fn inspector_branch_options(app &PollyApp) ([]string, string) {
+	mut opts := []string{}
+	for b in app.inspector.branches {
+		if b.name != '' && b.name !in opts {
+			opts << b.name
+		}
+	}
+	db := app.inspected_database()
+	cur := if app.inspector.active_branch != '' {
+		app.inspector.active_branch
+	} else if db.default_branch != '' {
+		db.default_branch
+	} else {
+		'main'
+	}
+	if opts.len == 0 {
+		opts << cur
+	} else if cur !in opts {
+		opts.insert(0, cur)
+	}
+	return opts, cur
 }
 
 fn build_inspector_sheet(app &PollyApp, frame ui.Rect) []ui.Element {
@@ -270,10 +337,14 @@ fn build_inspector_sheet(app &PollyApp, frame ui.Rect) []ui.Element {
 		return []ui.Element{}
 	}
 	p := app.palette()
-	probe := inspector_sheet_config(app, frame, [], -1)
+	// Pass content_height > 0 so sheet_spec sets has_body=true and computes the real body height.
+	probe := inspector_sheet_config(app, frame, [], 1)
 	layout := ui.sheet_layout(probe) or { return []ui.Element{} }
 	body_w := layout.content_width
-	body_h := layout.body.height
+	body_h := if layout.body.height > 120 { layout.body.height } else { 360.0 }
+	// Keep sheet body content inside the viewport so the outer sheet does not add a nested scrollbar;
+	// scrolling lives inside each DataTable with visible scrollbars.
+	inner_h := if body_h > 32 { body_h - 16.0 } else { body_h }
 
 	tab_cfg := inspector_tab_bar_config(app, body_w)
 	tab_el := ui.tab_bar(tab_cfg) or { return []ui.Element{} }
@@ -281,7 +352,7 @@ fn build_inspector_sheet(app &PollyApp, frame ui.Rect) []ui.Element {
 
 	mut body := [tab_el]
 	y := tab_h + 12.0
-	avail_h := if body_h > y + 20 { body_h - y } else { 260.0 }
+	avail_h := if inner_h > y + 80 { inner_h - y } else { 260.0 }
 
 	if app.inspector.tab_state.selected == 's3' {
 		body << build_inspector_s3_tab(app, p, body_w, y, avail_h)
@@ -289,7 +360,7 @@ fn build_inspector_sheet(app &PollyApp, frame ui.Rect) []ui.Element {
 		body << build_inspector_branches_tab(app, p, body_w, y, avail_h)
 	}
 
-	sheet_cfg := inspector_sheet_config(app, frame, body, body_h)
+	sheet_cfg := inspector_sheet_config(app, frame, body, inner_h)
 	sheet_el := ui.sheet(sheet_cfg) or { return []ui.Element{} }
 	return [sheet_el]
 }
@@ -310,22 +381,24 @@ fn build_inspector_branches_tab(app &PollyApp, p ThemePalette, w f64, top_y f64,
 	mut out := []ui.Element{}
 	mut y := top_y
 
-	// Row 1: New branch input + create + switch + refresh
-	input_w := if w > 320 { w - 256 } else { 110.0 }
-	out << ui.text_field_with_change_and_submit('insp-new-branch', '新分支名，如 feat/v2',
-		app.inspector.new_branch_name, 'btn-insp-create-branch', ui.rect(0, y, input_w,
+	// Row 1: Switch active branch via native dropdown + refresh
+	branch_opts, current_branch := inspector_branch_options(app)
+	out << ui.label('insp-switch-lbl', '切换分支', ui.rect(0, y + 5, 62, 18), modal_label_style(p))
+	drop_w := if w > 200 { w - 134 } else { 110.0 }
+	out << ui.dropdown('insp-branch-select', current_branch, branch_opts, ui.rect(66, y,
+		drop_w, 28), modal_field_box(p), modal_input_style(p))
+	out << modal_secondary_button(p, 'btn-insp-refresh-branches', ui.rect(w - 60, y, 60,
+		28), '刷新')
+	y += 36
+
+	// Row 2: Create new branch input + button
+	input_w := if w > 180 { w - 90 } else { 110.0 }
+	out << ui.text_field_with_change_and_submit('insp-new-branch', 'btn-insp-create-branch',
+		'基于当前分支新建，如 feat/v2', app.inspector.new_branch_name, ui.rect(0, y, input_w,
 		28), modal_field_box(p), modal_input_style(p), 0)
 	out << modal_primary_button(p, 'btn-insp-create-branch', ui.rect(input_w + 8, y, 82,
 		28), '+ 建分支')
-
-	has_sel := app.inspector.selected_branch_row >= 0
-		&& app.inspector.selected_branch_row < app.inspector.branches.len
-	mut switch_btn := toolbar_button(p, 'btn-insp-switch-branch', '切换分支', ui.rect(input_w + 98,
-		y, 82, 28), has_sel, false, 6)
-	out << switch_btn
-	out << modal_secondary_button(p, 'btn-insp-refresh-branches', ui.rect(w - 60, y, 60,
-		28), '刷新')
-	y += 38
+	y += 36
 
 	// Feedback line if error/notice
 	if app.inspector.feedback != '' {
@@ -337,12 +410,12 @@ fn build_inspector_branches_tab(app &PollyApp, p ThemePalette, w f64, top_y f64,
 		y += 22
 	}
 
-	rem_h := if avail_h > (y - top_y) + 120 { avail_h - (y - top_y) } else { 220.0 }
-	branches_h := rem_h * 0.52
-	history_h := rem_h - branches_h - 26.0
+	rem_h := if avail_h > (y - top_y) + 140 { avail_h - (y - top_y) } else { 220.0 }
+	branches_h := rem_h * 0.50
+	history_h := rem_h - branches_h - 28.0
 
-	if table_el := ui.data_table(inspector_branches_table_config(app, ui.rect(0, y, w,
-		branches_h)))
+	if table_el := build_scrollable_data_table(inspector_branches_table_config(app, ui.rect(0,
+		y, w, branches_h)))
 	{
 		out << table_el
 	}
@@ -351,8 +424,8 @@ fn build_inspector_branches_tab(app &PollyApp, p ThemePalette, w f64, top_y f64,
 	out << ui.label('insp-history-title', '最近变更历史', ui.rect(0, y, w, 18), modal_label_style(p))
 	y += 20.0
 
-	if hist_el := ui.data_table(inspector_history_table_config(app, ui.rect(0, y, w,
-		if history_h > 90 { history_h } else { 110.0 })))
+	if hist_el := build_scrollable_data_table(inspector_history_table_config(app, ui.rect(0,
+		y, w, if history_h > 90 { history_h } else { 110.0 })))
 	{
 		out << hist_el
 	}
@@ -414,23 +487,17 @@ fn build_inspector_s3_tab(app &PollyApp, p ThemePalette, w f64, top_y f64, avail
 
 	mut out := []ui.Element{}
 	mut y := top_y
-	branch_label := if app.inspector.active_branch != '' {
-		app.inspector.active_branch
-	} else {
-		'main'
-	}
+	branch_opts, current_branch := inspector_branch_options(app)
 
-	// Row 1: Branch badge + prefix filter + refresh
-	out << ui.label('insp-s3-branch-lbl', '分支: ${branch_label}', ui.rect(0, y + 5, 118,
-		20), ui.TextStyle{
-		color: p.pill_gh_text
-		size:  12
-		bold:  true
-	})
-	filter_w := if w > 220 { w - 190 } else { 90.0 }
-	out << ui.text_field_with_change_and_submit('insp-s3-prefix', '前缀筛选，如 docs/',
-		app.inspector.s3_prefix, 'btn-insp-refresh-s3', ui.rect(122, y, filter_w, 28),
-		modal_field_box(p), modal_input_style(p), 0)
+	// Row 1: Branch dropdown selector + prefix filter + refresh
+	branch_drop_w := 136.0
+	out << ui.dropdown('insp-s3-branch-select', current_branch, branch_opts, ui.rect(0,
+		y, branch_drop_w, 28), modal_field_box(p), modal_input_style(p))
+	filter_x := branch_drop_w + 8.0
+	filter_w := if w > filter_x + 120 { w - filter_x - 68.0 } else { 90.0 }
+	out << ui.text_field_with_change_and_submit('insp-s3-prefix', 'btn-insp-refresh-s3',
+		'前缀筛选，如 docs/', app.inspector.s3_prefix, ui.rect(filter_x, y, filter_w,
+		28), modal_field_box(p), modal_input_style(p), 0)
 	out << modal_secondary_button(p, 'btn-insp-refresh-s3', ui.rect(w - 60, y, 60, 28),
 		'刷新')
 	y += 36
@@ -461,7 +528,9 @@ fn build_inspector_s3_tab(app &PollyApp, p ThemePalette, w f64, top_y f64, avail
 	}
 
 	table_h := if avail_h > (y - top_y) + 120 { avail_h - (y - top_y) } else { 200.0 }
-	if table_el := ui.data_table(inspector_s3_table_config(app, ui.rect(0, y, w, table_h))) {
+	if table_el := build_scrollable_data_table(inspector_s3_table_config(app, ui.rect(0,
+		y, w, table_h)))
+	{
 		out << table_el
 	}
 	return out

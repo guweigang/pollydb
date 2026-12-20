@@ -63,7 +63,7 @@ if ($RcTool -and (Test-Path $RcPath)) {
     $ResourceDir = Split-Path -Parent $RcPath
     if ($ReleaseTag) {
         $ResourceVersion = ($Version -replace '\.', ',') + ',0'
-        $Resource = (Get-Content -Raw $RcPath).Replace('0,1,0,0', $ResourceVersion).Replace('0.1.0', $Version)
+        $Resource = (Get-Content -Raw $RcPath).Replace('0,2,0,0', $ResourceVersion).Replace('0.2.0', $Version)
         $RcPath = Join-Path $BuildDir 'pollyapp-release.rc'
         Set-Content -Path $RcPath -Value $Resource -Encoding ascii
     }

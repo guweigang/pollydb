@@ -1,5 +1,5 @@
 Module {
 	name: 'pollydb'
 	description: 'Foundational prolly database storage primitives in V'
-	version: '0.1.0'
+	version: '0.2.0'
 }

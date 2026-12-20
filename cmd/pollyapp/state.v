@@ -522,9 +522,7 @@ fn (mut app PollyApp) open_inspector(initial_tab string) {
 	app.inspector.feedback = ''
 	app.inspector.feedback_is_err = false
 	app.load_inspector_branches()
-	if app.inspector.tab_state.selected == 's3' {
-		app.load_inspector_s3_files()
-	}
+	app.load_inspector_s3_files()
 }
 
 fn (app &PollyApp) inspected_database_by_name(name string) core.DatabaseInfo {

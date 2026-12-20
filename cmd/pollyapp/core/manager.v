@@ -72,7 +72,7 @@ fn toml_quote(s string) string {
 	return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
 }
 
-pub fn render_managed_s3_toml(inst InstanceConfig, local_dbs []DatabaseInfo) string {
+pub fn render_managed_s3_toml(inst InstanceConfig) string {
 	http_val := if inst.github_api_enabled { inst.http_addr.trim_space() } else { 'off' }
 	region := if inst.s3_api_region.trim_space() != '' {
 		inst.s3_api_region.trim_space()
@@ -101,12 +101,7 @@ pub fn render_managed_s3_toml(inst InstanceConfig, local_dbs []DatabaseInfo) str
 		if cache_dir != '' {
 			out += 'cache_dir = ${toml_quote(cache_dir)}\n'
 		}
-		for db in local_dbs {
-			if db.is_system || db.engine != 'pollytree' || db.location == '' {
-				continue
-			}
-			out += '\n[[databases]]\nname = ${toml_quote(db.connection_name)}\nengine = "pollytree"\npath = ${toml_quote(db.location)}\n'
-		}
+
 	} else {
 		out += '\n[blob_store]\nbackend = "local"\n'
 	}
@@ -125,9 +120,17 @@ pub fn build_pollyd_launch_with_dbs(inst InstanceConfig, local_dbs []DatabaseInf
 		args << os.abs_path(expand_home(cfg_path))
 	} else if inst.s3_api_enabled {
 		managed_path = inst.managed_config_path()
-		managed_toml = render_managed_s3_toml(inst, local_dbs)
+		managed_toml = render_managed_s3_toml(inst)
 		args << '--config'
 		args << managed_path
+		if inst.effective_blob_store_backend() == 's3' {
+			// Pass the live Meta selection only for this shared-prefix process.
+			for db in local_dbs {
+				if !db.is_system && db.engine == 'pollytree' && db.location != '' && !db.location.starts_with('s3://') {
+					args << ['--db', db.connection_name + '=pollytree:' + db.location]
+				}
+			}
+		}
 		secret := if inst.s3_api_secret_key.trim_space() != '' {
 			inst.s3_api_secret_key.trim_space()
 		} else {
@@ -408,7 +411,7 @@ pub fn (mut pm ProcessManager) start_with_databases(inst InstanceConfig, pollyd_
 	validate_instance_config(inst)!
 	if inst.s3_api_enabled && inst.config_path.trim_space() == ''
 		&& inst.effective_blob_store_backend() == 's3' {
-		has_tree := local_dbs.any(!it.is_system && it.engine == 'pollytree' && it.location != '')
+		has_tree := local_dbs.any(!it.is_system && it.engine == 'pollytree' && it.location != '' && !it.location.starts_with('s3://'))
 		if !has_tree {
 			return error('使用远端 S3 Blob Store 时需先至少创建一个本地 PollyTree 数据库')
 		}
@@ -494,11 +497,11 @@ pub fn (mut pm ProcessManager) start_with_databases(inst InstanceConfig, pollyd_
 
 fn (mut pm ProcessManager) watch_process(id string, pg_port int, mut p os.Process, log_path string, on_update fn ()) {
 	// Spawn stderr reader in parallel so neither pipe blocks.
-	spawn pm.drain_pipe(id, log_path, true, mut p, on_update)
-	spawn pm.drain_pipe(id, log_path, false, mut p, on_update)
+	stderr_reader := spawn pm.drain_pipe(id, log_path, true, mut p, on_update)
+	stdout_reader := spawn pm.drain_pipe(id, log_path, false, mut p, on_update)
 
 	// Poll port readiness while process stays alive.
-	for _ in 0 .. 80 {
+	for _ in 0 .. 300 {
 		if !p.is_alive() {
 			break
 		}
@@ -520,6 +523,10 @@ fn (mut pm ProcessManager) watch_process(id string, pg_port int, mut p os.Proces
 
 	p.wait()
 	exit_code := p.code
+	// Keep descriptors open until the readers have collected the last
+	// diagnostic, including auth-bootstrap from a short-lived daemon.
+	stderr_reader.wait()
+	stdout_reader.wait()
 	p.close()
 
 	pm.mu.@lock()
