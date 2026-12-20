@@ -15,11 +15,11 @@ concurrency:
 jobs:
   tests:
     if: github.repository == 'guweigang/pollydb' && !github.event.deleted
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/build.yml
 
   packages:
     if: github.repository == 'guweigang/pollydb' && !github.event.deleted
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/build.yml
     with:
       scope: release-binaries
       release_platform: all

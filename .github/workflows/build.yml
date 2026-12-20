@@ -1,0 +1,456 @@
+---
+name: Build and test PollyDB
+on:
+  workflow_call:
+    inputs:
+      scope:
+        type: string
+        default: full
+      release_tag:
+        type: string
+        default: ''
+      release_platform:
+        type: string
+        default: all
+      publish_release_assets:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  USEARCH_VERSION: v2.26.0
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  # Keep the V compiler and its bootstrap snapshot in sync across CI and releases.
+  VC_REVISION: 3514d2f0a91d0fb3c1ea44e6c9bf556853aea9b4
+  V_REVISION: 4f9b594405bf9466a3d44d0637765600b0c17f49
+  RELEASE_VMARKDOWN_REVISION: 599fbc89eb45c9c89a2297b45cdd46bc72012134
+  RELEASE_UI_REVISION: e913a50531b26799bc9bd5a0dd1990c546816024
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(
+            inputs.scope == 'release-binaries' && inputs.release_platform == 'linux' &&
+              '[{"name":"Linux x64","os":"ubuntu-24.04","v_flags":""}]' ||
+            inputs.scope == 'release-binaries' && inputs.release_platform == 'linux-arm64' &&
+              '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm","v_flags":""}]' ||
+            inputs.scope == 'release-binaries' && inputs.release_platform == 'macos-arm64' &&
+              '[{"name":"macOS Apple silicon","os":"macos-15","v_flags":""}]' ||
+            inputs.scope == 'release-binaries' && inputs.release_platform == 'macos-x86_64' &&
+              '[{"name":"macOS Intel","os":"macos-15-intel","v_flags":""}]' ||
+            inputs.scope == 'release-binaries' && inputs.release_platform == 'windows' &&
+              '[{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
+            inputs.scope == 'release-binaries' &&
+              '[{"name":"Linux x64","os":"ubuntu-24.04","v_flags":""},{"name":"Linux ARM64","os":"ubuntu-24.04-arm","v_flags":""},{"name":"macOS Apple silicon","os":"macos-15","v_flags":""},{"name":"macOS Intel","os":"macos-15-intel","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
+            (inputs.scope == 'windows-agentview' || inputs.scope == 'windows-full') &&
+              '[{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]' ||
+            '[{"name":"Linux x64","os":"ubuntu-latest","v_flags":""},{"name":"macOS","os":"macos-latest","v_flags":""},{"name":"Windows x64","os":"windows-latest","v_flags":"-cc clang-cl"}]'
+          ) }}
+
+    steps:
+      - name: Check out PollyTree
+        uses: actions/checkout@v7
+
+      - name: Select release or verification sources
+        if: inputs.scope == 'release-binaries'
+        id: release_sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp scripts/package_release.py "$RUNNER_TEMP/package_release.py"
+          if [[ -z "$RELEASE_TAG" && '${{ inputs.publish_release_assets }}' != true ]]; then
+            version=$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([0-9][0-9.]*\)'.*/\1/p" v.mod)
+            RELEASE_TAG="v$version"
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          else
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo 'Publishing requires an existing vX.Y.Z tag' >&2
+              exit 1
+            fi
+            git fetch --depth=1 origin "refs/tags/$RELEASE_TAG"
+            if [[ "$GITHUB_REF_TYPE" == tag && "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]]; then
+              echo "Release tag changed after checkout" >&2
+              exit 1
+            fi
+            git checkout --detach FETCH_HEAD
+          fi
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          git rev-parse HEAD
+          if [[ "$RUNNER_OS" != Linux && -d cmd/pollyapp ]]; then
+            case "$RUNNER_OS" in
+              macOS) test -f scripts/package_macos_app.sh ;;
+              Windows) test -f scripts/package_windows_app.ps1 ;;
+            esac
+            echo 'desktop=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure V module path
+        shell: bash
+        run: echo "VMODULES=${RUNNER_TEMP}/pollytree-vmarkdown" >> "${GITHUB_ENV}"
+
+      - name: Set up V (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "${RUNNER_TEMP}/v"
+          git -C "${RUNNER_TEMP}/v" fetch --depth=1 https://github.com/vlang/v.git "$V_REVISION"
+          git -C "${RUNNER_TEMP}/v" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/v"
+          git init vc
+          git -C vc fetch --depth=1 https://github.com/vlang/vc.git "$VC_REVISION"
+          git -C vc checkout --detach FETCH_HEAD
+          make latest_tcc latest_legacy
+          if ! make local=1; then
+            echo "V make failed after bootstrap; checking whether the compiler binary was produced" >&2
+            test -x "${RUNNER_TEMP}/v/v"
+          fi
+          "${RUNNER_TEMP}/v/v" version
+          echo "${RUNNER_TEMP}/v" >> "${GITHUB_PATH}"
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+
+      - name: Set up V (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installRoot = Join-Path $env:RUNNER_TEMP 'vlang'
+          git init $installRoot
+          git -C $installRoot fetch --depth=1 https://github.com/vlang/v.git $env:V_REVISION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $installRoot checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $makev = Join-Path $installRoot 'makev.bat'
+          $makevContent = Get-Content -Raw $makev
+          if ($makevContent -notmatch '-lbcrypt') {
+            $makevContent = $makevContent -replace '-ladvapi32 -lws2_32', '-ladvapi32 -lbcrypt -lws2_32'
+            Set-Content -NoNewline -Path $makev -Value $makevContent
+          }
+          Push-Location $installRoot
+          git init vc
+          git -C vc fetch --depth=1 https://github.com/vlang/vc.git $env:VC_REVISION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C vc checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmd /c makev.bat -msvc --local
+          $vBuildExitCode = $LASTEXITCODE
+          Pop-Location
+          if ($vBuildExitCode -ne 0) { exit $vBuildExitCode }
+          Add-Content -Path $env:GITHUB_PATH -Value $installRoot
+          & (Join-Path $installRoot 'v.exe') version
+
+      - name: Check out vmarkdown
+        uses: actions/checkout@v7
+        with:
+          repository: guweigang/vmarkdown
+          ref: ${{ inputs.scope == 'release-binaries' && env.RELEASE_VMARKDOWN_REVISION || '' }}
+          path: .ci-deps/vmarkdown
+
+      - name: Stage vmarkdown module (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "${VMODULES}/vmarkdown"
+          cp -R .ci-deps/vmarkdown/. "${VMODULES}/vmarkdown/"
+
+      - name: Stage vmarkdown module (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $moduleDir = Join-Path $env:VMODULES 'vmarkdown'
+          New-Item -ItemType Directory -Force $moduleDir | Out-Null
+          Copy-Item -Recurse -Force .ci-deps/vmarkdown/* $moduleDir
+
+      - name: Check out USearch ${{ env.USEARCH_VERSION }}
+        uses: actions/checkout@v7
+        with:
+          repository: unum-cloud/usearch
+          ref: ${{ env.USEARCH_VERSION }}
+          path: .ci-deps/usearch
+          submodules: recursive
+
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake ninja-build libsqlite3-dev libxxhash-dev
+
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        shell: bash
+        run: |
+          formulas=(ninja sqlite)
+          if [[ '${{ steps.release_sources.outputs.desktop }}' == true ]]; then formulas+=(libpq); fi
+          for formula in "${formulas[@]}"; do
+            if [[ -z "$(brew list --versions "$formula")" ]]; then
+              brew install "$formula"
+            fi
+          done
+          xxhash_prefix="$RUNNER_TEMP/xxhash"
+          mkdir -p "$RUNNER_TEMP/xxhash-src" "$xxhash_prefix"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz -o "$RUNNER_TEMP/xxhash.tar.gz"
+          echo "5738270935e7c3d38a79b3adf7c9692566ce7895a25f67de43ad52ab504acd32  $RUNNER_TEMP/xxhash.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/xxhash.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/xxhash-src"
+          make -C "$RUNNER_TEMP/xxhash-src" PREFIX="$xxhash_prefix" DISPATCH=1 \
+            install_libxxhash install_libxxhash.includes install_libxxhash.pc
+          cp "$RUNNER_TEMP/xxhash-src/LICENSE" "$xxhash_prefix/LICENSE"
+          echo "POLLY_RELEASE_XXHASH_PREFIX=$xxhash_prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix sqlite)/lib/pkgconfig:$xxhash_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$xxhash_prefix/lib/pkgconfig" pkg-config --modversion libxxhash
+
+      - name: Install native dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3[fts5]:x64-windows" xxhash:x64-windows
+          New-Item -ItemType Directory -Force thirdparty/native/include, thirdparty/native/lib, thirdparty/native/bin | Out-Null
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\include\sqlite3*.h" thirdparty/native/include/
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\include\xxhash.h" thirdparty/native/include/
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\lib\sqlite3.lib" thirdparty/native/lib/
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\lib\xxhash.lib" thirdparty/native/lib/
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\*.dll" thirdparty/native/bin/
+          Resolve-Path thirdparty/native/bin | ForEach-Object { $_.Path | Out-File -FilePath $env:GITHUB_PATH -Append }
+
+      - name: Build USearch C library (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux && "${{ inputs.scope }}" == release-binaries ]]; then
+            # Do not limit release packages to the GitHub runner's CPU instruction set.
+            case "$RUNNER_ARCH" in
+              ARM64) baseline=armv8-a ;;
+              X64) baseline=x86-64 ;;
+              *) echo "Unsupported Linux architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+            esac
+            sed -i "s/-march=native/-march=$baseline/g" .ci-deps/usearch/CMakeLists.txt
+          fi
+          cmake -S .ci-deps/usearch -B .ci-deps/usearch-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSEARCH_BUILD_LIB_C=ON \
+            -DUSEARCH_BUILD_TEST_CPP=OFF \
+            -DUSEARCH_BUILD_BENCH_CPP=OFF \
+            -DUSEARCH_BUILD_TEST_C=OFF \
+            -DUSEARCH_USE_NUMKONG=OFF
+          cmake --build .ci-deps/usearch-build --config Release
+          mkdir -p thirdparty/native/include thirdparty/native/lib
+          cp .ci-deps/usearch/c/usearch.h thirdparty/native/include/
+          find .ci-deps/usearch-build -type f \( -name 'libusearch_c.so' -o -name 'libusearch_c.dylib' \) \
+            -exec cp {} thirdparty/native/lib/ \;
+          test -f thirdparty/native/lib/libusearch_c.so || test -f thirdparty/native/lib/libusearch_c.dylib
+
+      - name: Build USearch C library (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S .ci-deps/usearch -B .ci-deps/usearch-build -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DUSEARCH_BUILD_LIB_C=ON `
+            -DUSEARCH_BUILD_TEST_CPP=OFF `
+            -DUSEARCH_BUILD_BENCH_CPP=OFF `
+            -DUSEARCH_BUILD_TEST_C=OFF `
+            -DUSEARCH_USE_NUMKONG=OFF
+          cmake --build .ci-deps/usearch-build --config Release
+          Copy-Item .ci-deps/usearch/c/usearch.h thirdparty/native/include/
+          $usearchLib = Get-ChildItem .ci-deps/usearch-build -Recurse -Filter *usearch_static_c.lib | Select-Object -First 1
+          if (-not $usearchLib) { throw "USearch static C library was not produced" }
+          Copy-Item $usearchLib.FullName thirdparty/native/lib/libusearch_static_c.lib
+          if ('${{ inputs.scope }}' -eq 'release-binaries') {
+            $usearchDll = Get-ChildItem .ci-deps/usearch-build -Recurse -Filter '*usearch_c.dll' | Select-Object -First 1
+            if (-not $usearchDll) { throw "USearch DLL was not produced" }
+            Copy-Item $usearchDll.FullName thirdparty/native/bin/libusearch_c.dll
+          }
+
+      - name: Set up clang-cl (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) {
+            $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+            if (-not (Test-Path (Join-Path $llvmBin 'clang-cl.exe'))) {
+              choco install llvm --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            $llvmBin >> $env:GITHUB_PATH
+          }
+
+      - name: Set up Rust for pgwire
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview'
+        shell: bash
+        run: |
+          if [[ "${{ inputs.scope }}" == release-binaries ]]; then
+            rustup toolchain install 1.100.1 --profile minimal
+            rustup default 1.100.1
+          else
+            rustup update stable
+            rustup default stable
+          fi
+          cargo --version
+
+      - name: Select the MSVC linker for Cargo (Windows)
+        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
+        shell: pwsh
+        run: |
+          # Git Bash also ships a link.exe, which is a different program.
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $linker)) { throw "MSVC linker not found: $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+
+      - name: Show toolchain versions
+        shell: bash
+        run: |
+          v version
+          cmake --version
+          pkg-config --version || true
+
+      - name: Build polly and pollyd
+        if: inputs.scope != 'release-binaries' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
+        shell: bash
+        run: |
+          v ${{ matrix.v_flags }} run scripts/build.v headless ${{ matrix.v_flags }} -d usearch
+
+      - name: Compare pollyd against PostgreSQL
+        if: runner.os == 'Linux' && inputs.scope != 'release-binaries'
+        shell: bash
+        run: |
+          sudo apt-get install --yes postgresql libpq-dev
+          python3 scripts/pgwire_compare.py
+          python3 scripts/pgsql_subset.py --check
+          python3 scripts/pgwire_auth.py
+          python3 scripts/pgwire_meta.py
+          python3 scripts/psql_describe.py
+          python3 scripts/pg_dump_roundtrip.py
+          python3 scripts/pg_dumpall_roundtrip.py
+          python3 scripts/instance_backup_roundtrip.py
+
+      - name: Run test suite with USearch enabled (Linux and macOS)
+        if: runner.os != 'Windows' && inputs.scope != 'release-binaries'
+        shell: bash
+        run: v run scripts/build.v test -d usearch
+
+      - name: Run test suite with USearch enabled (Windows)
+        if: runner.os == 'Windows' && inputs.scope != 'release-binaries' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
+        shell: pwsh
+        run: |
+          $env:VTMP = 'D:\v' + (New-Guid).ToString('N').Substring(0, 8)
+          New-Item -ItemType Directory -Force $env:VTMP | Out-Null
+          $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
+          $env:VJOBS = '2'
+          v -cc clang-cl run scripts/build.v test -cc clang-cl -d usearch
+
+      - name: Run AgentView test with USearch enabled (Windows diagnostic)
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-agentview'
+        shell: pwsh
+        run: |
+          $env:VTMP = 'D:\v' + (New-Guid).ToString('N').Substring(0, 8)
+          New-Item -ItemType Directory -Force $env:VTMP | Out-Null
+          $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
+          v -cc msvc -d usearch -stats agentview/agentview_test.v
+
+      - name: Build release polly and pollyd
+        if: inputs.scope == 'release-binaries'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) flags=(-cc cc) ;;
+            macOS) flags=(-cc cc -cflags '-Wl,-headerpad_max_install_names') ;;
+            Windows) flags=(-cc clang-cl) ;;
+          esac
+          v "${flags[@]}" run scripts/build.v polly "${flags[@]}" -d usearch
+          v "${flags[@]}" run scripts/build.v pollyd "${flags[@]}" -d usearch -d "pollyd_version=${RELEASE_TAG#v}"
+
+      - name: Package and verify the release binaries
+        if: inputs.scope == 'release-binaries'
+        shell: bash
+        run: |
+          set -euo pipefail
+          packer="$RUNNER_TEMP/package_release.py"
+          notices=()
+          if [[ '${{ steps.release_sources.outputs.desktop }}' == true ]]; then
+            notices=(--export-notices build/release-notices)
+          fi
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get install --yes patchelf postgresql libpq-dev
+              python3 "$packer" "$RELEASE_TAG" --pg-config "$(command -v pg_config)"
+              ;;
+            macOS) python3 "$packer" "$RELEASE_TAG" "${notices[@]}" ;;
+            Windows) python "$packer" "$RELEASE_TAG" "${notices[@]}" ;;
+          esac
+
+      - name: Upload verified headless archive
+        if: inputs.scope == 'release-binaries'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ runner.os }}-${{ runner.arch }}
+          path: dist/pollydb-${{ env.RELEASE_TAG }}-*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Check out pinned V UI for the desktop release
+        if: steps.release_sources.outputs.desktop == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: vlang/ui
+          ref: ${{ env.RELEASE_UI_REVISION }}
+          path: .ci-deps/ui
+
+      - name: Stage V UI for the release compiler
+        if: steps.release_sources.outputs.desktop == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          modules="$VMODULES"
+          if [[ "$RUNNER_OS" == Windows ]]; then modules="$(cygpath -u "$modules")"; fi
+          mkdir -p "$modules/ui"
+          cp -R .ci-deps/ui/. "$modules/ui/"
+          # The pinned V compiler predates this opt-in for -ownership builds.
+          sed '/^[[:space:]]*value_semantics: true[[:space:]]*$/d' .ci-deps/ui/v.mod > "$modules/ui/v.mod"
+          mkdir -p build/release-notices/ui
+          cp .ci-deps/ui/LICENSE build/release-notices/ui/
+
+      - name: Package and verify the macOS desktop app
+        if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          PSQL="$(brew --prefix libpq)/bin/psql"
+          export PSQL
+          bash scripts/package_macos_app.sh --release-tag "$RELEASE_TAG"
+
+      - name: Package and verify the Windows desktop app
+        if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package_windows_app.ps1 -ReleaseTag $env:RELEASE_TAG
+
+      - name: Verify desktop archive executable layout
+        if: steps.release_sources.outputs.desktop == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python "$RUNNER_TEMP/package_release.py" --verify-desktop dist/pollydb-desktop-"$RELEASE_TAG"-*.zip
+
+      - name: Upload verified desktop archive
+        if: steps.release_sources.outputs.desktop == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ runner.os }}-${{ runner.arch }}
+          path: dist/pollydb-desktop-${{ env.RELEASE_TAG }}-*.zip
+          if-no-files-found: error
+          compression-level: 0
