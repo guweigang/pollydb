@@ -207,10 +207,20 @@ h3 { font-size: 1.25rem; font-weight: 700; line-height: 1.4; letter-spacing: -.0
 .interfaces-grid { display: grid; grid-template-columns: .94fr 1.06fr; gap: clamp(1.8rem, 6vw, 6.25rem); }
 .interfaces-copy p:not(.eyebrow) { margin-block: 1rem 1.45rem; color: var(--dark-muted); }
 .interfaces-copy .text-link { margin-left: .7rem; }
-.release-downloads { margin-bottom: 1.2rem; scroll-margin-top: 6rem; }
-.release-downloads h3 { margin-bottom: .55rem; }
-.release-downloads ul { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin: 0; padding: 0; list-style: none; }
-.interfaces-copy .release-downloads .text-link { display: inline-block; margin-left: 0; padding-block: .15rem; }
+.release-downloads { scroll-margin-top: 5rem; padding-bottom: 0; }
+.release-downloads table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 2rem; text-align: left; }
+.release-downloads th, .release-downloads td { padding: .75rem .25rem; border-bottom: 1px solid var(--dark-rule); overflow-wrap: anywhere; }
+.release-downloads th span { color: var(--dark-muted); font: 400 .9rem/1.5 var(--mono); }
+.release-downloads thead span { display: block; }
+.release-downloads thead { color: var(--lime); }
+.release-downloads tbody tr:hover { background: var(--dark-surface); }
+.release-downloads td a { display: inline-block; padding-block: .4rem; font-family: var(--mono); }
+.release-downloads .actions { gap: 1.35rem; }
+.release-downloads p { color: var(--dark-muted); margin-top: 1rem; font-size: .94rem; }
+@media (max-width: 48rem) {
+  .release-downloads th span { display: block; font-size: .78rem; }
+  .release-downloads table { font-size: .88rem; }
+}
 .interface-demo { min-width: 0; border: 1px solid #4a6b5b; border-radius: .65rem; background: #153127; overflow: hidden; }
 .interface-tabs { display: flex; gap: .3rem; padding: 0 .8rem; border-bottom: 1px solid var(--dark-rule); }
 .interface-tabs button { padding: .75rem .65rem; border-bottom: 2px solid transparent; color: #bdd1c2; font: 600 .9rem/1.4 var(--mono); background: transparent; }
