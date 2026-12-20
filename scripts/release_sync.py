@@ -7,12 +7,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 GH = "https://api.github.com/repos/guweigang/pollydb"
 CNB = "https://cnb.cool/bullsoft/pollydb"
 API = "https://api.cnb.cool/bullsoft/pollydb/-/releases"
+BUILD = "https://api.cnb.cool/bullsoft/pollydb/-/build"
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = ROOT / "website/release.txt"
 
@@ -35,7 +37,9 @@ def packages(tag):
 
 def request(url, data=None, method=None):
     headers = {"Accept": "application/json"}
-    if url.startswith(API):
+    if url.startswith(BUILD + "/"):
+        headers["Authorization"] = "Bearer " + os.environ["CNB_TRIGGER_TOKEN"]
+    elif url.startswith(API):
         headers["Authorization"] = "Bearer " + os.environ["CNB_TOKEN"]
     elif url.startswith(GH) and os.getenv("GH_TOKEN"):
         headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
@@ -140,8 +144,29 @@ def mirror(release, assets, hashes):
     print(tag, "CNB verified", len(hashes), "assets")
 
 
+def trigger_mirror(tag):
+    result = request(BUILD + "/start", dict(
+        branch="main", event="api_trigger", sync="false",
+        title=f"Mirror PollyDB {tag}", env={"POLLY_RELEASE_TAG": tag}))
+    sn = result.get("sn", "")
+    if not result.get("success") or not re.fullmatch(r"[a-zA-Z0-9_-]+", sn):
+        raise RuntimeError("CNB did not accept the build")
+    print("CNB build", sn, flush=True)
+    deadline = time.monotonic() + 900
+    while time.monotonic() < deadline:
+        time.sleep(6)
+        status = request(BUILD + "/status/" + sn)["status"]
+        if status == "success":
+            print("CNB mirror completed", sn, flush=True)
+            return
+        if status.lower() in ("failed", "fail", "failure", "error", "canceled",
+                              "cancelled", "timeout", "stopped", "skipped"):
+            raise RuntimeError(f"CNB build {sn} ended with {status}")
+    raise TimeoutError(f"CNB build {sn} did not complete within 15 minutes")
+
+
 def run(mode):
-    if mode not in ("checksums", "mirror", "website", "verify"):
+    if mode not in ("checksums", "mirror", "website", "verify", "publish"):
         raise ValueError(mode)
     suffix = "tags/" + os.environ["RELEASE_TAG"] if mode == "checksums" else "latest"
     release = request(GH + "/releases/" + suffix)
@@ -149,6 +174,12 @@ def run(mode):
     version(tag)
     if mode != "checksums" and (release["draft"] or release["prerelease"]):
         raise ValueError("Stable releases only")
+    expected = os.getenv("POLLY_RELEASE_TAG")
+    if expected and tag != expected:
+        if mode == "mirror":
+            raise ValueError("Latest release changed during sync")
+        print("Skipping release that is not the latest stable version", expected)
+        return
     if mode == "website" and version(tag) <= version(VERSION.read_text().strip()):
         return
     assets = {a["name"]: a for a in release["assets"]}
@@ -173,13 +204,17 @@ def run(mode):
     hashes["SHA256SUMS"] = digest(manifest)
     if mode == "mirror":
         mirror(release, assets, hashes)
-    elif mode in ("website", "verify"):
+    elif mode in ("website", "verify", "publish"):
+        if mode == "publish":
+            trigger_mirror(tag)
         for name, value in hashes.items():
             url = f"{CNB}/-/releases/download/{tag}/{name}"
             if digest(download(url)) != value:
                 raise ValueError("Public CNB download mismatch " + name)
         print(tag, "public downloads verified")
-        if mode == "website":
+        if mode != "verify" and version(tag) > version(VERSION.read_text().strip()):
+            if request(GH + "/releases/latest")["tag_name"] != tag:
+                raise RuntimeError("Latest release changed before website update")
             VERSION.write_text(tag + "\n")
 
 

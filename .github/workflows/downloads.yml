@@ -3,21 +3,35 @@ on:
   schedule:
     - cron: '52 * * * *'
   workflow_dispatch:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      CNB_TRIGGER_TOKEN:
+        required: true
 permissions:
   contents: write
 concurrency:
   group: verified-downloads
 jobs:
   verify:
-    if: github.repository == 'guweigang/pollydb' && github.ref == 'refs/heads/master'
+    if: github.repository == 'guweigang/pollydb' && (github.ref == 'refs/heads/master' || (github.event_name == 'release' && !github.event.release.prerelease))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Verify anonymous CNB downloads against the GitHub release
+        with:
+          ref: master
+      - name: Trigger CNB, wait for this build and verify public downloads
         env:
+          POLLY_RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          CNB_TRIGGER_TOKEN: ${{ secrets.CNB_TRIGGER_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_sync.py ${{ github.event_name == 'workflow_dispatch' && 'verify' || 'website' }}
+        run: python3 scripts/release_sync.py ${{ github.event_name == 'schedule' && 'website' || 'publish' }}
       - name: Update the website version after verification
         run: |
           if ! git diff --quiet -- website/release.txt; then

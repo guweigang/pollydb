@@ -514,3 +514,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: python3 release-tools/scripts/release_sync.py checksums
+
+  sync-release:
+    needs: publish-release-assets
+    if: github.ref == 'refs/heads/master' && github.repository == 'guweigang/pollydb'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/downloads.yml
+    with:
+      tag: ${{ inputs.release_tag }}
+    secrets:
+      CNB_TRIGGER_TOKEN: ${{ secrets.CNB_TRIGGER_TOKEN }}
