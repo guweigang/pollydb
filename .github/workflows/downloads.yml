@@ -1,0 +1,28 @@
+name: Verify release mirrors
+on:
+  schedule:
+    - cron: '52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: verified-downloads
+jobs:
+  verify:
+    if: github.repository == 'guweigang/pollydb' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify anonymous CNB downloads against the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_sync.py ${{ github.event_name == 'workflow_dispatch' && 'verify' || 'website' }}
+      - name: Update the website version after verification
+        run: |
+          if ! git diff --quiet -- website/release.txt; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Refresh verified download version [skip ci]" -- website/release.txt
+            git push origin HEAD:master
+          fi

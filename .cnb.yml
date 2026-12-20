@@ -1,0 +1,10 @@
+main:
+  "crontab: 7,37 * * * *": &mirror
+    - name: mirror-release
+      docker:
+        image: python:3.12-bookworm
+      stages:
+        - name: Sync the latest stable GitHub release
+          script: python3 scripts/release_sync.py mirror
+  api_trigger: *mirror
+  web_trigger: *mirror

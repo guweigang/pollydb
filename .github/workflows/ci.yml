@@ -503,3 +503,14 @@ jobs:
             fi
           done
           gh release upload "$RELEASE_TAG" "${archives[@]}"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          path: release-tools
+          persist-credentials: false
+      - name: Publish SHA256SUMS once all eight packages are available
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 release-tools/scripts/release_sync.py checksums
