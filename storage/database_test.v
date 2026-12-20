@@ -1,6 +1,7 @@
 module storage
 
 import os
+import rand
 import time
 
 fn database_users_spec() !TypedTableSpec {
@@ -3646,13 +3647,15 @@ fn test_group_commit_high_throughput_profile() {
 	assert !durable.buffer_writes
 }
 
+// v test can rerun a failed batch file by file under the same VTMP. A worker
+// panic can leave a populated catalog behind, so each run needs its own root.
 fn test_snapshot_read_scheduler_queries_multiple_commit_versions_in_parallel() {
 	cfg := ChunkConfig{
 		min_size: 64
 		max_size: 128
 		mask:     0
 	}
-	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-read-scheduler')
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-read-scheduler-${rand.uuid_v4()}')
 	defer {
 		os.rmdir_all(dir) or {}
 	}
@@ -3709,7 +3712,7 @@ fn test_snapshot_read_scheduler_scans_multiple_commit_versions_in_parallel() {
 		max_size: 128
 		mask:     0
 	}
-	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-scan-scheduler')
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-scan-scheduler-${rand.uuid_v4()}')
 	defer {
 		os.rmdir_all(dir) or {}
 	}
@@ -3743,15 +3746,20 @@ fn test_snapshot_read_scheduler_scans_multiple_commit_versions_in_parallel() {
 	v2 := db.branch('main') or { panic(err) }
 
 	scheduler := db.snapshot_read_scheduler()
-	mut h1 := scheduler.scan_table_async(v1.commit_cid, 'users', 10)
-	mut h2 := scheduler.scan_table_async(v2.commit_cid, 'users', 10)
-	rows1 := h1.wait() or { panic(err) }
-	rows2 := h2.wait() or { panic(err) }
-	assert rows1.rows.len == 1
-	assert rows1.rows[0].primary_key.bytestr() == '001'
-	assert rows2.rows.len == 2
-	assert rows2.rows[0].primary_key.bytestr() == '001'
-	assert rows2.rows[1].primary_key.bytestr() == '002'
+	revision := read_catalog_snapshot(dir) or { panic(err) }
+	for _ in 0 .. 8 {
+		mut h1 := scheduler.scan_table_async(v1.commit_cid, 'users', 10)
+		mut h2 := scheduler.scan_table_async(v2.commit_cid, 'users', 10)
+		rows1 := h1.wait() or { panic(err) }
+		rows2 := h2.wait() or { panic(err) }
+		assert rows1.rows.len == 1
+		assert rows1.rows[0].primary_key.bytestr() == '001'
+		assert rows2.rows.len == 2
+		assert rows2.rows[0].primary_key.bytestr() == '001'
+		assert rows2.rows[1].primary_key.bytestr() == '002'
+	}
+	after := read_catalog_snapshot(dir) or { panic(err) }
+	assert after == revision
 }
 
 fn test_snapshot_read_scheduler_prefix_index_lookup_async() {
@@ -3760,7 +3768,7 @@ fn test_snapshot_read_scheduler_prefix_index_lookup_async() {
 		max_size: 128
 		mask:     0
 	}
-	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-prefix-scheduler')
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-prefix-scheduler-${rand.uuid_v4()}')
 	defer {
 		os.rmdir_all(dir) or {}
 	}
@@ -3829,7 +3837,7 @@ fn test_snapshot_read_scheduler_scans_table_from_primary_key() {
 		max_size: 128
 		mask:     0
 	}
-	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-scan-from')
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-scan-from-${rand.uuid_v4()}')
 	defer {
 		os.rmdir_all(dir) or {}
 	}
@@ -3882,7 +3890,7 @@ fn test_snapshot_read_scheduler_prefix_index_lookup_from_primary_key() {
 		max_size: 128
 		mask:     0
 	}
-	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-prefix-from')
+	dir := os.join_path(os.vtmp_dir(), 'pollydb-snapshot-prefix-from-${rand.uuid_v4()}')
 	defer {
 		os.rmdir_all(dir) or {}
 	}

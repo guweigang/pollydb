@@ -56,12 +56,17 @@ fn repository_lock_path(root_dir string, name string) !string {
 	directory := repository_layout_dir(root_dir)
 	mkdir_storage_path(directory)!
 	$if windows {
-		// real_path strips the extended prefix. The lock need not exist yet.
+		// Resolve the directory only. On Windows real_path opens its target
+		// with FILE_SHARE_READ. Opening the lock itself before retain() can
+		// deny another worker's write access even while it holds the mutex.
+		canonical := os.real_path(directory)
 		if directory.starts_with(r'\\?\') {
-			return os.join_path(extended_storage_path(os.real_path(directory))!, name)
+			return os.join_path(extended_storage_path(canonical)!, name)
 		}
+		return os.join_path(canonical, name)
+	} $else {
+		return os.real_path(os.join_path(os.real_path(directory), name))
 	}
-	return os.real_path(os.join_path(os.real_path(directory), name))
 }
 
 fn acquire_repository_io(root_dir string) !RepositoryIoGuard {

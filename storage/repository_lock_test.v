@@ -96,3 +96,40 @@ fn test_repository_io_isolates_other_repositories_and_serializes_aliases() ! {
 	// A backup that sees both names should acquire this repository once.
 	with_backup_sources([meta, alias], [], fn () ! {})!
 }
+
+fn resolve_repository_lock_repeatedly(root string, start chan bool) string {
+	_ := <-start
+	for _ in 0 .. 500 {
+		_ = repository_lock_path(root, 'repository.lock') or { return err.msg() }
+	}
+	return ''
+}
+
+fn acquire_repository_io_repeatedly(root string, start chan bool) string {
+	_ := <-start
+	for _ in 0 .. 500 {
+		mut guard := acquire_repository_io(root) or { return err.msg() }
+		guard.release()
+	}
+	return ''
+}
+
+fn test_repository_lock_resolution_does_not_block_windows_writers() ! {
+	$if windows {
+		root := os.join_path(os.vtmp_dir(), 'polly-lock-race-${rand.uuid_v4()}')
+		defer { os.rmdir_all(root) or {} }
+		mut initial := acquire_repository_io(root)!
+		initial.release()
+		start := chan bool{cap: 4}
+		mut workers := []thread string{}
+		for _ in 0 .. 2 {
+			workers << spawn resolve_repository_lock_repeatedly(root, start)
+			workers << spawn acquire_repository_io_repeatedly(root, start)
+		}
+		for _ in 0 .. workers.len {
+			start <- true
+		}
+		results := workers.wait()
+		assert results.all(it == ''), results.str()
+	}
+}
