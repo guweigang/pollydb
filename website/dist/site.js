@@ -80,3 +80,35 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     }, 1800);
   });
 }
+
+// Keep working, versioned links in the HTML when the version feed is unavailable.
+async function refreshDownloads() {
+  const section = document.querySelector('#download');
+  if (!section) return;
+  const title = section.querySelector('h2');
+  const current = title.textContent.match(/v\d+\.\d+\.\d+/)?.[0];
+  if (!current) return;
+  const feeds = [
+    'https://raw.githubusercontent.com/guweigang/pollydb/master/website/release.txt',
+    'https://cdn.jsdelivr.net/gh/guweigang/pollydb@master/website/release.txt'
+  ];
+  for (const feed of feeds) {
+    try {
+      const response = await fetch(feed, { signal: AbortSignal.timeout(4000), credentials: 'omit' });
+      if (!response.ok) continue;
+      const tag = (await response.text()).trim();
+      if (!/^v\d+\.\d+\.\d+$/.test(tag)) continue;
+      if (tag.localeCompare(current, 'en', { numeric: true }) <= 0) return;
+      for (const link of section.querySelectorAll('a[href]')) {
+        link.href = link.href.replaceAll(current, tag);
+      }
+      for (const el of [title, ...document.querySelectorAll('a[href="#download"]')]) {
+        el.textContent = el.textContent.replace(current, tag);
+      }
+      return;
+    } catch {
+      // Try the other host, then leave the embedded release intact.
+    }
+  }
+}
+refreshDownloads();

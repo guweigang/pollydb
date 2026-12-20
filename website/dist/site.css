@@ -308,3 +308,11 @@ h3 { font-size: 1.25rem; font-weight: 700; line-height: 1.4; letter-spacing: -.0
 }
 
 @media (min-width: 32.01rem) { .topology-peer-transfer { align-self: start; margin-top: 1.8rem; margin-bottom: 0; } }
+
+.mirrors, .checksum-links { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .2rem 1.15rem; }
+.mirrors a { display: inline-block; padding-block: .45rem; }
+.dark .mirrors a:first-child { color: var(--lime); }
+.dark .mirrors a:hover { text-decoration-thickness: 2px; }
+@media (max-width: 38rem) {
+  .release-downloads td .mirrors { display: flex; flex-direction: column; align-items: flex-start; gap: 0; }
+}

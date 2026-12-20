@@ -69,6 +69,26 @@ other demos. The workflow uploads separate Actions artifacts by default; turn
 on `publish_release_assets` to attach them to an existing GitHub Release after
 all selected builds pass. Existing release assets are not overwritten.
 macOS packages are ad-hoc signed, not notarized; Windows packages are not signed.
+
+### Release mirrors
+
+Once the eight archives are present, the publishing job generates `SHA256SUMS`
+from GitHub asset digests. Publish the GitHub release as the latest stable
+version. CNB checks it at minutes 07 and 37 each hour using the temporary
+pipeline token. It copies the Git tag, fast-forwards `main` when needed, and
+uploads only missing, verified archives and checksums. A conflicting tag,
+divergent branch or mismatched file stops the sync. Use CNB's web trigger to
+retry after resolving a conflict.
+
+At minute 52 each hour, **Verify release mirrors** checks newer releases by
+downloading the public CNB files and comparing them with GitHub. It updates
+`website/release.txt` on master only after verification. Both language pages
+read this file, with embedded v0.2.0 links as a fallback. The site uses
+[CNB](https://cnb.cool/bullsoft/pollydb) and
+[GitHub](https://github.com/guweigang/pollydb/releases) for the same binaries.
+Run `python3 scripts/test_release_sync.py` for offline tests or
+`python3 scripts/release_sync.py verify` for a full download check.
+
 To exercise the same packaging checks on a branch before tagging, run the
 workflow on that branch with `release_tag` blank and `publish_release_assets`
 off. The archive names use the version from `v.mod`; no tag or release is created.
