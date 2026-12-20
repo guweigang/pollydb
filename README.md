@@ -51,11 +51,11 @@ with `make agentview` or `make ai_pr_demo`; they go in `build/demos/`.
 ### Release packages
 
 Push a new stable `vX.Y.Z` tag from the intended master commit to GitHub.
-For example, to release v0.2.1 when ready:
+For example, to release v0.2.2 when ready:
 
 ```sh
-git tag -a v0.2.1 -m "PollyDB v0.2.1"
-git push github v0.2.1
+git tag -a v0.2.2 -m "PollyDB v0.2.2"
+git push github v0.2.2
 ```
 
 **Publish PollyDB tag** runs the test suite and the full packaging matrix.
@@ -105,7 +105,7 @@ tags, divergent history and mismatched attachments stop the sync.
 
 GitHub then downloads the public CNB files and verifies the SHA-256 digests
 before advancing `website/release.txt` on master. Both language pages
-read this file, with embedded v0.2.0 links as a fallback. The site uses
+read this file, with embedded release links as a fallback. The site uses
 [CNB](https://cnb.cool/bullsoft/pollydb) and
 [GitHub](https://github.com/guweigang/pollydb/releases) for the same binaries.
 Run `python3 -m unittest discover -s scripts -p 'test_*.py'` for offline tests or
