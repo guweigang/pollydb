@@ -72,17 +72,20 @@ macOS packages are ad-hoc signed, not notarized; Windows packages are not signed
 
 ### Release mirrors
 
-Once the eight archives are present, the publishing job generates `SHA256SUMS`
-from GitHub asset digests. Publish the GitHub release as the latest stable
-version. CNB checks it at minutes 07 and 37 each hour using the temporary
-pipeline token. It copies the Git tag, fast-forwards `main` when needed, and
-uploads only missing, verified archives and checksums. A conflicting tag,
-divergent branch or mismatched file stops the sync. Use CNB's web trigger to
-retry after resolving a conflict.
+The publishing job generates `SHA256SUMS` when all eight archives are present.
+Publishing a stable GitHub release or completing the release packaging workflow
+on master starts **Verify release mirrors**. It proceeds only for the latest
+stable release with all packages and checksums. If you upload files manually
+after publication, run **Verify release mirrors** on master to retry.
 
-At minute 52 each hour, **Verify release mirrors** checks newer releases by
-downloading the public CNB files and comparing them with GitHub. It updates
-`website/release.txt` on master only after verification. Both language pages
+GitHub uses the repository secret `CNB_TRIGGER_TOKEN` (restricted to
+`bullsoft/pollydb` with `repo-cnb-trigger:rw`) to start the CNB build and wait
+for its build number to report success. CNB uses its temporary pipeline token
+to mirror the tag, fast-forward main and upload missing files. Conflicting
+tags, divergent history and mismatched attachments stop the sync.
+
+GitHub then downloads the public CNB files and verifies the SHA-256 digests
+before advancing `website/release.txt` on master. Both language pages
 read this file, with embedded v0.2.0 links as a fallback. The site uses
 [CNB](https://cnb.cool/bullsoft/pollydb) and
 [GitHub](https://github.com/guweigang/pollydb/releases) for the same binaries.

@@ -166,7 +166,7 @@ def trigger_mirror(tag):
 
 
 def run(mode):
-    if mode not in ("checksums", "mirror", "website", "verify", "publish"):
+    if mode not in ("checksums", "mirror", "verify", "publish"):
         raise ValueError(mode)
     suffix = "tags/" + os.environ["RELEASE_TAG"] if mode == "checksums" else "latest"
     release = request(GH + "/releases/" + suffix)
@@ -179,8 +179,6 @@ def run(mode):
         if mode == "mirror":
             raise ValueError("Latest release changed during sync")
         print("Skipping release that is not the latest stable version", expected)
-        return
-    if mode == "website" and version(tag) <= version(VERSION.read_text().strip()):
         return
     assets = {a["name"]: a for a in release["assets"]}
     hashes = checksums(tag, assets)
@@ -204,7 +202,7 @@ def run(mode):
     hashes["SHA256SUMS"] = digest(manifest)
     if mode == "mirror":
         mirror(release, assets, hashes)
-    elif mode in ("website", "verify", "publish"):
+    elif mode in ("verify", "publish"):
         if mode == "publish":
             trigger_mirror(tag)
         for name, value in hashes.items():
