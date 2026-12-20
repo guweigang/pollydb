@@ -461,7 +461,7 @@ fn s3_api_etag_match(header string, etag string) bool {
 fn s3_api_get_object(req http.Request, root string, mut db storage.PersistentDatabase, location S3ApiLocation, mut transfer S3ApiTransfer) http.Response {
 	cid := db.s3_endpoint_snapshot(location.branch, location.commit) or { return s3_api_repository_error(req, err) }
 	object := db.s3_endpoint_object(cid, location.key) or { return s3_api_repository_error(req, err) }
-	return s3_api_serve_object(req, root, cid, object, mut transfer)
+	return s3_api_serve_object(req, root, cid, object, true, mut transfer)
 }
 
 fn studio_download(req http.Request, root string, query map[string]string, mut transfer S3ApiTransfer) http.Response {
@@ -481,7 +481,7 @@ fn studio_download(req http.Request, root string, query map[string]string, mut t
 		}
 		db.s3_endpoint_object(cid, key.bytestr()) or { return s3_api_repository_error(req, err) }
 	}
-	mut response := s3_api_serve_object(req, root, cid, object, mut transfer)
+	mut response := s3_api_serve_object(req, root, cid, object, false, mut transfer)
 	// Untrusted uploads must never become executable same-origin documents.
 	response.header.set(.content_type, 'application/octet-stream')
 	response.header.set(.content_disposition, 'attachment')
@@ -491,7 +491,7 @@ fn studio_download(req http.Request, root string, query map[string]string, mut t
 	return response
 }
 
-fn s3_api_serve_object(req http.Request, root string, cid string, object storage.S3EndpointObject, mut transfer S3ApiTransfer) http.Response {
+fn s3_api_serve_object(req http.Request, root string, cid string, object storage.S3EndpointObject, ranged_head bool, mut transfer S3ApiTransfer) http.Response {
 	if_match := s3_api_header(req, 'If-Match')
 	if if_match != '' && !s3_api_etag_match(if_match, object.etag) {
 		return s3_api_repository_error(req, error_with_code('object precondition failed', 412))
@@ -502,7 +502,9 @@ fn s3_api_serve_object(req http.Request, root string, cid string, object storage
 		return response
 	}
 	validator := s3_api_header(req, 'If-Range')
-	range := if req.method == .get && (validator == '' || validator == object.etag
+	// S3 HeadObject reports the selected length. Studio's metadata
+	// probe always needs the full size before it resumes a download.
+	range := if (req.method == .get || (ranged_head && req.method == .head)) && (validator == '' || validator == object.etag
 		|| (object.modified > 0 && validator == time.unix(object.modified).http_header_string())) {
 		s3_api_header(req, 'Range')
 	} else { '' }

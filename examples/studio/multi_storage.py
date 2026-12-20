@@ -33,7 +33,7 @@ def check_storage(web,base,sql,hybrid,state):
             link=web('blob?db=empty_db&schema=public&table=assets',dict(op='download',key={'id':'1'},column='payload'))
         else:
             link=web(path,dict(key=task['key'],op='download'))
-        with public.open(urllib.request.Request(base+link['head'],method='HEAD'),timeout=12) as r:
+        with public.open(urllib.request.Request(base+link['head'],method='HEAD',headers={'Range':'bytes=2-8'}),timeout=12) as r:
             assert int(r.headers['content-length'])==len(data)
         refused(lambda:public.open(base+link['get'].replace('empty_db','studio')))
         with public.open(urllib.request.Request(base+link['get'],headers={'Range':'bytes=2-8'}),timeout=12) as r:
