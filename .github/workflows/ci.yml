@@ -16,7 +16,7 @@ on:
           - windows-full
           - release-binaries
       release_tag:
-        description: Existing release tag for the binary build
+        description: Existing release tag (leave blank to verify the selected ref without publishing)
         type: string
         default: ''
       release_platform:
@@ -29,6 +29,10 @@ on:
           - macos-arm64
           - macos-x86_64
           - windows
+      publish_release_assets:
+        description: Attach verified archives to the existing GitHub Release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +48,7 @@ env:
   VC_REVISION: 3514d2f0a91d0fb3c1ea44e6c9bf556853aea9b4
   V_REVISION: 4f9b594405bf9466a3d44d0637765600b0c17f49
   RELEASE_VMARKDOWN_REVISION: 599fbc89eb45c9c89a2297b45cdd46bc72012134
+  RELEASE_UI_REVISION: e913a50531b26799bc9bd5a0dd1990c546816024
 
 jobs:
   test:
@@ -74,19 +79,34 @@ jobs:
       - name: Check out PollyTree
         uses: actions/checkout@v7
 
-      - name: Check out the tagged release sources
+      - name: Select release or verification sources
         if: inputs.scope == 'release-binaries'
+        id: release_sources
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "release_tag must be an existing vX.Y.Z tag" >&2
-            exit 1
-          fi
           cp scripts/package_release.py "$RUNNER_TEMP/package_release.py"
-          git fetch --depth=1 origin "refs/tags/$RELEASE_TAG"
-          git checkout --detach FETCH_HEAD
+          if [[ -z "$RELEASE_TAG" && '${{ inputs.publish_release_assets }}' != true ]]; then
+            version=$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([0-9][0-9.]*\)'.*/\1/p" v.mod)
+            RELEASE_TAG="v$version"
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          else
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo 'Publishing requires an existing vX.Y.Z tag' >&2
+              exit 1
+            fi
+            git fetch --depth=1 origin "refs/tags/$RELEASE_TAG"
+            git checkout --detach FETCH_HEAD
+          fi
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
           git rev-parse HEAD
+          if [[ "$RUNNER_OS" != Linux && -d cmd/pollyapp ]]; then
+            case "$RUNNER_OS" in
+              macOS) test -f scripts/package_macos_app.sh ;;
+              Windows) test -f scripts/package_windows_app.ps1 ;;
+            esac
+            echo 'desktop=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Configure V module path
         shell: bash
@@ -308,11 +328,11 @@ jobs:
           cmake --version
           pkg-config --version || true
 
-      - name: Build command-line tools
+      - name: Build polly and pollyd
         if: inputs.scope != 'release-binaries' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-agentview')
         shell: bash
         run: |
-          v ${{ matrix.v_flags }} run scripts/build.v build ${{ matrix.v_flags }} -d usearch
+          v ${{ matrix.v_flags }} run scripts/build.v headless ${{ matrix.v_flags }} -d usearch
 
       - name: Compare pollyd against PostgreSQL
         if: runner.os == 'Linux' && inputs.scope != 'release-binaries'
@@ -352,7 +372,7 @@ jobs:
           $env:PATH = "${env:GITHUB_WORKSPACE}\thirdparty\native\bin;${env:PATH}"
           v -cc msvc -d usearch -stats agentview/agentview_test.v
 
-      - name: Build the tagged polly and pollyd
+      - name: Build release polly and pollyd
         if: inputs.scope == 'release-binaries'
         shell: bash
         run: |
@@ -371,20 +391,103 @@ jobs:
         run: |
           set -euo pipefail
           packer="$RUNNER_TEMP/package_release.py"
+          notices=()
+          if [[ '${{ steps.release_sources.outputs.desktop }}' == true ]]; then
+            notices=(--export-notices build/release-notices)
+          fi
           case "$RUNNER_OS" in
             Linux)
               sudo apt-get install --yes patchelf postgresql libpq-dev
               python3 "$packer" "$RELEASE_TAG" --pg-config "$(command -v pg_config)"
               ;;
-            macOS) python3 "$packer" "$RELEASE_TAG" ;;
-            Windows) python "$packer" "$RELEASE_TAG" ;;
+            macOS) python3 "$packer" "$RELEASE_TAG" "${notices[@]}" ;;
+            Windows) python "$packer" "$RELEASE_TAG" "${notices[@]}" ;;
           esac
 
-      - name: Upload verified release archive
+      - name: Upload verified headless archive
         if: inputs.scope == 'release-binaries'
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ runner.os }}-${{ runner.arch }}
-          path: dist/pollydb-${{ inputs.release_tag }}-*
+          path: dist/pollydb-${{ env.RELEASE_TAG }}-*
           if-no-files-found: error
           compression-level: 0
+
+      - name: Check out pinned V UI for the desktop release
+        if: steps.release_sources.outputs.desktop == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: vlang/ui
+          ref: ${{ env.RELEASE_UI_REVISION }}
+          path: .ci-deps/ui
+
+      - name: Stage V UI for the release compiler
+        if: steps.release_sources.outputs.desktop == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          modules="$VMODULES"
+          if [[ "$RUNNER_OS" == Windows ]]; then modules="$(cygpath -u "$modules")"; fi
+          mkdir -p "$modules/ui"
+          cp -R .ci-deps/ui/. "$modules/ui/"
+          # The pinned V compiler predates this opt-in for -ownership builds.
+          sed '/^[[:space:]]*value_semantics: true[[:space:]]*$/d' .ci-deps/ui/v.mod > "$modules/ui/v.mod"
+          mkdir -p build/release-notices/ui
+          cp .ci-deps/ui/LICENSE build/release-notices/ui/
+
+      - name: Package and verify the macOS desktop app
+        if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/package_macos_app.sh --release-tag "$RELEASE_TAG"
+
+      - name: Package and verify the Windows desktop app
+        if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package_windows_app.ps1 -ReleaseTag $env:RELEASE_TAG
+
+      - name: Verify desktop archive executable layout
+        if: steps.release_sources.outputs.desktop == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python "$RUNNER_TEMP/package_release.py" --verify-desktop dist/pollydb-desktop-"$RELEASE_TAG"-*.zip
+
+      - name: Upload verified desktop archive
+        if: steps.release_sources.outputs.desktop == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ runner.os }}-${{ runner.arch }}
+          path: dist/pollydb-desktop-${{ env.RELEASE_TAG }}-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-release-assets:
+    if: inputs.scope == 'release-binaries' && inputs.publish_release_assets
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified archives from this run
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+
+      - name: Attach archives to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(release-assets/release-*/pollydb-"$RELEASE_TAG"-* release-assets/desktop-*/pollydb-desktop-"$RELEASE_TAG"-*.zip)
+          test "${#archives[@]}" -gt 0
+          existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          for archive in "${archives[@]}"; do
+            if grep -Fxq -- "${archive##*/}" <<< "$existing"; then
+              echo "Release asset already exists: ${archive##*/}" >&2
+              exit 1
+            fi
+          done
+          gh release upload "$RELEASE_TAG" "${archives[@]}"

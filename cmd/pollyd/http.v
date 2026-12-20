@@ -43,6 +43,14 @@ fn (handler RepositoryHttpHandler) dispatch(req http.Request) http.Response {
 	}
 	if handler.repositories.len > 0 || handler.registry != none {
 		path := req.url.all_before('?')
+		if req.method == .get && path == '/' {
+			mut resp := http.new_response(
+				status: .ok
+				body:   '{"service":"pollyd","status":"ok","health":"/health","repos":"/repos/pollytree/{database}"}'
+			)
+			resp.header = http.new_header(key: .content_type, value: 'application/json')
+			return resp
+		}
 		if req.method == .get && path == '/health' {
 			return http.new_response(status: .ok, body: '{"status":"ok"}')
 		}
@@ -92,6 +100,9 @@ fn start_repository_http(root_dir string, default_branch string, addr string) ! 
 }
 
 fn start_http(handler RepositoryHttpHandler, addr string) ! {
+	if addr in ['', 'off', 'none', 'disabled'] {
+		return
+	}
 	if handler.security == none && !addr.starts_with('127.0.0.1:') && !addr.starts_with('[::1]:') {
 		return error('trusted local HTTP requires a loopback address')
 	}

@@ -1,6 +1,8 @@
 # AgentView
 
-`agentview` is a standalone session exploration layer for local AI agent transcripts.
+`agentview` is an example application and search testbed for local AI agent
+transcripts, not part of the PollyDB release. Run `make agentview` from the
+repository root to build `build/demos/agentview` (`agentview.exe` on Windows).
 
 Goals:
 

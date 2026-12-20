@@ -3531,6 +3531,13 @@ fn (mut cli PollyDbCli) run_sidecar_audit_log() ! {
 	println(cli_render_sidecar_audit(entries))
 }
 
+struct CliBranchRecord {
+	name        string
+	head_commit string
+	is_default  bool
+	is_current  bool
+}
+
 fn (mut cli PollyDbCli) run_branches() ! {
 	ctx := cli.resolve_db_context(1, true)!
 	mut db := storage.PersistentDatabase.open(ctx.root_dir, ctx.branch)!
@@ -3538,6 +3545,27 @@ fn (mut cli PollyDbCli) run_branches() ! {
 		db.close() or {}
 	}
 	names := db.branch_names()
+	if cli.json_output {
+		repo_default := if cli_has_repository(ctx.root_dir) {
+			(cli_open_repository(ctx.root_dir) or {
+				storage.Repository{ default_branch: ctx.default_branch }
+			}).default_branch
+		} else {
+			ctx.default_branch
+		}
+		mut records := []CliBranchRecord{cap: names.len}
+		for name in names {
+			head := db.branch(name)!
+			records << CliBranchRecord{
+				name:        head.name
+				head_commit: head.commit_cid
+				is_default:  head.name == repo_default
+				is_current:  head.name == ctx.branch
+			}
+		}
+		println(json2.encode(records))
+		return
+	}
 	if names.len == 0 {
 		println(cli_empty('no branches', 'create one with `polly create-branch`'))
 		return
