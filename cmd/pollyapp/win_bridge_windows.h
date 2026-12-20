@@ -59,17 +59,17 @@ static void pollyapp_win_set_window_icon(HWND hwnd, const wchar_t *ico_path) {
     if (!hwnd || !ico_path || ico_path[0] == L'\0') return;
     HICON big = (HICON)LoadImageW(NULL, ico_path, IMAGE_ICON,
         GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_LOADFROMFILE);
-    HICON small = (HICON)LoadImageW(NULL, ico_path, IMAGE_ICON,
+    HICON small_icon = (HICON)LoadImageW(NULL, ico_path, IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
     if (big) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big);
         if (pollyapp_win_icon_big) DestroyIcon(pollyapp_win_icon_big);
         pollyapp_win_icon_big = big;
     }
-    if (small) {
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    if (small_icon) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
         if (pollyapp_win_icon_small) DestroyIcon(pollyapp_win_icon_small);
-        pollyapp_win_icon_small = small;
+        pollyapp_win_icon_small = small_icon;
     }
 }
 
