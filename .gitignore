@@ -8,8 +8,13 @@ thirdparty/native/
 
 # Local build outputs and copied binaries.
 /build/
+/dist/
 /scripts/build
 /scripts/build.exe
+/bin/polly
+/bin/polly.exe
+/bin/pollydb
+/bin/pollydb.exe
 bin/agentview
 bin/agentview_cli
 cmd/agentview_cli/agentview_cli

@@ -9,7 +9,23 @@ import storage
 import strconv
 import vsql
 
+const embedded_vmod = $embed_file('../../v.mod')
+
+fn pollyd_version_string() string {
+	for line in embedded_vmod.to_string().split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed.starts_with('version:') {
+			val := trimmed.all_after('version:').trim_space().trim("'\"")
+			if val != '' {
+				return val
+			}
+		}
+	}
+	return '0.1.0'
+}
+
 const usage = 'Usage:
+  pollyd --version
   pollyd auth-bootstrap USER  # reads the password from stdin
   pollyd auth-import DATABASE
   pollyd [--pg-port PORT] [--http-addr ADDR]
@@ -300,6 +316,10 @@ fn main() {
 	args := if os.args.len > 1 && os.args[1] == '--' { os.args[2..] } else { os.args[1..] }
 	if args.len > 0 && args[0] in ['-h', '--help', 'help'] {
 		println(usage)
+		return
+	}
+	if args.len > 0 && args[0] in ['-V', '--version', 'version'] {
+		println('pollyd ${pollyd_version_string()}')
 		return
 	}
 	if args.len > 0 && args[0] in ['blob-migrate', 'blob-gc'] {

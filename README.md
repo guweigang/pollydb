@@ -12,6 +12,7 @@ PollyDB is a project by [BullSoft (布尔软件)](https://www.bullsoft.org).
 - `agentview/`: a terminal browser for Codex-style session archives, used as a real-world testbed for query and search performance
 - `cmd/polly/`: CLI entry points for database operations
 - `cmd/pollyd/`: PostgreSQL listener and PollyLink HTTP API
+- `cmd/pollyapp/`: PollyDB desktop app for managing instances
 - `vsql/` and `pollysql/`: SQL engine and PollyDB storage adapter
 - `cmd/agentview_cli/`: CLI entry points for archive import, indexing, benchmarking, and browsing
 - `docs/`: design notes, performance roadmaps, and query-layer planning
@@ -23,22 +24,51 @@ at `$VMODULES/vmarkdown` or `~/.vmodules/vmarkdown` when `VMODULES` is unset.
 The native SQLite3 and xxHash dependencies and the optional USearch library are
 described in [thirdparty/README.md](thirdparty/README.md). SQLite3 must support FTS5.
 
+PollyDB ships three components: `polly` (CLI), `pollyd` (server), and
+PollyDB App (desktop instance manager, built as `pollyapp`). The headless
+release archives contain only the CLI and server; desktop packaging is separate.
+
 ```sh
-make                                      # build polly, pollyd, and AgentView
-make pollyd                               # build the server
-make ai_pr_demo                            # build the AI PR demo
-make test                                 # run the CI test selection
-make build V_ARGS='-prod -d usearch'       # build with USearch
-make test V_ARGS='-d usearch'              # test with USearch, as in CI
+make build                        # build polly, pollyd, and pollyapp into build/
+make headless                     # build only polly and pollyd (no desktop dependencies)
+make pollyapp-macos                # package build/PollyDB.app
+make pollyapp-windows              # package the portable Windows desktop ZIP
+make test V_ARGS='-d usearch'      # run the CI test selection with USearch
 ```
 
-Binaries go to `build/`. The `pollyd` build and the full test suite require
-Rust and Cargo to build the PostgreSQL listener. For a build without Make, run
-`v run scripts/build.v build` or `v run scripts/build.v test`. On Windows,
-use `clang-cl` with the MSVC SDK and libraries. Run
-`v -cc clang-cl run scripts/build.v build` and add `thirdparty/native/bin` to
-`PATH` before running executables or tests.
-Flags after the target are forwarded to the V commands that build or test PollyTree.
+The desktop build also needs [V UI](https://github.com/vlang/ui) at
+`$VMODULES/ui` (or `~/.vmodules/ui`) and its platform dependencies. The CLI,
+server, and full test suite require Rust and Cargo for the PostgreSQL listener.
+Without Make, use `v run scripts/build.v <target> [V flags]`. On Windows use
+`clang-cl` with the MSVC SDK and add `thirdparty/native/bin` to `PATH` before
+running executables or tests.
+
+AgentView and AI PR are examples, not release components. Build them explicitly
+with `make agentview` or `make ai_pr_demo`; they go in `build/demos/`.
+`make clean-demos` removes their generated binaries (including the old paths in
+`build/`) without touching databases, product binaries, or demo source.
+
+### Release packages
+
+Run the **CI** workflow with `scope=release-binaries` and an existing
+`release_tag` (`vX.Y.Z`). Select `release_platform=all` for the full matrix:
+
+- `pollydb-<tag>-<platform>-<arch>.tar.gz` (ZIP on Windows): `polly` and
+  `pollyd` only, plus their runtime libraries and notices.
+- `pollydb-desktop-<tag>-macos-{arm64,x86_64}.zip`: `PollyDB.app` with its
+  matching local `polly` and `pollyd` bundled inside.
+- `pollydb-desktop-<tag>-windows-x86_64.zip`: portable `PollyDB.exe` with
+  its matching local `polly.exe`, `pollyd.exe`, and runtime DLLs.
+
+Desktop ZIPs are extracted and smoke-tested before upload. Tags predating the
+desktop app still produce headless archives. No package includes AgentView or
+other demos. The workflow uploads separate Actions artifacts by default; turn
+on `publish_release_assets` to attach them to an existing GitHub Release after
+all selected builds pass. Existing release assets are not overwritten.
+macOS packages are ad-hoc signed, not notarized; Windows packages are not signed.
+To exercise the same packaging checks on a branch before tagging, run the
+workflow on that branch with `release_tag` blank and `publish_release_assets`
+off. The archive names use the version from `v.mod`; no tag or release is created.
 
 ## Project focus
 
@@ -98,7 +128,7 @@ polly register-schema ./agentview/codex_schema.yml
 This is the current schema control plane for PollyDB. It is ready for use for
 declared typed schema, but it is not yet a full migration/versioning system.
 
-## AgentView
+## AgentView Demo
 
 `agentview` imports local AI session archives into `pollydb`, builds search indexes, and provides a terminal UI for:
 
@@ -109,9 +139,10 @@ declared typed schema, but it is not yet a full migration/versioning system.
 Typical commands:
 
 ```bash
-agentview sync-codex
-agentview index-search
-agentview browse
+make agentview
+build/demos/agentview sync-codex
+build/demos/agentview index-search
+build/demos/agentview browse
 ```
 
 `agentview` is also the first real consumer of PollyDB's general FTS path. Its

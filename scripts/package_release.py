@@ -261,13 +261,37 @@ def make_archive(output_dir, work, package, suffix):
     return archive
 
 
+def verify_desktop_archive(archive):
+    with zipfile.ZipFile(archive) as package:
+        files = {Path(item.filename) for item in package.infolist() if not item.is_dir()}
+    if platform.system() == "Darwin":
+        bin_dir = Path("PollyDB.app/Contents/MacOS")
+        actual = {path.name for path in files if path.parent == bin_dir and not path.name.startswith("._")}
+        expected = {"PollyDB", "polly", "pollyd"}
+    else:
+        actual = {path.name for path in files if path.suffix.lower() == ".exe"}
+        expected = {"PollyDB.exe", "polly.exe", "pollyd.exe"}
+        if not {Path(name) for name in expected}.issubset(files):
+            raise RuntimeError(f"{archive}: Windows binaries must be alongside PollyDB.exe")
+    if actual != expected or any(
+        path.name.lower().lstrip("._").startswith(("agentview", "ai_pr_demo", "pollylink_sidecar")) for path in files
+    ):
+        raise RuntimeError(f"{archive}: unexpected desktop payload: {sorted(actual)}")
+    print(f"Verified desktop executables: {', '.join(sorted(expected))}; no demos")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", nargs="?")
     parser.add_argument("--verify-usearch", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, default=Path("dist"))
+    parser.add_argument("--export-notices", type=Path, help="copy bundled notices for the desktop package")
+    parser.add_argument("--verify-desktop", type=Path, help="verify the desktop ZIP executable layout")
     parser.add_argument("--pg-config", help="run the PostgreSQL comparison with the extracted pollyd")
     args = parser.parse_args()
+    if args.verify_desktop:
+        verify_desktop_archive(args.verify_desktop)
+        return
     if args.verify_usearch:
         smoke_test_usearch(args.verify_usearch)
         return
@@ -314,7 +338,17 @@ def main():
         archive = make_archive(args.output, work, package, suffix)
         extraction = work / "extracted"
         shutil.unpack_archive(archive, extraction)
-        smoke_test(extraction / package, suffix, args.pg_config)
+        extracted = extraction / package
+        expected = {binary.name for binary in binaries}
+        support = {"README.txt", "licenses", "lib"} if not suffix else {
+            "README.txt", "licenses", "sqlite3.dll", "xxhash.dll", "libusearch_c.dll",
+        }
+        if {item.name for item in extracted.iterdir()} != expected | support:
+            raise RuntimeError("Headless release has unexpected contents")
+        print(f"Verified headless payload: {', '.join(sorted(expected))}; no app or demos", flush=True)
+        smoke_test(extracted, suffix, args.pg_config)
+        if args.export_notices:
+            shutil.copytree(notices, args.export_notices, dirs_exist_ok=True)
         print(archive)
 
 

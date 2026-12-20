@@ -5,10 +5,13 @@ import os
 // V's generated C can refer to stdio functions as external symbols.
 #flag windows -llegacy_stdio_definitions
 
-const cli_sources = {
-	'polly':      'cmd/polly'
+const product_sources = {
+	'polly':    'cmd/polly'
+	'pollyd':   'cmd/pollyd'
+	'pollyapp': 'cmd/pollyapp'
+}
+const demo_sources = {
 	'agentview':  'cmd/agentview_cli'
-	'pollyd':     'cmd/pollyd'
 	'ai_pr_demo': 'cmd/ai_pr_demo'
 }
 const test_paths = [
@@ -24,7 +27,7 @@ const test_paths = [
 	'vsql/scan_test.v',
 	'cmd/',
 ]
-const usage = 'Usage: v run scripts/build.v <build|test|polly|agentview|pollyd|ai_pr_demo> [V build flags]'
+const usage = 'Usage: v run scripts/build.v <build|headless|test|polly|pollyd|pollyapp|agentview|ai_pr_demo> [V build flags]'
 
 fn main() {
 	if os.args.len < 2 || os.args[1] == '--help' {
@@ -55,32 +58,38 @@ fn run_target(target string, flags []string) ! {
 			args << test_paths
 			run_v(args)!
 		}
-		'build' {
-			build_cli('polly', flags)!
-			build_cli('agentview', flags)!
-			build_cli('pollyd', flags)!
+		'build', 'headless' {
+			build_pgwire()!
+			build_binary('polly', product_sources['polly'], 'build', flags)!
+			build_binary('pollyd', product_sources['pollyd'], 'build', flags)!
+			if target == 'build' {
+				build_binary('pollyapp', product_sources['pollyapp'], 'build', flags)!
+			}
 		}
 		else {
-			if target !in cli_sources {
+			if source := product_sources[target] {
+				if target in ['polly', 'pollyd'] {
+					build_pgwire()!
+				}
+				build_binary(target, source, 'build', flags)!
+			} else if source := demo_sources[target] {
+				build_binary(target, source, os.join_path('build', 'demos'), flags)!
+			} else {
 				return error('Unknown target ${target}\n${usage}')
 			}
-			build_cli(target, flags)!
 		}
 	}
 }
 
-fn build_cli(target string, flags []string) ! {
-	os.mkdir_all('build')!
+fn build_binary(target string, source string, output_dir string, flags []string) ! {
+	os.mkdir_all(output_dir)!
 	suffix := if os.user_os() == 'windows' { '.exe' } else { '' }
-	output := os.join_path('build', target + suffix)
+	output := os.join_path(output_dir, target + suffix)
 	mut args := flags.clone()
-	if target in ['polly', 'pollyd'] {
-		build_pgwire()!
-	}
-	if target in ['polly', 'pollyd'] || os.user_os() == 'windows' {
+	if target in product_sources || os.user_os() == 'windows' {
 		args = native_compiler_flags(flags)
 	}
-	args << ['-o', output, cli_sources[target]]
+	args << ['-o', output, source]
 	run_v(args)!
 }
 
