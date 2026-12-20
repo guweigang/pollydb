@@ -1,0 +1,59 @@
+name: Publish PollyDB tag
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  # Manual runs exercise the matrix without creating a tag or a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pollydb-tag-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: github.repository == 'guweigang/pollydb' && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+
+  packages:
+    if: github.repository == 'guweigang/pollydb' && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+    with:
+      scope: release-binaries
+      release_platform: all
+      release_tag: ${{ github.event_name == 'push' && github.ref_name || '' }}
+
+  release:
+    needs: [tests, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+      - name: Check archive inventory and compute SHA256SUMS
+        run: python3 scripts/publish_tag.py prepare release-assets
+      - name: Publish the verified draft and generated release notes
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/publish_tag.py publish release-assets
+
+  # GITHUB_TOKEN does not dispatch a second release.published workflow.
+  sync:
+    needs: release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/downloads.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      CNB_TRIGGER_TOKEN: ${{ secrets.CNB_TRIGGER_TOKEN }}

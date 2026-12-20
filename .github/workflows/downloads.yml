@@ -17,7 +17,11 @@ concurrency:
   group: verified-downloads
 jobs:
   verify:
-    if: github.repository == 'guweigang/pollydb' && (github.ref == 'refs/heads/master' || (github.event_name == 'release' && !github.event.release.prerelease))
+    if: >-
+      github.repository == 'guweigang/pollydb' &&
+      (github.ref == 'refs/heads/master' ||
+       (github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'push' && github.ref_type == 'tag' && inputs.tag == github.ref_name))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

@@ -3,7 +3,23 @@ name: CI
 
 on:
   push:
+    branches: ['**']
+    tags-ignore: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
+  workflow_call:
+    inputs:
+      scope:
+        type: string
+        default: full
+      release_tag:
+        type: string
+        default: ''
+      release_platform:
+        type: string
+        default: all
+      publish_release_assets:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       scope:
@@ -39,7 +55,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.release_tag }}-${{ inputs.release_platform }}
+  group: ci-${{ github.workflow }}-${{ inputs.scope }}-${{ github.ref }}-${{ inputs.release_tag }}-${{ inputs.release_platform }}
   cancel-in-progress: true
 
 env:
@@ -99,6 +115,10 @@ jobs:
               exit 1
             fi
             git fetch --depth=1 origin "refs/tags/$RELEASE_TAG"
+            if [[ "$GITHUB_REF_TYPE" == tag && "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]]; then
+              echo "Release tag changed after checkout" >&2
+              exit 1
+            fi
             git checkout --detach FETCH_HEAD
           fi
           echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
@@ -449,7 +469,8 @@ jobs:
         if: steps.release_sources.outputs.desktop == 'true' && runner.os == 'macOS'
         shell: bash
         run: |
-          export PSQL="$(brew --prefix libpq)/bin/psql"
+          PSQL="$(brew --prefix libpq)/bin/psql"
+          export PSQL
           bash scripts/package_macos_app.sh --release-tag "$RELEASE_TAG"
 
       - name: Package and verify the Windows desktop app
@@ -474,7 +495,7 @@ jobs:
           compression-level: 0
 
   publish-release-assets:
-    if: inputs.scope == 'release-binaries' && inputs.publish_release_assets
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'release-binaries' && inputs.publish_release_assets
     needs: test
     runs-on: ubuntu-latest
     permissions:
