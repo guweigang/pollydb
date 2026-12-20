@@ -99,7 +99,7 @@ pub fn (store BlobStore) bind_pinned(branch string, ticket string, mut pins Blob
 	}
 	// Sealing already verified immutable staging blocks. Link them into
 	// the store before syncing the manifest, without copying gigabytes.
-	os.mkdir_all(os.join_path(repository_layout_dir(store.root), blob_dir))!
+	mkdir_storage_path(os.join_path(repository_layout_dir(store.root), blob_dir))!
 	mut promoted := map[string]bool{}
 	for block in parts.blocks {
 		if block.digest in promoted { continue }

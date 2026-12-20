@@ -142,9 +142,10 @@ fn test_s3_database_binding_publishes_only_initialized_repository_and_is_idempot
 
 fn test_s3_v1_repository_mounts_and_upgrades_on_checkout_publication() ! {
 	temp := os.join_path(os.vtmp_dir(), 'polly-s3-upgrade-${rand.uuid_v4()}')
-	defer { os.rmdir_all(temp) or {} }
+	cleanup := s3_cache_path(temp)!
+	defer { os.rmdir_all(cleanup) or {} }
 	source := os.join_path(temp, 'source')
-	cache := os.join_path(temp, 'cache')
+	cache := os.join_path(temp, 'cache', 'nested'.repeat(12))
 	first_tree := Tree.build([KVPair{ key: 'key'.bytes(), value: 'before'.bytes() }],
 		ChunkConfig.default())!
 	mut local := PersistentRepository.init(source, 'main')!
@@ -172,7 +173,11 @@ fn test_s3_v1_repository_mounts_and_upgrades_on_checkout_publication() ! {
 	mut remote := S3MountedRepository.new(id, cache, store)!
 	before, root := remote.refresh(none)!
 	assert remote.read_seed_index(before)!.format_version == 1
+	assert repository_commits_path(root).len > 260
+	assert initial.snapshot.commit.cid in s3_cid_inventory(repository_commits_path(root), .commit)!
 	checkout := remote.checkout(root)!
+	assert initial.snapshot.commit.cid in s3_cid_inventory(repository_commits_path(checkout), .commit)!
+	assert first_tree.root.cid in s3_cid_inventory(repository_nodes_path(checkout), .node)!
 	mut write := PersistentRepository.open_default(checkout, 'main')!
 	new_tree := Tree.build([KVPair{ key: 'key'.bytes(), value: 'after'.bytes() }],
 		ChunkConfig.default())!
@@ -180,7 +185,7 @@ fn test_s3_v1_repository_mounts_and_upgrades_on_checkout_publication() ! {
 	write.close()!
 	remote.publish_checkout(checkout, before, map[string][]u8{})!
 	// The previous daemon only cached the v1 directory.
-	os.rm(os.join_path(cache, id, 'last-restored'))!
+	os.rm(os.join_path(os.dir(root), 'last-restored'))!
 	after, fresh := remote.refresh(before)!
 	current := remote.read_seed_index(after)!
 	assert current.format_version == s3_cid_index_version
@@ -195,7 +200,8 @@ fn test_s3_v1_repository_mounts_and_upgrades_on_checkout_publication() ! {
 
 fn test_s3_sync_preserves_historical_native_blobs_without_s3_keys() ! {
 	temp := os.join_path(os.vtmp_dir(), 'polly-sync-blob-${rand.uuid_v4()}')
-	defer { os.rmdir_all(temp) or {} }
+	cleanup := s3_cache_path(temp)!
+	defer { os.rmdir_all(cleanup) or {} }
 	root := os.join_path(temp, 'repo')
 	mut db := PersistentDatabase.init(root, 'main')!
 	db.register_table(TypedTableSpec.new(TableDef.new('assets', [
@@ -227,9 +233,30 @@ fn test_s3_sync_preserves_historical_native_blobs_without_s3_keys() ! {
 		allow_create_target: true
 	})!
 	assert result.status == 'applied'
-	mut remote := S3MountedRepository.new(id, os.join_path(temp, 'cache'), target)!
-	_, checkout := remote.refresh(none)!
+	cache := os.join_path(temp, 'cache', 'nested'.repeat(12))
+	mut remote := S3MountedRepository.new(id, cache, target)!
+	head, checkout := remote.refresh(none)!
+	assert blob_path(checkout, refs[0].digest).len > 260
+	assert os.base(os.dir(checkout)) == id
+	assert os.base(checkout) == head.digest
+	_, cached := remote.refresh(head)!
+	assert cached == checkout
+	transaction := remote.checkout(cached)!
+	assert BlobStore.new(transaction).get(refs[0])! == 'first'.bytes()
+	assert BlobStore.new(transaction).get(refs[1])! == 'next'.bytes()
 	store := BlobStore.new(checkout)
 	assert store.get(refs[0])! == 'first'.bytes()
 	assert store.get(refs[1])! == 'next'.bytes()
+}
+
+fn test_s3_cache_paths_preserve_volume_and_resolve_relative_components() ! {
+	$if windows {
+		assert s3_cache_path('C:/cache/tmp/../repo')! == r'\\?\C:\cache\repo'
+		assert s3_cache_path(r'\\server\share\cache')! == r'\\?\UNC\server\share\cache'
+		path := s3_cache_path('cache')!
+		assert path.starts_with(r'\\?\')
+		assert s3_cache_path(path)! == path
+	} $else {
+		assert s3_cache_path('cache')! == 'cache'
+	}
 }

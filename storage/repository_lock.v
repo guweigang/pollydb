@@ -54,7 +54,13 @@ fn (mut locks RepositoryLocks) forget(path string, mut entry RepositoryLockEntry
 
 fn repository_lock_path(root_dir string, name string) !string {
 	directory := repository_layout_dir(root_dir)
-	os.mkdir_all(directory)!
+	mkdir_storage_path(directory)!
+	$if windows {
+		// real_path strips the extended prefix. The lock need not exist yet.
+		if directory.starts_with(r'\\?\') {
+			return os.join_path(extended_storage_path(os.real_path(directory))!, name)
+		}
+	}
 	return os.real_path(os.join_path(os.real_path(directory), name))
 }
 

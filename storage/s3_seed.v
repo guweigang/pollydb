@@ -107,7 +107,7 @@ fn stage_s3_seed(source string, target string) ! {
 	for relative in s3_seed_paths(source)! {
 		from := os.join_path(repository_layout_dir(source), relative)
 		to := os.join_path(repository_layout_dir(target), relative)
-		os.mkdir_all(os.dir(to))!
+		mkdir_storage_path(os.dir(to))!
 		os.cp(from, to)!
 	}
 }
@@ -254,8 +254,8 @@ fn restore_s3_snapshot(mut store S3PublicationStore, publisher S3RepositoryPubli
 		index = S3SeedIndex{ ...index, files: files }
 		validate_s3_seed_index(index)!
 	}
-	parent := os.join_path(cache, publisher.repository_id)
-	os.mkdir_all(parent, mode: 0o700)!
+	parent := os.join_path(s3_cache_path(cache)!, publisher.repository_id)
+	mkdir_storage_path(parent, mode: 0o700)!
 	root := os.join_path(parent, snapshot.digest)
 	if os.exists(root) {
 		verify_s3_seed_repository(root, snapshot, index)!
@@ -264,13 +264,13 @@ fn restore_s3_snapshot(mut store S3PublicationStore, publisher S3RepositoryPubli
 	}
 	previous := previous_s3_cache_root(parent, snapshot.manifest.parent)!
 	staged := os.join_path(parent, '.restore-${rand.uuid_v4()}')
-	os.mkdir(staged, mode: 0o700)!
+	mkdir_s3_staging(staged)!
 	defer { os.rmdir_all(staged) or {} }
 	for file in index.files {
 		if previous != '' && file.path !in ['nodes.chunk', 'commits.chunk']
 			&& matches_s3_seed_file(previous, file) {
 			path := os.join_path(repository_layout_dir(staged), file.path)
-			os.mkdir_all(os.dir(path))!
+			mkdir_storage_path(os.dir(path))!
 			os.cp(os.join_path(repository_layout_dir(previous), file.path), path)!
 		} else {
 			write_s3_seed_file(mut store, publisher, staged, file)!
@@ -392,7 +392,7 @@ fn validate_s3_seed_index(index S3SeedIndex) ! {
 
 fn write_s3_seed_file(mut store S3PublicationStore, publisher S3RepositoryPublisher, root string, file S3SeedFile) ! {
 	path := os.join_path(repository_layout_dir(root), file.path)
-	os.mkdir_all(os.dir(path))!
+	mkdir_storage_path(os.dir(path))!
 	mut output := os.create(path)!
 	defer { output.close() }
 	mut remaining := file.size

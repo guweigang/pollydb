@@ -7,7 +7,7 @@ import rand
 // Besides avoiding torn metadata, the Windows staging implementation bypasses
 // the CRT write path, which can report zero-byte writes on hosted runners.
 fn atomic_write_bytes(path string, data []u8) ! {
-	os.mkdir_all(os.dir(path))!
+	mkdir_storage_path(os.dir(path))!
 	tmp_path := atomic_stage_path(path)
 	write_atomic_stage(tmp_path, data)!
 	atomic_replace_file(tmp_path, path) or {
@@ -22,7 +22,7 @@ fn atomic_stage_path(path string) string {
 }
 
 fn write_atomic_stage(path string, data []u8) ! {
-	os.mkdir_all(os.dir(path))!
+	mkdir_storage_path(os.dir(path))!
 	$if windows {
 		write_atomic_stage_windows(path, data)!
 	} $else {

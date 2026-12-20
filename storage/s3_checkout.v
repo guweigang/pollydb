@@ -14,7 +14,7 @@ mut:
 pub fn S3MountedRepository.new(repository_id string, cache string, store S3PublicationStore) !S3MountedRepository {
 	return S3MountedRepository{
 		publisher: S3RepositoryPublisher.new(repository_id)!
-		cache:     cache
+		cache:     s3_cache_path(cache)!
 		store:     store
 	}
 }
@@ -35,7 +35,7 @@ pub fn (mut remote S3MountedRepository) refresh(previous ?S3RepositorySnapshot) 
 
 pub fn (remote S3MountedRepository) checkout(root string) !string {
 	path := os.join_path(remote.cache, remote.publisher.repository_id, '.transaction-${rand.uuid_v4()}')
-	os.mkdir(path, mode: 0o700)!
+	mkdir_s3_staging(path)!
 	stage_s3_seed(root, path) or {
 		os.rmdir_all(path) or {}
 		return err
