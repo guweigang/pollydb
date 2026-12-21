@@ -49,6 +49,21 @@ pub fn (conn CatalogConnection) storage_engine() string {
 	return ''
 }
 
+// A single SELECT can join several virtual catalogs backed by the same
+// relations. Never carry this projection into another execution, even in a
+// transaction: DDL and savepoint rollback can both change the schema.
+pub fn (mut conn CatalogConnection) statement_relation_catalog() ![]CatalogRelation {
+	if !conn.projecting_relations {
+		return conn.relation_catalog()
+	}
+	if cached := conn.statement_relations {
+		return cached
+	}
+	relations := conn.relation_catalog()!
+	conn.statement_relations = relations
+	return relations
+}
+
 // relation_catalog projects table metadata from the current backend snapshot.
 pub fn (conn CatalogConnection) relation_catalog() ![]CatalogRelation {
 	if backend := conn.backend {

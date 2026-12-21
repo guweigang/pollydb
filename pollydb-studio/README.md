@@ -852,3 +852,24 @@ to check navigation and live translation on a seeded local preview.
 See [Studio pull requests](../docs/pull-requests.md) to configure pollyd and use
 the CLI for row discussions, reviews, conflict decisions and merges with this
 Studio review journal. The same guide covers optional signed webhook delivery.
+
+### Local read connection pool (Unix)
+
+Build the bridge with make studio-pg. In the existing launcher, after setting
+STUDIO_PG_CLIENT, STUDIO_MANAGEMENT_PASSFILE, STUDIO_AUTH_PGPORT and
+STUDIO_DB_USER, run the listener through the repository wrapper.
+
+```sh
+exec "$ROOT/scripts/with_studio_pool.sh" "$VHTTPD" --config "$PROJECT/vhttpd.toml"
+```
+
+The wrapper starts a libpq read pool on a private Unix socket and keeps the
+vhttpd PID. Pool keys contain name and database OID. Each checkout explicitly
+selects the branch and starts a repeatable-read, read-only transaction. Only
+successful transaction ends allow reuse. A failed handshake can fall back to
+a dedicated connection before any application queries. Writes continue to
+use separate connections. The pool holds at most four database pools with
+three connections each, two idle. Pools idle for a minute are retired. The
+management resource remains attached to postgres. The combined pg_catalog
+query joins attributes, relation OIDs, namespaces and index owners on each
+catalog read so DDL does not require a cache flush.

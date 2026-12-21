@@ -244,6 +244,11 @@ fn (mut conn Connection) track_committed_writes(stmt Stmt) {
 	}
 }
 
+interface ReadOnlyTransactionBackend {
+mut:
+	begin_read_only_transaction() !
+}
+
 fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 	mut catalog := p.c.catalog()
 	if mut backend := catalog.backend {
@@ -266,7 +271,11 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				if catalog.backend_state == .active {
 					return sqlstate_25001()
 				}
-				backend.begin()!
+				if stmt.read_only && mut backend is ReadOnlyTransactionBackend {
+					backend.begin_read_only_transaction()!
+				} else {
+					backend.begin()!
+				}
 				p.c.pg_set_read_only(stmt.read_only)
 				catalog.savepoints.clear()
 				catalog.backend_state = .active
@@ -313,6 +322,16 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 			QueryExpression,
 			InsertStatement, UpdateStatementSearched, DeleteStatementSearched, MergeStatement, SequenceGeneratorDefinition,
 			AlterSequenceGeneratorStatement, DropSequenceGeneratorStatement, BranchStatement {
+				owns_projection := stmt is QueryExpression && !catalog.projecting_relations
+				if owns_projection {
+					catalog.projecting_relations = true
+				}
+				defer {
+					if owns_projection {
+						catalog.statement_relations = none
+						catalog.projecting_relations = false
+					}
+				}
 				if catalog.backend_state == .active {
 					if !p.explain && stmt !is QueryExpression
 						&& (catalog.transaction_branch_write || (stmt is BranchStatement && catalog.transaction_writes)) {

@@ -11,8 +11,8 @@ export async function databases(pool){
       // Older installations have an unscoped PR journal. Pin it to the
       // original OID so renames cannot transfer it to a different database.
       const primary=process.env.STUDIO_LEGACY_OID?String(oid)===process.env.STUDIO_LEGACY_OID:name===process.env.STUDIO_AUTH_DATABASE;
-      const connection=process.env.STUDIO_POOL_DATABASE===name?pool:postgres(name);
-      return {name,oid:String(oid),primary,scope:primary?"":String(oid),
+      const connection=process.env.STUDIO_POOL_DATABASE===name?pool:postgres(name,String(oid));
+      return {name,oid:String(oid),primary,direct:connection!==pool,scope:primary?"":String(oid),
         query:(...args)=>connection.query(...args),transaction:(...args)=>connection.transaction(...args)};
     }).sort((a,b)=>Number(b.primary)-Number(a.primary)||a.name.localeCompare(b.name));
 }

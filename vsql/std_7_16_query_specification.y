@@ -16,6 +16,9 @@ select_list:
   asterisk { $$.v = SelectList(AsteriskExpr(true)) }
 | select_sublist { $$.v = $1.v as SelectList }
 | select_list comma select_sublist {
+    if ($1.v as SelectList) !is []DerivedColumn || ($3.v as SelectList) !is []DerivedColumn {
+      return sqlstate_42601('wildcard must be the only select item')
+    }
     mut new_select_list := (($1.v as SelectList) as []DerivedColumn).clone()
     new_select_list << (($3.v as SelectList) as []DerivedColumn)[0]
     $$.v = SelectList(new_select_list)

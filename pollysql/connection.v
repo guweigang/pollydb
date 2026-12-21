@@ -119,6 +119,20 @@ fn (mut backend PollyBackend) begin_read() ! {
 	backend.begin_access(true)!
 }
 
+// Keep a private transaction session for savepoints and exported snapshots.
+// Read the durable journal overlay without forcing a checkpoint on each BEGIN.
+fn (mut backend PollyBackend) begin_read_only_transaction() ! {
+	if backend.local != none || backend.s3_repository != none {
+		return backend.begin()
+	}
+	backend.db = storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir, backend.default_branch)!
+	backend.active = true
+	backend.open_session() or {
+		backend.rollback()
+		return err
+	}
+}
+
 fn (mut backend PollyBackend) begin_access(read_only bool) ! {
 	if mut database := backend.local {
 		backend.tx = database.begin(backend.branch)!

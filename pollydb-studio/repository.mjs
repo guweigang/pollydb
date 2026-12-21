@@ -23,28 +23,21 @@ export async function inBranch(db, branch, callback, {readOnly=false}={}) {
       if (!result.ok) throw Error(result.error || "查询失败");
       return result;
     };
-    await query("ROLLBACK");
-    await query("SWITCH BRANCH "+target);
-    await query("BEGIN");
-    if(readOnly)await query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    if(!tx.preparedBranch){
+      if(!tx.fresh)await query("ROLLBACK");
+      await query("SWITCH BRANCH "+target);
+      await query("BEGIN");
+      if(readOnly)await query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    }
     const branches = metadata((await query("SELECT * FROM POLLY_BRANCHES()")).rows);
     const current = branches.find(b=>b.BRANCH_NAME===branch && ["t","true","1"].includes(b.IS_CURRENT));
     if (!current) throw Error("当前分支不匹配，请刷新");
     return callback(query, current.HEAD_COMMIT, branches);
-  },{timeoutMs:12000});
+  },{timeoutMs:12000,...(readOnly&&db.direct?{branchSetup:true,branch}:{})});
 }
 
 export async function createBranch(query,name,source) {
   await query("CREATE BRANCH "+branchName(name)+" FROM "+branchName(source));
-}
-
-export async function indexColumns(query) {
-  return metadata((await query(`SELECT n.nspname,c.relname,a.attname,x.relname AS idx,i.indisprimary,i.indisunique FROM pg_catalog.pg_index i
-    JOIN pg_catalog.pg_class x ON x.oid=i.indexrelid
-    JOIN pg_catalog.pg_class c ON c.oid=i.indrelid
-    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-    JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indexrelid
-    ORDER BY x.relname,a.attnum`)).rows);
 }
 
 // Return the null bitmap separately because dbx serializes SQL NULL as "".

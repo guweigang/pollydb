@@ -1,5 +1,4 @@
-// One short-lived libpq connection per Studio transaction. Only stdin/stdout
-// carry query data. The database is selected before connecting.
+// Studio PostgreSQL bridge. Writes always use a dedicated connection.
 module main
 
 import db.pg
@@ -49,32 +48,47 @@ fn watch() {
 	exit(1)
 }
 
-fn main() {
-	spawn watch()
-	if os.args.len != 2 { exit(1) }
+fn config(database string) !pg.Config {
 	port := os.getenv('STUDIO_AUTH_PGPORT')
 	user := os.getenv('STUDIO_DB_USER')
 	prefix := '127.0.0.1:${port}:postgres:${user}:'
-	lines := os.read_lines(os.getenv('STUDIO_MANAGEMENT_PASSFILE')) or { exit(1) }
-	record := lines.filter(it.starts_with(prefix))[0] or { exit(1) }
-	mut conn := pg.connect_direct(
+	lines := os.read_lines(os.getenv('STUDIO_MANAGEMENT_PASSFILE'))!
+	record := lines.filter(it.starts_with(prefix))[0] or { return error('missing account') }
+	return pg.Config{
 		password: record[prefix.len..].replace('\\:', ':').replace('\\\\', '\\')
 		host:     '127.0.0.1'
 		port:     os.getenv('STUDIO_AUTH_PGPORT').int()
 		user:     os.getenv('STUDIO_DB_USER')
-		dbname:   os.args[1]
+		dbname:   database
 		ssl_mode: .disable
-	) or { exit(1) }
+	}
+}
+
+fn main() {
+	$if !windows {
+		if os.args.len == 2 && os.args[1] == '--serve' {
+			serve_pool() or {
+				eprintln(err)
+				exit(1)
+			}
+			return
+		}
+		if os.args.len == 5 && os.args[1] == '--lease' {
+			spawn watch()
+			relay_read() or { exit(1) }
+			return
+		}
+	}
+	spawn watch()
+	if os.args.len != 2 { exit(1) }
+	cfg := config(os.args[1]) or { exit(1) }
+	mut conn := pg.connect_direct(cfg) or { exit(1) }
 	defer { conn.close() or {} }
 	// Complete a handshake before accepting SQL. An idle parent must
 	// release this connection, even during cold startup of the host.
 	println('ready')
 	flush_stdout()
-	for i in 0 .. 200 {
-		if os.fd_is_pending(0) { break }
-		time.sleep(5 * time.millisecond)
-		if i == 199 { return }
-	}
+	if !first_input_ready() { return }
 	for {
 		line := os.get_raw_line()
 		if line.trim_space() == '' { break }
@@ -82,4 +96,13 @@ fn main() {
 		println(base64.encode_str(json2.encode(response, escape_unicode: true, time_as_unix: true)))
 		flush_stdout()
 	}
+}
+
+// Both bridge modes need a bounded handshake if vjsx stops polling the pipe.
+fn first_input_ready() bool {
+	for _ in 0 .. 200 {
+		if os.fd_is_pending(0) { return true }
+		time.sleep(5 * time.millisecond)
+	}
+	return false
 }

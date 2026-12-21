@@ -24,11 +24,13 @@ fn (backend PollyBackend) check_branch_write_permission() ! {
 
 fn (mut backend PollyBackend) switch_branch(name string) ! {
 	backend.refresh_s3_snapshot()!
-	mut guard := backend.acquire_storage()!
-	defer {
-		guard.release()
+	// A switch validates only the published branch. BEGIN will pin its own
+	// snapshot, even when another session advances the branch in between.
+	mut db := if backend.s3_repository != none {
+		storage.PersistentDatabase.open_published(backend.root_dir, backend.default_branch)!
+	} else {
+		storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir, backend.default_branch)!
 	}
-	mut db := storage.open_database(backend.root_dir, backend.default_branch)!
 	defer {
 		db.close_without_checkpoint()
 	}

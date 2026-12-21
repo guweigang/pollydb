@@ -15,6 +15,8 @@ mut:
 	backend_state            TransactionState
 	transaction_writes       bool
 	transaction_branch_write bool
+	projecting_relations     bool
+	statement_relations      ?[]CatalogRelation
 	savepoints               []SqlSavepoint
 	// virtual_tables can be created independent from the physical schema.
 	virtual_tables  map[string]VirtualTable

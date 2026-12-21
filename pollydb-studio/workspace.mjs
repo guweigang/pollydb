@@ -210,7 +210,7 @@ export async function workspace(ctx,session,app){
         return ctx.json({...result,head,total:Number(total.TOTAL ?? total.total)},200);
       }
       return ctx.json({error:"not_found"},404);
-    },{readOnly:consoleRequest});
+    },{readOnly:consoleRequest||get&&!operation});
     if(afterCommit)afterCommit();
     return fileTask?await fileTask():response;
   } catch (err) {

@@ -9441,6 +9441,9 @@ fn (mut yyrcvr YYParserImpl) reduce_13(mut yy_val YYSymType, yy_s []YYSymType, y
 		yy_dollar := yy_s[yypt-3..yypt+1]
 		_ = yy_dollar
 		{
+	    if (yy_dollar[1].v as SelectList) !is []DerivedColumn || (yy_dollar[3].v as SelectList) !is []DerivedColumn {
+	      return sqlstate_42601('wildcard must be the only select item')
+	    }
 	    mut new_select_list := ((yy_dollar[1].v as SelectList) as []DerivedColumn).clone()
 	    new_select_list << ((yy_dollar[3].v as SelectList) as []DerivedColumn)[0]
 	    yy_val.v = SelectList(new_select_list)

@@ -19,7 +19,8 @@ struct PgRelationIndex {
 }
 
 fn pg_relations(mut db vsql.Connection) ![]PgRelation {
-	catalog := db.catalog().relation_catalog()!
+	mut source := db.catalog()
+	catalog := source.statement_relation_catalog()!
 	mut relations := []PgRelation{cap: catalog.len}
 	for entry in catalog {
 		table := entry.table

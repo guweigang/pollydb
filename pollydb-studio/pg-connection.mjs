@@ -2,13 +2,15 @@ import {spawn} from "node:child_process";
 
 // The Workbench DB resource is a single fixed pool. Other catalogs need a
 // fresh libpq session pinned to the selected database through COMMIT.
-export function postgres(database){
+export function postgres(database,oid=""){
   if(!/^[a-zA-Z0-9_.-]{1,63}$/.test(database))throw Error("Invalid database");
-  async function connection(fn,retry=true){
-    const {STUDIO_PG_CLIENT,STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE}=process.env;
+  async function connection(fn,retry=true,branch=""){
+    const {STUDIO_PG_SOCKET,STUDIO_PG_CLIENT,STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE}=process.env;
     if(!STUDIO_PG_CLIENT?.startsWith("/"))throw Error("Missing PostgreSQL client");
-    const proc=spawn(STUDIO_PG_CLIENT,[database],{stdio:"pipe",env:{
-      STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE,PGCONNECT_TIMEOUT:"4"
+    const pooled=!!branch&&/^\d+$/.test(oid)&&STUDIO_PG_SOCKET?.startsWith("/");
+    const args=pooled?["--lease",database,oid,branch]:[database];
+    const proc=spawn(STUDIO_PG_CLIENT,args,{stdio:"pipe",env:{
+      ...(pooled?{STUDIO_PG_SOCKET}:{STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE}),PGCONNECT_TIMEOUT:"4"
     }});
     let buffer="",pending,closed=false;
     const ready=new Promise((resolve,reject)=>{pending={resolve,reject}});
@@ -40,20 +42,22 @@ export function postgres(database){
         if(retry)return connection(fn,false);
         throw Error("Database connection failed");
       }
-      return await fn({query});
+      return await fn({query,preparedBranch:pooled});
     }
     finally{clearTimeout(timer);if(!closed){proc.stdin.end();proc.kill()}}
   }
   return {
     query:(sql,params)=>connection(c=>c.query(sql,params)),
-    transaction:fn=>connection(async tx=>{
-      if(!(await tx.query("BEGIN")).ok)throw Error("BEGIN failed");
+    transaction:(fn,options)=>connection(async tx=>{
+      // inBranch starts its own transaction after selecting the branch.
+      if(options?.branchSetup)tx.fresh=true;
+      else if(!(await tx.query("BEGIN")).ok)throw Error("BEGIN failed");
       try{
         const result=await fn(tx);
         const commit=await tx.query("COMMIT");
         if(!commit.ok)throw Error(commit.error);
         return result;
       }catch(error){await tx.query("ROLLBACK").catch(()=>{});throw error}
-    })
+    },true,options?.branchSetup?options.branch:"")
   };
 }
