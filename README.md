@@ -51,11 +51,11 @@ with `make agentview` or `make ai_pr_demo`; they go in `build/demos/`.
 ### Release packages
 
 Push a new stable `vX.Y.Z` tag from the intended master commit to GitHub.
-For example, to release v0.2.2 when ready:
+For example, to release v0.2.3 when ready:
 
 ```sh
-git tag -a v0.2.2 -m "PollyDB v0.2.2"
-git push github v0.2.2
+git tag -a v0.2.3 -m "PollyDB v0.2.3"
+git push github v0.2.3
 ```
 
 **Publish PollyDB tag** runs the test suite and the full packaging matrix.
