@@ -4,14 +4,19 @@ const catalog = `SELECT n.nspname, c.relname, c.oid, c.relkind, a.attname, a.att
   FROM pg_catalog.pg_class c
   JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
   JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
-  LEFT JOIN pg_catalog.pg_index i ON i.indexrelid=c.oid
-  WHERE c.relkind='r' OR c.relkind='i' ORDER BY n.nspname,c.relname,a.attnum`;
+  LEFT JOIN pg_catalog.pg_index i ON i.indexrelid=c.oid`;
+const catalogOrder=" ORDER BY n.nspname,c.relname,a.attnum";
+const oneTableCatalog=catalog+`
+  JOIN pg_catalog.pg_class target ON target.relnamespace=n.oid AND target.relkind='r' AND target.relname=$2
+  WHERE n.nspname=$1 AND (c.oid=target.oid OR i.indrelid=target.oid)`+catalogOrder;
 const types = {16:"boolean",17:"blob",20:"bigint",21:"smallint",23:"integer",25:"text",
   700:"real",701:"double",1042:"char",1043:"varchar",1082:"date",1114:"timestamp",1700:"numeric"};
 
-export async function tables(query,withModifiers=false) {
+export async function tables(query,withModifiers=false,target=null) {
   const groups = new Map(), indexes=[];
-  for (const raw of (await query(catalog)).rows) {
+  const result=target?await query(oneTableCatalog,[target.schema,target.name]):
+    await query(catalog+" WHERE c.relkind='r' OR c.relkind='i'"+catalogOrder);
+  for (const raw of result.rows) {
     const row = Object.fromEntries(Object.entries(raw).map(([k,v]) => [k.toLowerCase(),v]));
     const {nspname:schema, relname:name, attname:column} = row;
     if(row.relkind==="i"){indexes.push(row);continue}

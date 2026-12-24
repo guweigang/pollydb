@@ -1,3 +1,8 @@
+import {embeddedProjectScript} from "./community.mjs";
+import {hubPages} from "./hub-pages.mjs";
+import {hubRoutes} from "./hub-routes.mjs";
+import {restoreDiscussionLinks} from "./project-navigation.mjs";
+import {subscribe} from "./live-client.mjs";
 import {workflowCSS,reviewWorkflow} from "./review-workflow.mjs";
 import {reviewPage,reviewHTML,reviewCSS} from "./review-page.mjs";
 import {adminAccounts,accountMenu,accountHTML,accountCSS} from "./account-menu.mjs";
@@ -15,6 +20,7 @@ import { transfer } from "./transfer.mjs";
 import { ddl } from "./schema.mjs";
 import { client } from "./client.mjs";
 
+import {siteChromeCSS,siteFooter} from "./site-chrome.mjs";
 import {languageButton,localeScript,english} from "./locale.mjs";
 const basePage = hub=>`<!doctype html>
 <html data-app="${hub?'pollyhub':'studio'}" ${hub?'data-guest="yes" ':''}lang="zh-CN">
@@ -24,8 +30,8 @@ const basePage = hub=>`<!doctype html>
 <style>${gridCSS}
 
 *{box-sizing:border-box}
-:root{--line:#d7e2eb;--ink:#1e3548;--sub:#586f82;--green:#007582;--mint:#d8f1f3;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
-body{margin:0;color:var(--ink);font:14px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;height:100dvh;display:grid;grid-template:56px 1fr / 232px minmax(0,1fr)}
+:root{--workspace-gap:12px;--line:#d7e2eb;--ink:#1e3548;--sub:#586f82;--green:#007582;--mint:#d8f1f3;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+body{margin:0;color:var(--ink);font:14px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;height:100dvh;display:grid;grid-template:56px minmax(0,1fr) auto / 232px minmax(0,1fr)}
 button,input,select,textarea{font:inherit;color:inherit}button,select{cursor:pointer;border:1px solid var(--line);background:white;border-radius:7px;padding:7px 11px;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap}
 button:hover{background:#eef5f2}button:disabled{opacity:.45;cursor:default}
 :focus-visible{outline:2px solid #46a78b;outline-offset:2px}
@@ -45,7 +51,7 @@ input{border:0;background:transparent;outline:none!important;width:100%;font-siz
 #tree button{background:transparent;border:0;width:100%;justify-content:flex-start;gap:10px;padding:10px 12px;margin:2px 0;font:14px var(--mono)}
 #tree button:hover{background:#edf2f0}#tree .chosen{background:var(--mint);color:#05684e;font-weight:600}
 #tree span{overflow:hidden;text-overflow:ellipsis}
-main{min-height:0;display:flex;flex-direction:column;padding:24px 30px 20px;gap:18px}
+main{min-width:0;min-height:0;display:flex;flex-direction:column;padding:24px 30px 20px;gap:var(--workspace-gap)}
 h1{font:600 24px var(--mono);margin:0;overflow:hidden;text-overflow:ellipsis}
 nav{border-bottom:1px solid var(--line);gap:22px}
 nav button{border:0;border-radius:0;border-bottom:2px solid transparent;background:none;padding:7px 2px 13px;color:var(--sub);font-weight:500}
@@ -61,12 +67,12 @@ th small{font:11px var(--mono);color:#778884;margin-left:9px}
 tr:last-child td{border-bottom:none}tbody tr:hover{background:#f5faf8}
 .tag{font-size:12px;display:inline-block;padding:3px 9px;border-radius:12px;background:var(--mint);color:var(--green)}.out{color:#995319;background:#fff0dd}
 footer{gap:9px}footer button{padding:6px}select{padding:6px}
-#editor{flex:none;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:white}
-#editor:focus-within{border-color:#75adb9}
-#editor .row{background:#f4f8fb;border-top:1px solid var(--line);padding:6px 9px;gap:8px;flex-wrap:wrap}
+#editor{display:grid;flex:none;gap:var(--workspace-gap);min-width:0}
+#query:focus-within{border-color:#75adb9}
+#editor .row{background:#f4f8fb;border:1px solid var(--line);border-radius:5px;padding:6px 9px;gap:8px;flex-wrap:wrap}
 #editor .row button{font-size:13px;padding:5px 9px;border-radius:5px}
 #editor small{font-size:12px}
-#query{height:clamp(150px,29vh,360px);resize:vertical;min-height:100px;max-height:54vh;overflow:auto}
+#query{height:clamp(150px,29vh,360px);resize:vertical;min-height:100px;max-height:54vh;min-width:0;overflow:auto;background:white;border:1px solid var(--line);border-radius:5px}
 #query .cm-editor{height:100%;font:14px/1.65 var(--mono)}
 #query .cm-editor.cm-focused{outline:none}
 #query .cm-scroller{font-family:inherit}
@@ -96,9 +102,9 @@ textarea{font:15px/1.7 var(--mono);padding:15px 18px;width:100%;height:clamp(105
 #menu{display:none}
 @media(max-width:1350px){th,td{padding-inline:10px}th small{margin-left:3px}th button{gap:3px}}
 @media(max-width:850px){body{grid-template-columns:195px minmax(0,1fr)}main{padding:20px 16px}th,td{padding:0 12px}th small{display:none}}
-@media(max-width:680px){body{grid-template-columns:100%;grid-template-rows:55px 1fr}aside{display:none;position:fixed;top:55px;bottom:0;left:0;width:245px;z-index:3;box-shadow:15px 0 28px #19342e14}aside.open{display:block}#menu{display:flex}header{padding:0 12px}.brand{font-size:16px}.logo,.wide{display:none}main{gap:13px}nav{gap:15px}nav button{font-size:13px}footer{gap:5px;flex-wrap:wrap}.row{gap:8px}h1{font-size:19px}}
+@media(max-width:680px){body{grid-template-columns:100%;grid-template-rows:55px minmax(0,1fr) auto}aside{display:none;position:fixed;top:55px;bottom:0;left:0;width:245px;z-index:3;box-shadow:15px 0 28px #19342e14}aside.open{display:block}#menu{display:flex}header{padding:0 12px}.brand{font-size:16px}.logo,.wide{display:none}nav{gap:15px}nav button{font-size:13px}footer{gap:5px;flex-wrap:wrap}.row{gap:8px}h1{font-size:19px}}
 #branch{max-width:170px;font:13px var(--mono)}
-nav{overflow:auto;flex:none}#compare{flex-wrap:wrap}#compare select{max-width:35%}
+nav{overflow:auto;flex:none}#compare,#diffDetails{flex-wrap:wrap}#diffDetails select{max-width:100%}#diffDetails small{overflow-wrap:anywhere}#compare select{max-width:35%}
 dialog{border:1px solid var(--line);border-radius:15px;padding:24px;width:min(470px,95vw);color:var(--ink)}
 dialog::backdrop{background:#0c292d50}
 dialog h2{font-size:19px;margin:0 0 8px}
@@ -171,7 +177,7 @@ input[type=checkbox]{width:auto;accent-color:var(--green);cursor:pointer}
 #importBox #firstRow{width:82px}
 
 @media(max-width:680px){#summary{display:none}#rules .row{gap:4px}#rules select{padding:6px 1px}}
-[data-guest] :is(#manage,#newTable,#structureBar,#addIndex,#merge),html:not([data-guest]) #restart,.past :is(#insert,#create,#branch,.branchLabel,#manage,#newTable,#importBtn,#basketBtn,nav button:not(#data):not(#nodes)),body:not(.past) #timeBar{display:none!important}
+[data-guest]:not([data-independent]) :is(#manage,#newTable,#structureBar,#addIndex),[data-guest] #merge,html:not([data-guest]) #restart,.past :is(#insert,#create,#branch,.branchLabel,#manage,#newTable,#importBtn,#basketBtn,nav button:not(#data):not(#nodes)),body:not(.past) #timeBar{display:none!important}
 #home,#tour,#clock,#restart,#lesson,#merge{display:none!important}
 html[data-readonly] :is(#insert,#basketBtn,#manage,#newTable,#structureBar,#addIndex,#importBtn){display:none!important}
 [data-guest] #restart{margin-left:auto}
@@ -190,7 +196,7 @@ html:not([data-guest]) :is(#home,#tour,#clock,#lesson){display:none!important}
 #lesson{flex-wrap:wrap;padding:14px;background:#edf8f1;border:1px solid #cce7d9;border-radius:10px}
 #lesson div{flex:1;min-width:180px;line-height:1.6}#lesson small{display:block;color:#36594e}
 #lesson strong{color:#065e49}
-@media(max-width:820px){[data-guest] header{flex-wrap:wrap;gap:7px;padding:8px 12px}[data-guest] body{grid-template-rows:auto minmax(0,1fr)}[data-guest] .brand span{display:none}[data-guest] aside.open{top:90px}[data-guest] main{overflow:auto}[data-guest] #panel{min-height:180px}}
+@media(max-width:820px){[data-guest] header{flex-wrap:wrap;gap:7px;padding:8px 12px}[data-guest] body{grid-template-rows:auto minmax(0,1fr) auto}[data-guest] .brand span{display:none}[data-guest] aside.open{top:90px}[data-guest] main{overflow:auto}[data-guest] #panel{min-height:180px}}
 #failure:empty{display:none}
 #dialog.rowEdit{width:min(860px,95vw);padding:26px 30px;max-height:95dvh;box-shadow:0 15px 60px #102f3026}
 .rowEdit #form{gap:18px;grid-template-columns:minmax(0,1fr)}
@@ -250,14 +256,15 @@ html:not([data-guest]) :is(#home,#tour,#clock,#lesson){display:none!important}
 .writer .docSource,.writer article{padding:15px;font-size:16px}
 .writer{min-height:180px}
 }
-#nodeBox{display:grid;gap:12px;padding:16px;background:#f6f9f8;border:1px solid var(--line);border-radius:10px}
+#nodeBox{display:grid;gap:var(--workspace-gap);padding:16px;background:#f6f9f8;border:1px solid var(--line);border-radius:10px}
 #nodeBox .row{flex-wrap:wrap;gap:10px}
 #nodeBox label{display:flex;align-items:center;gap:8px;color:var(--sub);font-size:13px}
 #nodeBox select,#nodeBox input{font-size:14px;background:white;color:var(--ink);border:1px solid #c8d7d2;border-radius:7px;padding:8px 10px;max-width:100%;min-width:0}
 #nodeBox input{width:170px;flex:1}
 #nodeBox #nodeCompare{max-width:min(52vw,380px)}
 #nodeBox summary{font:13px var(--mono);color:var(--green);cursor:pointer}
-#nodeBranches{display:flex;gap:15px;flex-wrap:wrap;max-height:20vh;overflow:auto;padding:10px 0}
+#nodeBox details[open]>:is(#nodeBranches,#nodeSQL){margin-block-start:var(--workspace-gap)}
+#nodeBranches{display:flex;gap:15px;flex-wrap:wrap;max-height:20vh;overflow:auto;padding-block-end:10px}
 #nodeBranches details{padding-left:12px;border-left:1px solid #bcd9cf}
 #nodeBranches button{display:block;background:none;border:none;font:13px var(--mono);padding:6px 8px}
 #nodeBranches button:is(:hover,.chosen){background:#d8eee5;color:var(--green)}
@@ -266,7 +273,7 @@ html:not([data-guest]) :is(#home,#tour,#clock,#lesson){display:none!important}
 @media(max-width:760px){#nodeBox{padding:9px;max-height:46vh;overflow:auto;flex:none}#nodeBox label{max-width:100%}}
 #files{width:100%;border:none;justify-content:start;background:transparent;padding:11px 12px;margin-bottom:15px;gap:10px}
 #files:hover,.inFiles #files{background:var(--mint);color:var(--green);font-weight:600}
-.inFiles nav,.inFiles #basketBtn,#fileActions:empty,#fileStatus:empty{display:none}
+.inFiles main>nav,.inFiles #basketBtn,#fileActions:empty,#fileStatus:empty{display:none}
 #fileTools{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;border-top:1px solid var(--line);padding-top:18px}
 #fileTools .row,#fileActions,.fileVersion{flex-wrap:wrap;gap:7px}
 #fileVersion{max-width:min(340px,60vw)}
@@ -325,7 +332,7 @@ aside{background:#f3f7fa;padding:15px 11px}
 .columnTree b,.grid th b{font:600 10px var(--mono);color:#92a9b9;min-width:16px}
 .columnTree .key b,.grid th b{color:#995608;background:#fff0cd;border-radius:3px;text-align:center;padding:2px}
 .columnTree small{max-width:47%}
-main{padding:15px 18px 12px;gap:12px}
+main{padding:15px 18px 12px}
 h1{font-size:20px}nav{gap:19px}nav button{padding:5px 1px 10px}
 header,aside,nav,#tableTools,main>.row,footer{font-size:13px}
 :is(header,aside,main>.row) :is(button,select){border-radius:5px;padding:5px 9px}
@@ -367,7 +374,7 @@ td+td,th+th{border-color:#e2eaf0}th{height:38px;background:#eef4f8;color:#29475e
 @media(max-width:1100px){#gridHelp{display:none}#importBtn{margin-left:auto}}
 footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 #metrics{border-left:1px solid #c8d6e0;padding-left:10px}
-@media(max-width:900px){#metrics{display:none}main{padding:10px;gap:9px}header{gap:6px;padding-inline:8px}}
+@media(max-width:900px){#metrics{display:none}main{padding:10px}header{gap:6px;padding-inline:8px}}
 @media(max-width:680px){.logo{width:35px;height:33px}.brand span,#schema{display:none}main>.row{flex-wrap:wrap}footer{padding:4px}#range,#number,footer select{font-size:11px}header .brand{font-size:15px}}
 .fieldEditors{display:flex;align-self:start;gap:4px}
 .fieldEditors button{font:12px system-ui;padding:6px;color:var(--green)}
@@ -404,6 +411,7 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 #fileRows .wx-toolbar .wx-search-input{max-width:100%}
 #fileRows .wx-modes button:has(.wxi-view-column){display:none}
 #fileRows .wx-filemanager .wx-content{min-width:0}
+#fileRows .wx-filemanager .wx-content-wrapper{margin-block-start:var(--workspace-gap)}
 #fileRows .wx-filemanager{--wx-font-family:system-ui,sans-serif}
 .docPlan{line-height:1.5}
 #mdBox .row{flex-wrap:wrap}
@@ -430,8 +438,9 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 @media(max-width:660px){.blobSplit,.blobField{grid-template-columns:minmax(0,1fr)}#blobList{max-height:23dvh}#blobView{height:32dvh;min-height:150px}}
 #transfers{width:min(790px,96vw);padding:18px}
 #transfers h2{font-size:17px;margin:0}
+#transfers>.row{flex-wrap:wrap;gap:8px var(--workspace-gap)}
 #transferBtn{white-space:nowrap;color:var(--green)}
-#transferList{margin:14px 0;max-height:62vh;overflow:auto;border-block:1px solid var(--line)}
+#transferList{margin:var(--workspace-gap) 0;max-height:62vh;overflow:auto;border-block:1px solid var(--line)}
 #transferList section{display:grid;align-items:center;grid-template-columns:62px minmax(0,1fr) auto;gap:7px 12px;padding:13px 4px}
 #transferList section+section{border-top:1px solid var(--line)}
 #transferList b{color:var(--green);font:600 12px var(--mono)}
@@ -444,19 +453,37 @@ footer{background:#f4f8fb;padding:5px 9px;border-top:1px solid var(--line)}
 #transferList button{padding:5px 9px;font-size:12px}
 #transferError{color:#ad3c32}
 @media(max-width:670px){#transferList section{grid-template-columns:54px minmax(0,1fr)}#transferList section>:nth-child(n+3){grid-column:1/-1;justify-self:start}#transferList small{max-width:100%}#transferScope{font-size:11px}#transferBtn{padding:6px}}
-header{overflow-x:auto}header>*{flex-shrink:0}
-.language{font-size:12px;white-space:nowrap;color:var(--green);flex:none}
+.headerControls{display:flex;align-items:center;flex:1;gap:inherit;min-width:0;overflow-x:auto;scrollbar-width:none;padding-block:4px}
+.headerControls>*{flex-shrink:0}
+header>.siteLanguage{margin-inline-start:4px}
 :lang(en) nav{gap:15px}
 :lang(en) nav button{white-space:nowrap}
 ${hub?"":storageCSS}
+${hub?"/* project navigation styles */":""}
+[data-guest] body:has(>.projectChrome){grid-template-rows:auto auto minmax(0,1fr) auto;scrollbar-gutter:stable}
+body>.projectChrome,body>.workspaceToolbar{grid-column:1/-1}
+#projectOverview,#projectDiscussions{grid-column:1/-1;grid-row:3;min-width:0;overflow:auto;background:#f4f7fa;font:14px/1.6 system-ui,sans-serif}
+[data-guest] .projectChrome .projectHeader{box-shadow:inset 0 3px #00796e}
+.workspaceToolbar{min-width:0;min-height:40px;padding:4px 14px;border-bottom:1px solid var(--line);background:white;overflow-x:auto;gap:8px}
+.workspaceToolbar>*{flex:none}
+.workspaceToolbar .branchLabel{margin-left:0}
+.workspaceToolbar :is(button,select){padding:5px 9px;border-radius:5px}
+@media(max-width:680px){
+  body:has(>.projectChrome)>main{grid-column:1;grid-row:3}
+  body:has(>.projectChrome)>aside.open{grid-column:1;grid-row:3;position:relative;inset:auto;width:min(245px,100%)}
+}
 .brand a{color:inherit;text-decoration:none}
 [data-app=pollyhub] header{box-shadow:inset 0 3px #00796e}
 [data-app=pollyhub] .brand span{display:inline;font-weight:700}
 ${accountCSS}
 ${reviewCSS}
 ${workflowCSS}
+${siteChromeCSS}
+body>.siteFooter{grid-column:1/-1;grid-row:3}
+body:has(>.projectChrome)>.siteFooter{grid-row:4}
 </style>
 <header>
+<div class="headerControls">
 <button id="menu" aria-label="数据库浏览器">☰</button>
 <img class="logo" src="${mark}" alt="">
 <div class="brand"><a href="${hub?'/':'/admin'}" target="_blank" rel="noopener">${hub?'Polly<span>Hub</span>':'PollyDB <span>Studio</span>'}</a></div>
@@ -465,6 +492,7 @@ ${workflowCSS}
 <small class="push branchLabel">⑂ 分支</small>
 <select id="branch" aria-label="切换分支"></select><button id="create" title="新建分支">＋ 分支</button>
 <button id="review">合并申请</button>
+</div>
 ${languageButton}
 </header>
 ${accountHTML(!hub)}
@@ -498,6 +526,7 @@ ${hub?'':'<button hidden id="storage"><i data-icon="db"></i>存储管理</button
 <div class="row" id="mergeTools" hidden>来源 <select id="source" aria-label="来源分支"></select> → 目标 <strong id="destination"></strong><button id="previewDiff" hidden></button><button hidden class="primary push" id="applyMerge">合并…</button></div>
 <div class="row" id="resolve" hidden>全部冲突统一采用<select id="resolution"><option value="">选择解决方式</option><option value="SOURCE">来源分支</option><option value="TARGET">目标分支</option></select></div>
 <div class="row" id="compare" hidden><select id="from" aria-label="旧版本"></select> → <select id="to" aria-label="新版本"></select><button id="compareGo">对比</button></div>
+<div class="row" id="diffDetails" hidden></div>
 <div id="editor" hidden><div id="query"></div>
 <div class="row"><small>只读 SELECT · 最多 200 行</small><span id="queryPosition"></span><span hidden id="sqlStale">下方为上次查询结果</span>
 <select id="sqlShelf" class="push" style="max-width:180px" aria-label="SQL 历史与收藏"></select><button id="sqlStar" title="收藏 SQL">☆</button><button id="example">示例 SQL</button>
@@ -521,6 +550,7 @@ ${hub?'':'<section id="storagePanel" hidden></section>'}
 <footer hidden><span id="range"></span><span id="metrics" title="返回列数和本页请求耗时"></span><select class="push" id="size" aria-label="每页行数"><option value="10">10 行 / 页</option><option value="25">25 行 / 页</option><option value="50">50 行 / 页</option></select>
 <button id="prev" aria-label="上一页"><i data-icon="left"></i></button><span id="number"></span><button id="next" aria-label="下一页"><i data-icon="right"></i></button></footer>
 </main>
+${siteFooter}
 <dialog id="transfers" aria-labelledby="transferTitle">
 <div class="row"><h2 id="transferTitle">传输中心</h2><small id="transferScope"></small><button class="push" data-close="transfers">关闭</button></div>
 <div id="transferList"></div>
@@ -625,7 +655,7 @@ function validator(fn){
 const browserTransfer=`((factory)=>({csv:factory().csv,parse:(...args)=>factory().parse(...args)}))(${validator(transfer)})`;
 function renderWorkspace(hub){
   const menu=`($,ui,el,request)=>(${accountMenu.toString()})($,ui,el,request,${hub?"null":adminAccounts.toString()})`;
-  const script=`(${client.toString()})(${validator(ddl)},${browserTransfer},${validator(nodePlan)},${fileBrowser.toString()},${dataGrid.toString()},${validator(graphHistory)},${validator(compareGraph)},${blobBrowser.toString()},${transferCenter.toString()},${hub?"null":storageView.toString()},${menu},args=>(${reviewPage.toString()})(${reviewWorkflow.toString()},args),${localeScript()});`;
+  const script=`window.pollyLive=${subscribe.toString()};(${client.toString()})(${validator(ddl)},${browserTransfer},${validator(nodePlan)},${fileBrowser.toString()},${dataGrid.toString()},${validator(graphHistory)},${validator(compareGraph)},${blobBrowser.toString()},${transferCenter.toString()},${hub?"null":storageView.toString()},${menu},args=>(${reviewPage.toString()})(${reviewWorkflow.toString()},args),${localeScript()},${restoreDiscussionLinks.toString()},${hub?`(${hubRoutes.toString()})(),${embeddedProjectScript(hubPages)}`:"null,null"});`;
   return basePage(hub)+vendors+"<script>"+script+"</script></html>";
 }
 export const guestPage=renderWorkspace(true);

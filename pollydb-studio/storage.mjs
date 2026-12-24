@@ -2,18 +2,19 @@ export const storageCSS=`
 #storage{width:100%;border:0;justify-content:start;background:transparent;gap:10px;padding:7px;margin-bottom:12px}
 #storage:hover,.inStorage #storage{background:var(--mint);color:var(--green);font-weight:600}
 .inStorage nav,.inStorage #basketBtn,.inStorage #timeBar{display:none!important}
-#storagePanel{overflow:auto;min-height:0;flex:1;padding-bottom:12px;font-variant-numeric:tabular-nums}
+#storagePanel{display:flex;flex-direction:column;gap:var(--workspace-gap);overflow:auto;min-height:0;flex:1;padding-bottom:var(--workspace-gap);font-variant-numeric:tabular-nums}
+#storagePanel>*{flex:none}
 #storagePanel .row{gap:10px;flex-wrap:wrap}
-#storagePanel .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));border:1px solid var(--line);border-radius:6px;overflow:hidden;gap:1px;background:var(--line);margin:14px 0 20px}
+#storagePanel .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));border:1px solid var(--line);border-radius:6px;overflow:hidden;gap:1px;background:var(--line)}
 #storagePanel article{background:white;padding:15px;display:grid;grid-template-rows:auto auto 5px auto;gap:10px;min-width:0}
 #storagePanel .stats button{justify-self:start;font-size:12px;min-height:30px}
 #storagePanel .stats button:disabled{opacity:.52}
-#storagePanel .storageFeedback{font-size:13px;margin:-6px 0 14px}
+#storagePanel .storageFeedback{font-size:13px}
 #storagePanel strong{font:600 19px var(--mono);color:#073f60;overflow-wrap:anywhere}
 #storagePanel small{font-size:12px;color:var(--sub)}
 #storagePanel .meter{height:5px;border-radius:2px;background:#e8eff4}
 #storagePanel .meter div{height:100%;background:#008b83;border-radius:2px}
-#storagePanel .panel{margin:10px 0;max-height:55vh}
+#storagePanel .panel{max-height:55vh}
 #storagePanel .panel p{padding:28px 12px;text-align:center;color:var(--sub)}
 #storagePanel code{font:12px var(--mono);user-select:all}
 #storagePanel td{max-width:none}

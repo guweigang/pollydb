@@ -1,3 +1,4 @@
+import {footerPageCSS,siteChromeCSS,siteFooter} from "./site-chrome.mjs";
 import {languageButton,localeScript} from "./locale.mjs";
 import { mark } from "./brand.mjs";
 // The landing page must not allocate a database branch.
@@ -7,9 +8,9 @@ export const home=`<!doctype html>
 <title>在线体验 · PollyDB Studio</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f6f9fc;border-top:3px solid #04577b;color:#073b59;font:16px/1.75 system-ui,sans-serif}
-header,main,footer{width:min(1120px,90%);margin:auto}header,footer,.actions,.line{display:flex;align-items:center;gap:14px}
+header,main{width:min(1120px,90%);margin:0 auto}header,.actions,.line{display:flex;align-items:center;gap:14px}
 header{padding:10px 0;border-bottom:1px solid #dce5df;font-size:20px;letter-spacing:-.6px}
-header small,footer span{margin-left:auto}small,footer{color:#536d80;font-size:14px;letter-spacing:0}
+header small{margin-left:auto}small{color:#536d80;font-size:14px;letter-spacing:0}
 .hero{display:grid;grid-template-columns:1.05fr 1fr;align-items:center;gap:6%;padding:clamp(52px,9vh,110px) 0}
 .kicker,b{font:600 13px ui-monospace,monospace;color:#007582;letter-spacing:1.4px}
 h1{font-size:clamp(38px,4.6vw,64px);line-height:1.23;margin:20px 0;letter-spacing:-.05em}em{color:#007582;font-style:normal}
@@ -25,9 +26,11 @@ td:first-child{text-align:right;color:#165d9b}tr:nth-child(3){background:#def4f5
 figcaption{padding:12px 14px;color:#48637a}ins{display:block;background:#e5f8ef;color:#00694b;text-decoration:none;padding:7px 14px}
 ol{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(3,1fr);gap:4%}
 li{border-top:1px solid #cfded6;padding:22px 0}h2{font-size:20px;margin:6px 0}li p{font-size:15px}
-footer{padding:22px 0;border-top:1px solid #dce5df}#status{color:#08654c}
-@media(max-width:800px){.hero,ol{grid-template-columns:1fr;gap:0}figure{margin-top:30px;font-size:11px}th,td{padding:5px}header small,footer span{display:none}.hero{padding:36px 0}a{padding:10px 14px}}
-#language{font:13px system-ui;color:#07576e;background:white;border:1px solid #c8d6e0;border-radius:5px;padding:5px 9px;cursor:pointer;margin-left:auto}
+#status{color:#08654c}
+@media(max-width:800px){.hero,ol{grid-template-columns:1fr;gap:0}figure{margin-top:30px;font-size:11px}th,td{padding:5px}header small{display:none}.hero{padding:36px 0}a{padding:10px 14px}}
+${footerPageCSS}
+${siteChromeCSS}
+#language{margin-inline-start:auto}
 </style>
 <header><img class="logo" src="${mark}" alt="">
 <strong>PollyDB Studio</strong><small>在线体验 · 无需注册</small>${languageButton}</header>
@@ -50,7 +53,7 @@ footer{padding:22px 0;border-top:1px solid #dce5df}#status{color:#08654c}
 <ol><li><b>01 / COMMIT</b><h2>提交修改</h2><p>编辑一篇 Markdown 文档，写下修改说明，留下一个版本。</p></li>
 <li><b>02 / DIFF</b><h2>核对变化</h2><p>在提交历史中找到刚才的操作，并排对照字段修改前后的值。</p></li>
 <li><b>03 / TIME TRAVEL</b><h2>浏览旧快照</h2><p>只读查看提交前的数据，再返回最新版本。刚才的修改依然保留。</p></li></ol></main>
-<footer>PollyDB Studio · Powered by vhttpd<span>独立访客分支 · 共享示例数据</span></footer>
+${siteFooter}
 <script>
 const {t}=${localeScript(true)};
 function refresh(){

@@ -12,7 +12,19 @@
     "keywords": [],
     "icon": "",
     "entry": "component.toml",
-    "variables": {},
-    "credentials": {},
-    "credential_templates": {}
+    "variables": {
+        "STUDIO_SETTINGS_FILE": { "secret": false }
+    },
+    "credentials": {
+        "transfer": { "type": "pollydb-object-service", "required": false }
+    },
+    "credential_templates": {
+        "pollydb-object-service": {
+            "name": "PollyDB object service",
+            "fields": {
+                "accessKeyId": { "label": "Access key ID", "required": true, "secret": false },
+                "secretAccessKey": { "label": "Secret access key", "required": true, "secret": true }
+            }
+        }
+    }
 }

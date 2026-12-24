@@ -13,15 +13,22 @@ export function metadata(rows) {
   return rows.map(row=>Object.fromEntries(Object.entries(row).map(([k,v])=>[k.toUpperCase(),v])));
 }
 
-export async function inBranch(db, branch, callback, {readOnly=false}={}) {
+export async function inBranch(db, branch, callback, {readOnly=false,headOnly=false,trace,gateway}={}) {
   const target = branchName(branch);
   // Keep the same dbx session throughout. SWITCH must run outside a SQL
   // transaction, so replace the driver's initial empty transaction.
   return db.transaction(async tx => {
     const query = async (sql,params=[]) => {
+      const started=Date.now();
       const result = await tx.query(sql,params);
+      trace?.add("sql_roundtrip",started);
       if (!result.ok) throw Error(result.error || "查询失败");
       return result;
+    };
+    query.setCommitMessage=async message=>{
+      if(tx.setCommitMessage){tx.setCommitMessage(message);return}
+      await query("COMMIT MESSAGE $1",[message]);
+      await query("BEGIN");
     };
     if(!tx.preparedBranch){
       if(!tx.fresh)await query("ROLLBACK");
@@ -29,11 +36,14 @@ export async function inBranch(db, branch, callback, {readOnly=false}={}) {
       await query("BEGIN");
       if(readOnly)await query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     }
-    const branches = metadata((await query("SELECT * FROM POLLY_BRANCHES()")).rows);
+    const branches = metadata((await (headOnly
+      ?query("SELECT branch_name, head_commit, is_current, current_database() AS db_name FROM POLLY_BRANCHES() WHERE is_current AND branch_name=$1",[branch])
+      :query("SELECT * FROM POLLY_BRANCHES()"))).rows);
     const current = branches.find(b=>b.BRANCH_NAME===branch && ["t","true","1"].includes(b.IS_CURRENT));
     if (!current) throw Error("当前分支不匹配，请刷新");
+    if(headOnly&&current.DB_NAME!==db.name)throw Error("数据源与登录数据库不一致");
     return callback(query, current.HEAD_COMMIT, branches);
-  },{timeoutMs:12000,...(readOnly&&db.direct?{branchSetup:true,branch}:{})});
+  },{timeoutMs:12000,trace,gateway,...(db.direct?{branchSetup:true,branch,readOnly}:{})});
 }
 
 export async function createBranch(query,name,source) {
@@ -109,9 +119,7 @@ export async function changeRows(query,tables,body,guest=false) {
       await applyRow(query,table,change,guest);
     }catch(e){throw Error("第 "+(i+1)+" 项失败 · "+e.message)}
   }
-  await query("COMMIT MESSAGE $1",[message.trim()]);
-  // dbx finishes its session with COMMIT.
-  await query("BEGIN");
+  await query.setCommitMessage(message.trim());
 }
 
 export async function diff(query,table,from,to) {
@@ -198,11 +206,11 @@ export async function revert(query,branch,body) {
 }
 
 // Traverse both parents. The graph is bounded independently of branch length.
-export async function commitGraph(query,branches,head) {
+export async function commitGraph(query,branches,head,limit=48) {
   const pending=new Set([head,...branches.map(b=>b.HEAD_COMMIT)].filter(Boolean));
   const seen=new Set(),nodes=[];
-  while(pending.size && nodes.length<48){
-    const batch=[...pending].slice(0,Math.min(8,48-nodes.length));
+  while(pending.size && nodes.length<limit){
+    const batch=[...pending].slice(0,Math.min(8,limit-nodes.length));
     for(const id of batch){pending.delete(id);seen.add(id)}
     for(const c of await details(query,batch)){
       nodes.push(c);

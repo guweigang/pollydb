@@ -1,3 +1,4 @@
+import {studioEnv} from "./runtime-config.mjs";
 import crypto from "node:crypto";
 import {valid} from "./database-requests.mjs";
 import {roleFor,hash,validName,fetchRecord,saveRecord,dataDirectory} from "./access.mjs";
@@ -39,7 +40,7 @@ export async function matrix(pool,session){
   const elevated=v=>["true","t","1"].includes(String(v));
   const users=roles.filter(r=>r.ROLNAME!=="polly.system").map(r=>({
     user:r.ROLNAME,enabled:elevated(r.ROLCANLOGIN),system:elevated(r.ROLSUPER),
-    protected:elevated(r.ROLSUPER)||[session.user,process.env.STUDIO_DB_USER].includes(r.ROLNAME),roles:[]
+    protected:elevated(r.ROLSUPER)||[session.user,studioEnv.STUDIO_DB_USER].includes(r.ROLNAME),roles:[]
   }));
   const names=session.databases.map(d=>d.name);
   for(const name of names){
@@ -53,7 +54,8 @@ export async function instancePage({$,main,api,link,div,node,btn,notice,isEnglis
   $("nav").append(link(["返回控制台","Console"],"/admin"),link("PollyHub","/"));
   const {names,users}=await api("/admin/api/matrix");
   const search=input();search.type="search";search.placeholder=isEnglish()?"Filter users":"筛选用户";
-  const wrap=node("section"),table=node("table"),area=node("div","","grid");
+  search.className="instanceSearch";
+  const wrap=node("section","","instanceSection"),table=node("table"),area=node("div","","grid");
   const roles={none:["无权限","None"],reader:["只读","Reader"],writer:["读写","Writer"],admin:["库管理员","Admin"],sysadmin:["系统管理员","System admin"]};
   const header=table.createTHead().insertRow();
   header.append(node("th",["账号","Account"]));
@@ -88,7 +90,12 @@ export async function instancePage({$,main,api,link,div,node,btn,notice,isEnglis
   }
   search.oninput=()=>users.forEach((u,i)=>body.rows[i].hidden=!u.user.toLowerCase().includes(search.value.trim().toLowerCase()));
   area.append(table);
-  wrap.append(div(node("h2",["数据库授权","Database grants"]),search),node("p",["这里显示显式授权。公开协作权限由各库的公开与注册设置决定。","Explicit grants are shown here. Public collaboration is controlled by each database’s publishing settings."]),area);
+  const grantsHeading=node("div");
+  grantsHeading.append(node("h2",["数据库授权","Database grants"]),node("p",
+    ["这里显示显式授权。公开协作权限由各库的公开与注册设置决定。","Explicit grants are shown here. Public collaboration is controlled by each database’s publishing settings."]));
+  const grantsToolbar=div(grantsHeading,search);
+  grantsToolbar.classList.add("instanceToolbar");
+  wrap.append(grantsToolbar,area);
   main.append(div(node("h1",["实例管理","Instance administration"]),node("code",names.length+" DB","pill")),wrap);
   const t=(zh,en)=>isEnglish()?en:zh;
   const run=async body=>{
@@ -100,9 +107,9 @@ export async function instancePage({$,main,api,link,div,node,btn,notice,isEnglis
     }
     throw Error(t("任务仍在运行，请刷新核对结果","Job still running. Refresh to check progress."));
   };
-  const summary=node("section");
+  const summary=node("section","","instanceSection");
   main.insertBefore(summary,wrap);
-  const create=input();create.placeholder=t("新数据库名","New database name");
+  const create=input();create.className="instanceName";create.placeholder=t("新数据库名","New database name");
   const backend=node("select");
   for(const [value,title] of [["default",["实例默认存储","Instance default"]],["local",["仅本地存储","Local only"]]]){
     const opt=node("option",title);opt.value=value;backend.add(opt);
@@ -119,6 +126,7 @@ export async function instancePage({$,main,api,link,div,node,btn,notice,isEnglis
     await run({action:"adopt",destination:name});
     location.reload();
   });
+  summary.firstChild.classList.add("instanceToolbar");
   summary.firstChild.append(attach);
   const inventory=await run({action:"overview"});
   const grid=node("div","","grid"),dbs=node("table");

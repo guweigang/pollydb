@@ -1,4 +1,4 @@
-export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,compareGraph,blobBrowser,transferCenter,storageView,accountMenu,reviewPage,ui) {
+export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,compareGraph,blobBrowser,transferCenter,storageView,accountMenu,reviewPage,ui,restoreDiscussionLinks,projectRoutes,mountProjectPanel) {
   const $ = id => document.getElementById(id);
   const icons = {
     db:"M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
@@ -13,7 +13,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+icons[key]+'"/></svg>';
   }
   document.querySelectorAll("[data-icon]").forEach(i=>i.innerHTML=icon(i.dataset.icon));
-  const footer=document.querySelector("footer"), side=document.querySelector("aside");
+  const footer=document.querySelector("main>footer"),side=document.querySelector("aside"),main=document.querySelector("main");
   let tables=[], selected, tab="data", offset=0, size=10, sort=0, dir="asc", sequence=0, sample="",sqlEditor,executedSQL;
   let branch="main",head="",busy=false,writable=false;
   let forkLabels={},myFork="",allowPR=true,wantMine=false;
@@ -21,7 +21,12 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
   function rememberFork(){
     if(!guest)return;
     const url=new URL(location.href);
-    if(branch==="main")url.searchParams.delete("fork");else url.searchParams.set("fork","mine");
+    if(document.documentElement.dataset.projectView){
+      url.searchParams.delete("fork");
+      url.searchParams.delete("ref");
+      url.searchParams.set("branch",branch);
+    }else if(branch==="main")url.searchParams.delete("fork");
+    else url.searchParams.set("fork","mine");
     url.searchParams.delete("pr");url.searchParams.set("view","data");
     history.replaceState(history.state,"",url);
   }
@@ -71,7 +76,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     else if(kind){sqlEditor.replace(shelf[kind][i]);saveSQL()}
     e.target.value="";
   };
-  const entry=location.pathname==="/"?"":"/admin";
+  const entry=document.documentElement.dataset.app==="studio"?"/admin":"";
   document.documentElement.dataset.readonly="";
   addEventListener("studio-language-change",()=>sqlEditor?.localize(tables,selected));
   const modes=["data","structure","indexes","nodes","sql","history","diff","graph","merge"];
@@ -436,15 +441,15 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     try{
       branch=myFork||(await request("branch",{branch,head})).branch;
       rememberFork();
-      offset=0;files.reset();await load();
+      offset=0;await load();
     }catch(error){notice(error.message,true)}
     finally{busy=false}
   };
-  $("branch").onchange=()=>{branch=$("branch").value;rememberFork();offset=0;files.reset();load()};
+  $("branch").onchange=()=>{branch=$("branch").value;rememberFork();offset=0;load()};
   function setHead(id){
     head=id;
     $("branch").title=labelFor(branch)+" · "+id;
-    $("schema").textContent=(["graph","merge","files"].includes(tab)?$("database").textContent:(selected?.schema||""))+" · "+(snapshot||id).slice(0,8);
+    $("schema").textContent=(["graph","merge","files","history","diff"].includes(tab)?$("database").textContent:(selected?.schema||""))+" · "+(snapshot||id).slice(0,8);
   }
   function confirmVersion(title,description,endpoint,payload){
     if(draft.changes.length)return notice(tr=>tr("请先处理当前分支的暂存变更"),true);
@@ -544,7 +549,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     headRef.value=branch!==base.value?branch:[...refs.keys()].find(key=>key!==base.value);
     const swap=button("⇄",()=>{[base.value,headRef.value]=[headRef.value,base.value];update()});
     ui.set(swap,t=>t("交换分支"),"aria-label");
-    const diff=button(t=>t("当前表差异"),()=>view("diff",[refs.get(base.value),refs.get(headRef.value)]));
+    const diff=button(t=>t("差异"),()=>view("diff",[refs.get(base.value),refs.get(headRef.value)]));
     function update(){
       const left=refs.get(base.value),right=refs.get(headRef.value);
       const result=compareGraph(history,left,right);
@@ -626,13 +631,15 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
           const line=$("rows").children[i];line.cells[0].title=c.COMMIT_CID;
           line.cells[1].className="wrap";
           if(selected)line.cells[4].append(button(tr=>tr("快照"),()=>travel(c.COMMIT_CID)));
-          if(writable&&c.parents?.length===1)line.cells[4].append(button("Revert",()=>undo(c)));
-          if(c.PARENT_CID && selected)line.cells[4].append(button(tr=>tr("差异"),()=>view("diff",[c.PARENT_CID,c.COMMIT_CID])));
+          if(writable&&!c.structure&&c.parents?.length===1)line.cells[4].append(button("Revert",()=>undo(c)));
+          const parent=c.parents?.[0]||c.PARENT_CID||(c.structure&&!guest?"before":"");
+          if(parent)line.cells[4].append(button(tr=>tr("差异"),()=>view("diff",[parent,c.COMMIT_CID])));
         });
         return;
       }
       const choices=commits.map(c=>[c.COMMIT_CID,c.COMMIT_CID.slice(0,8)+" · "+c.MESSAGE]);
       for(const b of branches)if(b.HEAD_COMMIT)choices.push([b.HEAD_COMMIT,labelFor(b.BRANCH_NAME)+" · "+b.HEAD_COMMIT.slice(0,8)]);
+      if(!guest&&commits.some(c=>c.structure&&!c.PARENT_CID))choices.push(["before",ui.t("首次结构变更前")]);
       if(pair && !choices.some(([id])=>id===pair[0]))choices.push([pair[0],pair[0].slice(0,10)]);
       if(pair && !choices.some(([id])=>id===pair[1]))choices.push([pair[1],pair[1].slice(0,10)]);
       $("compare").hidden=false;
@@ -644,31 +651,97 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
       await compare();
     }catch(e){if(ticket===sequence)notice(e.message,true)}
   }
+  function resetDiff(){
+    $("diffDetails").hidden=$("panel").hidden=true;
+    $("diffDetails").replaceChildren();
+    $("rows").replaceChildren();
+    $("head").replaceChildren();
+    return ++sequence;
+  }
   async function compare(){
-    const ticket=++sequence;
-    $("panel").hidden=true;
-    if($("from").value===$("to").value)return notice(tr=>tr("两个版本相同。请先提交修改，或选择其他版本。"));
+    const ticket=resetDiff();
+    const from=$("from").value,to=$("to").value;
+    if(!from||!to||from===to)return notice(tr=>tr("两个版本相同。请先提交修改，或选择其他版本。"));
     notice(tr=>tr("比较快照…"));
     try{
-      const params=new URLSearchParams({table:selected.sqlName,from:$("from").value,to:$("to").value});
-      const {changes}=await request("diff?"+params);
+      const {summary,files,structure,structureOnly}=await request("diff?"+new URLSearchParams({scope:"summary",from,to}));
       if(ticket!==sequence)return;
-      notice(tr=>selected.name+" · "+changes.length+tr(" 行变化"));
-      if(!changes.length)return;
-      render(["操作","主键","字段","之前","之后"],changes.flatMap(c=>c.fields.map(k=>({
-        "操作":c.action,"主键":JSON.parse(c.key).join(", "),"字段":k,"之前":display(c.before?.[k]),"之后":display(c.after?.[k])
-      }))));
-      for(const line of $("rows").children){line.cells[3].className="old wrap";line.cells[4].className="new wrap"}
+      const changed=summary.filter(t=>t.source?.total);
+      const unknown=summary.filter(t=>t.unavailable);
+      const bar=$("diffDetails"),pick=el("select","");
+      ui.set(pick,tr=>tr("变更内容"),"aria-label");
+      if(structure?.length)pick.add(ui.option(tr=>tr("表结构")+" · "+structure.length+tr(" 项变化"),"structure"));
+      for(const item of changed){
+        const c=item.source;
+        pick.add(ui.option(tr=>item.name+" · "+c.total+tr(" 行变化"),item.table));
+      }
+      if(files?.length)pick.add(ui.option(tr=>tr("文件库")+" · "+files.length+tr(" 个文件"),"files"));
+      const warning=tr=>[unknown.length?unknown.length+" "+tr("张表未能比较")+" ("+unknown.map(t=>t.name).join(", ")+")":"",
+        files===null?tr("文件未能比较，请检查文件服务或清单大小。"):""].filter(Boolean).join(" · ");
+      if(!pick.options.length){
+        return notice(tr=>[structureOnly?"":tr("未发现行或文件变化。"),tr(structure?"表结构无变化。":"没有对应的结构快照。仅能比较 Studio 已记录的结构变更。"),warning(tr)].filter(Boolean).join(" · "),!!unknown.length||files===null);
+      }
+      if(!structure?.length&&changed.some(t=>t.table===selected?.sqlName))pick.value=selected.sqlName;
+      bar.hidden=false;
+      const counts=el("small",""),pager=el("div","");
+      pager.className="row";
+      bar.replaceChildren(pick,counts,pager);
+      if(unknown.length||files===null)bar.append(el("small",warning));
+      async function show(page=0){
+        const seq=++sequence;
+        const item=changed.find(t=>t.table===pick.value);
+        $("panel").hidden=true;
+        $("rows").replaceChildren();pager.replaceChildren();
+        const schema=pick.value==="structure";
+        const list=schema?structure:files;
+        const c=item?.source;
+        ui.set(counts,c?tr=>tr("新增")+" "+c.INSERT+" · "+tr("修改")+" "+c.UPDATE+" · "+tr("删除")+" "+c.DELETE:"");
+        notice(tr=>tr("正在读取差异…"));
+        try{
+          const {changes,keyOnly,more}=item?
+            await request("diff?"+new URLSearchParams({scope:"rows",from,to,table:item.table,page})):
+            {changes:list.slice(page*40,page*40+40),more:list.length>page*40+40};
+          if(seq!==sequence)return;
+          if(page)pager.append(button(tr=>tr("上一页"),()=>show(page-1)));
+          if(page||more)pager.append(el("small",String(page+1)));
+          if(more)pager.append(button(tr=>tr("下一页"),()=>show(page+1)));
+          if(!changes.length)return notice(tr=>tr("该表无法比较，请检查结构或版本"),true);
+          if(schema){
+            render(["操作","类型","对象","之前","之后"],changes.map(c=>({
+              "操作":c.action,"类型":c.kind,"对象":c.path,"之前":c.before,"之后":c.after
+            })));
+          }else if(!item){
+            const desc=file=>file?file.size+" B · "+file.etag:"—";
+            render(["操作","文件路径","之前","之后"],changes.map(f=>({
+              "操作":f.action,"文件路径":f.key,"之前":desc(f.before),"之后":desc(f.after)
+            })));
+          }else if(keyOnly){
+            render(["操作","行键"],changes.map(c=>({"操作":c.action,"行键":c.key})));
+          }else{
+            render(["操作","主键","字段","之前","之后"],changes.flatMap(c=>c.fields.map(k=>({
+              "操作":c.action,"主键":JSON.parse(c.key).join(", "),"字段":k,"之前":display(c.before?.[k]),"之后":display(c.after?.[k])
+            }))));
+          }
+          if(!keyOnly)for(const line of $("rows").children){
+            line.cells[line.cells.length-2].className="old wrap";
+            line.cells[line.cells.length-1].className="new wrap";
+          }
+          notice(tr=>schema?tr("全库表结构")+" · "+structure.length+tr(" 项变化"):keyOnly?tr("大表或无主键表仅列出行键和操作"):item?item.name+" · "+c.total+tr(" 行变化"):tr("文件库")+" · "+files.length+tr(" 个文件"));
+        }catch(e){if(seq===sequence)notice(e.message,true)}
+      }
+      pick.onchange=()=>show();
+      await show();
     }catch(e){if(ticket===sequence)notice(e.message,true)}
   }
+  $("from").onchange=$("to").onchange=()=>{resetDiff();notice(tr=>tr("版本已更改，请点击对比。"))};
   $("compareGo").onclick=compare;
   const el=(tag,text)=>{const n=document.createElement(tag);ui.set(n,text);return n};
   const notice=(text,error=false)=>{ ui.set($("notice"),text); $("notice").className=error?"error":"" };
-  async function request(path,sql) {
+  async function request(path,sql,requestBranch=branch) {
     const headers=session?{"X-Playground-Session":session}:{};
     if(snapshot && /^(rows|search|nodes)[?]/.test(path))path+="&snapshot="+snapshot;
     const target=document.documentElement.dataset.database;
-    const url=entry+"/api/"+path+(path.includes("?")?"&":"?")+(target?new URLSearchParams({db:target,owner,oid})+"&":"")+"branch="+encodeURIComponent(branch);
+    const url=entry+"/api/"+path+(path.includes("?")?"&":"?")+(target?new URLSearchParams({db:target,owner,oid})+"&":"")+"branch="+encodeURIComponent(requestBranch);
     const response=await fetch(url,sql===undefined?{headers}:{
       method:"POST",headers:{...headers,"Content-Type":"application/json","X-Studio":"query"},body:JSON.stringify(typeof sql==="string"?{sql}:sql)
     });
@@ -724,7 +797,8 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
   };
   function readPage(start,count){
     const params=new URLSearchParams({schema:selected.schema,table:selected.name,size:count,offset:start,sort,dir});
-    return request("rows?"+params,{filter:currentFilter()});
+    const filter=currentFilter();
+    return request("rows?"+params,filter.rules.length?{filter}:undefined);
   }
   function tableTools(){
     const {rules,mode}=currentFilter();
@@ -939,7 +1013,9 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     ui.set($("gridHelp"),tr=>readOnly?tr("只读 · 拖选复制"):tr("双击编辑 · 拖选复制 / 粘贴 · 修改先暂存"));
     if(selected.keys.length&&selected.columns.some(c=>c.type==="blob"))
       ui.set($("gridHelp"),tr=>tr("点击 BLOB 查看原件和历史")+(readOnly?tr(" · 快照只读"):tr(" · 上传后可暂存")));
-    closeGrid=dataGrid({ui,$,el,button,blobs,table:selected,rows,offset,sort,dir,readOnly,notice,edit,markdown,picks,pickAll,
+    const onBuilt=restoreGrid;
+    restoreGrid=null;
+    closeGrid=dataGrid({onBuilt,ui,$,el,button,blobs,table:selected,rows,offset,sort,dir,readOnly,notice,edit,markdown,picks,pickAll,
       checked:()=>selectedRows,
       order:i=>{dir=sort===i&&dir==="asc"?"desc":"asc";sort=i;offset=0;view("data")},
       changes:row=>!readOnly && draft.head===head && draft.changes.find(c=>identity(c)===identity({table:selected.sqlName,key:rowKey(selected,row)})),
@@ -973,15 +1049,18 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     $("rows").replaceChildren();
     pageData=null;$("tableTools").hidden=$("indexBar").hidden=true;
     selectedRows=[];$("structureBar").hidden=$("batchBar").hidden=true;
+    $("diffDetails").hidden=true;$("diffDetails").replaceChildren();
     $("branchCompare").hidden=$("previewDiff").hidden=$("network").hidden=$("mergeTools").hidden=$("resolve").hidden=$("compare").hidden=$("insert").hidden=$("panel").hidden=footer.hidden=true;
     $("run").disabled=false;notice("");
     return ++sequence;
   }
   async function view(mode,pair) {
+    if(mode!=="data")restoreGrid=null;
     if(snapshot&&!["nodes","files","storage"].includes(mode))mode="data";
     if(tab==="files"&&mode!=="files"&&history.state?.uploadBranch)history.replaceState(null,"");
     const redraw=["files","storage"].includes(tab)||["files","storage"].includes(mode);
     tab=mode;
+    if(projectNav&&!main.hidden)paintProjectTab(tab==="files"?tab:tab==="structure"?"schema":"data",branch);
     const ticket=clear();
     document.body.classList.toggle("inStorage",mode==="storage");
     document.body.classList.toggle("inFiles",mode==="files");
@@ -990,7 +1069,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     setHead(head);
     for(const id of modes){
       $(id).classList.toggle("on",id===mode);
-      $(id).disabled=!selected && id!=="sql";
+      $(id).disabled=!selected && !["sql","history","diff"].includes(id);
     }
     $("editor").hidden=mode!=="sql";
     $("sqlStale").hidden=true;
@@ -1028,14 +1107,18 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
       $("schema").textContent=$("database").textContent;
       return mode==="graph"?graph(ticket):showMerge(ticket);
     }
-    if(mode==="history" || mode==="diff")return versions(mode,ticket,pair);
+    if(mode==="history" || mode==="diff"){
+      ui.set($("title"),tr=>tr(mode==="history"?"历史记录":"差异"));
+      $("schema").textContent=$("database").textContent;
+      return versions(mode,ticket,pair);
+    }
     if(!selected)return notice(tr=>tr("当前数据库暂无表"));
     if(mode==="nodes")return openNodes(ticket);
     if(mode==="indexes")return showIndexes();
     if(mode==="structure"){
       $("structureBar").hidden=false;
       render(["字段","数据类型","主键","允许为空",""],selected.columns.map(c=>({"字段":c.name,"数据类型":c.type,"主键":selected.keys.includes(c.name)?"是":"—","允许为空":c.required?"否":"是","":""})));
-      if(guest)return;
+      if(guest&&document.documentElement.dataset.independent!=="yes")return;
       selected.columns.forEach((c,i)=>{
         const cell=$("rows").children[i].lastChild;
         cell.append(button(tr=>tr("重命名"),()=>design("renameColumn",c.name)));
@@ -1071,11 +1154,21 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     document.querySelector("main").inert=true;
     side.inert=true;
     try{
-      const info=await request("catalog");
+      let info;
+      const mine=wantMine&&document.documentElement.dataset.fork;
+      if(mine)branch=mine;
+      try{info=await request("catalog")}
+      catch(error){
+        if(!mine||ticket!==sequence)throw error;
+        // A new account may not have a fork yet. Only fall back if confirmed.
+        branch="main";
+        info=await request("catalog");
+        if(info.branches.some(b=>b.BRANCH_NAME===mine)){branch=mine;throw error}
+      }
       if(ticket!==sequence)return;
       $("branch").disabled=$("create").disabled=false;
       forkLabels=info.forkLabels||{};
-      myFork=guest?info.branches.find(b=>b.BRANCH_NAME!=="main")?.BRANCH_NAME||"":"";
+      myFork=guest?info.branches.find(b=>b.BRANCH_NAME===document.documentElement.dataset.fork)?.BRANCH_NAME||"":"";
       allowPR=info.allowPR!==false;
       if(resumeState){
         const saved=resumeState;resumeState=null;
@@ -1091,16 +1184,16 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
       tables=info.tables;schemas=info.schemas;
       writable=info.writable===true;
       document.documentElement.toggleAttribute("data-readonly",!writable);
-      $("create").hidden=guest&&(branch!=="main"||(!myFork&&!info.allowFork));
-      if(guest)ui.set($("create"),t=>t(myFork?"打开我的 Fork":"创建 Fork"));
-      $("review").disabled=guest?branch==="main":branch!=="main";
+      $("create").hidden=guest&&(branch!=="main"||!myFork);
+      if(guest)ui.set($("create"),t=>t("打开我的 Fork"));
+      $("review").disabled=guest?branch==="main"&&!new URLSearchParams(location.search).has("pr"):branch!=="main";
       if(guest)ui.set($("review"),t=>t("提交合并申请"));
       for(const id of ["manage","newTable","basketBtn"])$(id).disabled=false;
       options($("nsFilter"),["",...schemas],focusTable?.schema??$("nsFilter").value);
       ui.set($("nsFilter").options[0],tr=>tr("全部 Schema"));
       restore(info.database);
       $("branch").replaceChildren(...info.branches.map(({BRANCH_NAME:name})=>{
-        if(name==="main")return guest?ui.option(t=>t("main · 只读"),name):new Option(name,name);
+        if(name==="main")return guest&&document.documentElement.dataset.independent!=="yes"?ui.option(t=>t("main · 只读"),name):new Option(name,name);
         return new Option(labelFor(name),name);
       }));
       $("branch").value=branch;setHead(info.head);
@@ -1154,8 +1247,12 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
       focusTable=null;
       if(!current){offset=sort=0;dir="asc"}
       selected=current || tables.find(t=>t.name===(guest?"docs":"products")) || tables[0];
+      let positions;
       if(pendingView){
         const s=pendingView;pendingView=null;
+        positions=s.positions;
+        if(s.namespace&&schemas.includes(s.namespace))$("nsFilter").value=s.namespace;
+        if(typeof s.search==="string")$("search").value=s.search;
         const table=tables.find(t=>t.sqlName===s.table);
         if(table){
           selected=table;
@@ -1167,7 +1264,13 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
         if([...modes,"files",...(guest?[]:["storage"])].includes(s.tab))tab=s.tab;
       }
       if(!selected?.columns[sort])sort=0;
-      tree();view(selected||["files","storage","sql"].includes(tab)?tab:"sql");
+      tree();
+      restoreGrid=positions?()=>restoreScroll(positions):null;
+      const render=view(selected||["files","storage","sql","history","diff"].includes(tab)?tab:"sql");
+      if(positions){
+        await render;
+        restoreScroll(positions);
+      }
     }catch(e){
       if(ticket!==sequence)return;
       $("branch").disabled=false;
@@ -1215,6 +1318,28 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     edit(pk?"update":"insert",row);
     Array.from($("dialog").querySelectorAll("[data-blob-column]")).find(b=>b.dataset.blobColumn===column)?.click();
   }});
+  const projectNav=document.querySelector(".projectNav"),overviewHost=$("projectOverview");
+  const projectToolbar=document.querySelector(".workspaceToolbar"),discussionHost=$("projectDiscussions");
+  const projectViewer=document.querySelector(".projectViewer")?.textContent.slice(1)||"";
+  function paintProjectTab(current,ref){
+    for(const anchor of projectNav.querySelectorAll("a")){
+      const url=new URL(anchor.href);
+      if(ref==="main")url.searchParams.delete("ref");
+      else url.searchParams.set("ref",ref);
+      anchor.href=url.href;
+      if(anchor.dataset.projectTab===current)anchor.setAttribute("aria-current","page");
+      else anchor.removeAttribute("aria-current");
+    }
+    restoreDiscussionLinks?.(projectNav,projectViewer);
+  }
+  document.querySelector(".projectChrome")?.addEventListener("click",event=>{
+    if(event.defaultPrevented||event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    const anchor=event.target.closest("a[href]");
+    if(!anchor||!center.busy())return;
+    event.preventDefault();
+    notice(ui.t("有传输正在运行，已在新标签页打开"));
+    window.open(anchor.href,"_blank","noopener");
+  });
   const blobs=blobBrowser({ui,center,uploads:()=>files,$,el,button,request,guest,rowKey,context:()=>({table:selected,id:snapshot||head})});
   let guide=null,resetting=false;
   function forget(){
@@ -1246,7 +1371,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     $("storage").hidden=false;
     $("storage").onclick=()=>{side.classList.remove("open");view("storage")};
   }
-  $("files").onclick=()=>{side.classList.remove("open");files.reset();view("files")};
+  $("files").onclick=()=>{side.classList.remove("open");view("files")};
   const selectors=[
     ["heading_text","全部标题"],...Array.from({length:6},(_,i)=>["heading_text:"+(i+1),"H"+(i+1)+" 标题"]),
     ["link_host","链接域名"],["image_host","图片域名"],["code_block_lang","代码语言"],
@@ -1380,20 +1505,44 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
   $("nodePath").oninput=()=>{$("nodeList").value=$("nodePath").value;invalidateNodes()};
   $("nodeBox").onsubmit=e=>{e.preventDefault();runNodes()};
 
-  let resumeState,pendingView;
+  let resumeState,pendingView,restoreGrid;
+  const scrollBoxes=()=>[document.querySelector("main"),side,$("panel"),$("panel").querySelector(".tabulator-tableholder")];
+  function restoreScroll(positions){
+    if(!positions)return;
+    for(const [i,box] of scrollBoxes().entries()){
+      if(box&&positions[i]){box.scrollTop=positions[i][0];box.scrollLeft=positions[i][1]}
+    }
+  }
   function rememberWorkspace(){
     if(!owner||!head||snapshot)return;
     saveSQL();
-    writeState(localStorage,personalKey("view"),{branch,tab,table:selected?.sqlName,offset,size,sort,dir,
-      signature:selected?signature(selected):null,filter:selected?filters.get(filterKey()):null});
+    const state={branch,tab,table:selected?.sqlName,offset,size,sort,dir,
+      namespace:$("nsFilter").value,search:$("search").value,
+      positions:scrollBoxes().map(box=>box?[box.scrollTop,box.scrollLeft]:null),
+      signature:selected?signature(selected):null,filter:selected?filters.get(filterKey()):null};
+    writeState(localStorage,personalKey("view"),state);
+    if(document.documentElement.dataset.projectView)
+      history.replaceState({...history.state,workspaceView:{...state,url:location.pathname+location.search}},"");
+
   }
   addEventListener("pagehide",rememberWorkspace);
   async function start(){
     const params=new URLSearchParams(location.search);
-    if(owner&&params.has("restore")&&!params.has("pr")&&!params.has("fork")&&!location.hash)resumeState=readState(localStorage,personalKey("view"),null);
+    const saved=history.state?.workspaceView;
+    if(owner&&saved?.url===location.pathname+location.search&&!params.has("pr")&&!location.hash)
+      resumeState=saved;
+    else if(owner&&params.has("restore")&&!params.has("pr")&&!params.has("fork")&&!location.hash)resumeState=readState(localStorage,personalKey("view"),null);
     wantMine=guest&&params.get("fork")==="mine"&&!history.state?.uploadBranch;
-    if(["history","graph"].includes(params.get("view")))tab=params.get("view");
-    if(params.has("files"))tab="files";
+    const requestedBranch=params.get("branch")||params.get("ref");
+    if(requestedBranch&&/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,99}$/.test(requestedBranch))branch=requestedBranch;
+    if(["history","graph","diff"].includes(params.get("view")))tab=params.get("view");
+    if(params.has("files")||document.documentElement.dataset.projectView==="files")tab="files";
+    if(params.get("view")==="structure"||document.documentElement.dataset.projectView==="schema")tab="structure";
+    if(params.has("table")){
+      const table=params.get("table");
+      const separator=table.indexOf(".");
+      focusTable={schema:separator<0?"public":table.slice(0,separator),name:table.slice(separator+1)};
+    }
     if(params.has("sql"))tab="sql";
     if(params.has("blobs"))focusTable={schema:"public",name:"blob_assets"};
     if(history.state?.uploadBranch){
@@ -1401,12 +1550,14 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
       branch=history.state.uploadBranch;
     }
     await load();
+    const pair=[params.get("from"),params.get("to")];
+    if(params.get("view")==="diff"&&pair.every(id=>/^[a-f0-9]{64}$/.test(id)))await view("diff",pair);
     if(location.hash==="#review"){
       if(guest&&branch==="main"){
         const own=[...$("branch").options].find(b=>b.value!=="main");
         if(own){branch=own.value;await load()}
       }
-      routeReview();
+      routeReview.route();
     }
   }
   const renderAccount=accountMenu($,ui,el,request);
@@ -1477,7 +1628,7 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
     finally{$("go").disabled=$("skip").disabled=false}
   };
   function travel(id,destination="data"){
-    snapshot=id;offset=sort=0;dir="asc";tab=destination;files.reset();
+    snapshot=id;offset=sort=0;dir="asc";tab=destination;
     document.body.classList.toggle("past",!!id);
     ui.set($("version"),tr=>tr("只读快照 · ")+id.slice(0,10));
     return id?view(tab):load();
@@ -1637,5 +1788,117 @@ export function client(ddl,transfer,nodePlan,fileBrowser,dataGrid,graphHistory,c
       });
     }catch(err){if(job===searchJob)$("searchStatus").textContent=err.message}
   };
-  start();
+  if(!overviewHost){start();return}
+
+  const projectBase=projectNav.querySelector(".projectPath").pathname;
+  const projectSections=["overview","data","schema","files","workspace","issues","reviews"];
+  let activeURL,overview,overviewBranch,overviewAbort,workspaceTask,discussions,activeReview;
+  const positionsByView=new Map();
+
+  async function showProject(url,push=false){
+    const route=projectRoutes.parse(url.pathname);
+    if(url.origin!==location.origin||route?.base!==projectBase||!projectSections.includes(route.tab))return;
+    const params=url.searchParams,requestedRef=params.get("branch")||params.get("ref")||"main";
+    const ref=/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,99}$/.test(requestedRef)?requestedRef:"main";
+    const workspaceWasHidden=main.hidden;
+    const onOverview=route.tab==="overview";
+    const onReview=route.tab==="reviews"&&route.id;
+    const onDiscussion=!onReview&&(route.tab==="issues"||route.tab==="reviews");
+    if(activeReview&&routeReview.saving()){
+      if(!push)history.pushState(null,"",activeURL);
+      return;
+    }
+    if(activeReview&&!onReview){routeReview.close();activeReview=null}
+    if(onOverview&&overviewBranch&&overviewBranch!==ref&&overview?.canLeave&&!overview.canLeave()){
+      if(!push&&activeURL)history.pushState(null,"",activeURL);
+      return;
+    }
+    if(activeURL){
+      if(!main.hidden){
+        positionsByView.set(branch+":"+tab,scrollBoxes().map(box=>box?[box.scrollTop,box.scrollLeft]:null));
+        if(push)rememberWorkspace();
+      }
+    }
+    if(!onDiscussion&&!discussionHost.hidden)discussions?.hide();
+    if(onReview&&params.has("review"))params.delete("review");
+    if(url.href!==location.href){
+      if(push)history.pushState(null,"",url);
+      else history.replaceState(history.state,"",url);
+    }
+    activeURL=url;
+    document.documentElement.dataset.projectView=route.tab;
+    overviewHost.hidden=!onOverview;
+    discussionHost.hidden=!onDiscussion;
+    main.hidden=side.hidden=projectToolbar.hidden=!!(onOverview||onDiscussion||onReview);
+    const navigate=target=>showProject(new URL(target,location.origin),true);
+    if(onReview){
+      paintProjectTab("reviews",ref);
+      document.title="PR #"+route.id+" · "+projectBase.slice(1)+" · PollyHub";
+      const list=new URL(url);
+      list.pathname=projectBase+"/pulls";
+      if(!list.search)list.search=new URL(projectNav.querySelector('[data-project-tab="reviews"]').href).search;
+      activeReview=route.id;
+      $("reviewPage").scrollTop=0;
+      return routeReview.openProject(projectBase.slice(1),route.id,()=>navigate(list.href));
+    }
+    if(onDiscussion){
+      paintProjectTab(route.tab,ref);
+      if(!discussions)discussions=mountProjectPanel(discussionHost,ref,projectViewer,navigate,new AbortController().signal,"discussion").discussion;
+      return discussions.draw(url);
+    }
+    document.title=projectBase.slice(1)+" · PollyHub";
+    if(onOverview){
+      paintProjectTab("overview",ref);
+      if(overviewBranch!==ref){
+        overviewAbort?.abort();
+        overviewAbort=new AbortController();
+        overviewBranch=ref;
+        overview=mountProjectPanel(overviewHost,ref,projectViewer,navigate,overviewAbort.signal,"overview");
+      }
+      return;
+    }
+    const mode=route.tab==="files"||params.has("files")?"files":route.tab==="schema"||params.get("view")==="structure"?"structure":"data";
+    paintProjectTab(mode==="structure"?"schema":mode,ref);
+    if(!workspaceTask){
+      workspaceTask=start();
+      await workspaceTask;
+      return;
+    }
+    await workspaceTask;
+    if(activeURL!==url)return;
+    const requested=params.get("table");
+    if(requested&&requested!==selected?.sqlName){
+      const separator=requested.indexOf(".");
+      focusTable={schema:separator<0?"public":requested.slice(0,separator),name:requested.slice(separator+1)};
+    }
+    if(route.tab==="workspace"){
+      tab="data";
+      workspaceTask=start();
+      await workspaceTask;
+      return;
+    }
+    if(workspaceWasHidden&&mode==="files"&&tab===mode&&branch===ref&&!$("fileList").hidden)return;
+    if(branch!==ref||focusTable||!head){
+      branch=ref;tab=mode;
+      workspaceTask=load();
+      await workspaceTask;
+    }else{
+      const position=positionsByView.get(branch+":"+mode);
+      if(position&&mode==="data")restoreGrid=()=>restoreScroll(position);
+      await view(mode);
+      if(activeURL===url)restoreScroll(position);
+    }
+  }
+  document.querySelector(".projectChrome").addEventListener("click",event=>{
+    if(event.defaultPrevented||event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    const link=event.target.closest("a[data-project-tab],a.projectPath");
+    if(!link)return;
+    const target=new URL(link.href),route=projectRoutes.parse(target.pathname);
+    if(!projectSections.includes(route?.tab))return;
+    event.preventDefault();
+    void showProject(target,true);
+  },true);
+  window.addEventListener("popstate",()=>void showProject(new URL(location.href)));
+  history.scrollRestoration="manual";
+  void showProject(new URL(location.href));
 }

@@ -4,13 +4,14 @@ protocol = "http"
 transport = "tcp"
 host = "127.0.0.1"
 port = 19874
+http_workers = 24
 
 [engines.pollydb-studio]
 kind = "vjsx"
 entry = "main.mjs"
 runtime_profile = "node"
 thread_count = 3
-resources = ["resource:db/pollydb"]
+resources = ["resource:db/pollydb", "resource:cache/pollyhub-overview"]
 
 [adapters.pollydb-studio]
 kind = "http-handler"
@@ -18,8 +19,8 @@ engine = "engine:pollydb-studio"
 
 [engines.pollydb-studio-parts]
 kind = "proxy"
-upstream = "http://127.0.0.1:19274"
 preserve_host = false
+options = { upstream = "${env.STUDIO_S3_ORIGIN:-http://127.0.0.1:19274}" }
 
 [adapters.pollydb-studio-parts]
 kind = "http-handler"
@@ -40,6 +41,23 @@ ingress = "listener:pollydb-studio"
 match.methods = ["GET", "HEAD"]
 match.paths = ["/studio/_download"]
 egress = "adapter:pollydb-studio-parts"
+
+[engines.pollydb-studio-events]
+kind = "proxy"
+preserve_host = true
+options = { upstream = "${env.STUDIO_EVENTS_ORIGIN:-http://127.0.0.1:19783}" }
+
+[adapters.pollydb-studio-events]
+kind = "http-handler"
+engine = "engine:pollydb-studio-events"
+
+[[pipelines]]
+id = "pollydb-studio.events"
+group = "pollydb-studio"
+ingress = "listener:pollydb-studio"
+match.methods = ["GET"]
+match.paths = ["/studio/_events"]
+egress = "adapter:pollydb-studio-events"
 
 [[pipelines]]
 id = "pollydb-studio.http"

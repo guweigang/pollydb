@@ -1,10 +1,11 @@
 import {databases,accessibleDatabases} from "./databases.mjs";
 import {databaseRequests} from "./database-requests.mjs";
 import {activeIdentity,localAdmin,loginPage,logout,newSession,currentUser,verifyLogin} from "./access.mjs";
+import {queryTiming} from "./hub-state.mjs";
 
 // Share credentials and session cookies. The selected application supplies
 // its own role gate and page routes, rechecked on every authenticated call.
-export async function withSession(ctx,{prefix,allowed,pages,activate},dispatch){
+export async function withSession(ctx,{prefix,allowed,pages,activate},dispatch,pageError){
   const path=ctx.path.slice(prefix.length)||"/";
   const en=/(?:^|;\s*)pollydb_locale=en(?:;|$)/.test(ctx.header("cookie")||"");
   const get=ctx.method==="GET",post=ctx.method==="POST";
@@ -38,26 +39,37 @@ export async function withSession(ctx,{prefix,allowed,pages,activate},dispatch){
     logout(ctx);
     return ctx.json({ok:true},200);
   }
+  const trace=queryTiming(ctx),authStarted=Date.now();
   const session=currentUser(ctx);
   const pageRequest=get&&pages.includes(path);
-  if(!session)return pageRequest?ctx.html(loginPage(prefix),200):ctx.json({error:"请登录"},401);
+  if(!session)return pageError?pageError(401):pageRequest?ctx.html(loginPage(prefix),200):ctx.json({error:"请登录"},401);
   const {user,identity}=session;
   const systemAdmin=localAdmin(user);
   let db,choices;
   try{
     const instance=systemAdmin&&prefix==="/admin"&&["/instance","/api/matrix","/api/instance","/api/databases"].includes(path);
-    const target=instance?null:ctx.queryParam("db",null);
-    const list=path==="/api/catalog"||path==="/api/dashboard"||path==="/api/matrix";
-    choices=(await accessibleDatabases(ctx.runtime.db,user,systemAdmin,!prefix,list?null:target)).filter(d=>allowed(d.role));
+    const project=prefix===""&&/^\/[^/]+\/[^/]+(?:\/.*)?$/.test(path)&&!path.startsWith("/api/")&&!path.startsWith("/assets/");
+    const target=instance?null:project?path.split("/")[2]:ctx.queryParam("db",null);
+    const list=path==="/api/stars"||path==="/api/catalog"||path==="/api/dashboard"||path==="/api/matrix";
+    // Resolve the selected database and verify the administrator against the
+    // same catalog snapshot. Regular roles still use the normal grant checks.
+    const verifiedAdmin=systemAdmin&&target!==null&&(path==="/api/rows"||path==="/api/sql");
+    choices=(await accessibleDatabases(ctx.runtime.db,user,systemAdmin,!prefix,list?null:target,
+      verifiedAdmin?session:null)).filter(d=>allowed(d.role));
     db=target===null?choices[0]:choices.find(d=>d.name===target);
     const owner=ctx.queryParam("owner",null),oid=ctx.queryParam("oid",null);
     const emptyAdmin=systemAdmin&&prefix==="/admin"&&pageRequest&&path==="/"&&target===null&&!choices.length;
-    if((!db&&!instance&&!emptyAdmin) || (owner!==null&&owner!==identity)||(oid!==null&&oid!==db?.oid)|| await activeIdentity(ctx.runtime.db,user)!==identity)
-      return pageRequest?ctx.html(loginPage(prefix,true),403):ctx.json({error:"该账号无权访问此入口"},403);
+    if((!db&&!instance&&!emptyAdmin) || (owner!==null&&owner!==identity)||(oid!==null&&oid!==db?.oid)||
+       (!verifiedAdmin&&await activeIdentity(ctx.runtime.db,user)!==identity))
+      return pageError?pageError(403):pageRequest?ctx.html(loginPage(prefix,true),403):ctx.json({error:"该账号无权访问此入口"},403);
+    if(trace&&verifiedAdmin){
+      trace.authorized=true;
+      trace.add("auth",authStarted);
+    }
     if(emptyAdmin)return dispatch({db,databases:[],user,identity,role:"admin",systemAdmin,path:"/instance",pageRequest,get,post,en,prefix});
-  }catch{return ctx.json({error:"无法读取 PollyDB 权限"},503)}
+  }catch{return pageError?pageError(503):ctx.json({error:"无法读取 PollyDB 权限"},503)}
   const databases=choices.map(({name,role})=>({name,role}));
-  return dispatch({db,databases,user,identity,role:db?.role||"admin",systemAdmin,path,pageRequest,get,post,en,prefix});
+  return dispatch({db,choices,databases,user,identity,role:db?.role||"admin",systemAdmin,path,pageRequest,get,post,en,prefix});
 }
 
 export async function registrationDatabase(ctx){

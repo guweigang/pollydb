@@ -1,63 +1,35 @@
-import {spawn} from "node:child_process";
+import {bridge} from "./bridge.mjs";
+import {scopedBranchTransaction} from "./native-resources.mjs";
+import {studioEnv,pgHost} from "./runtime-config.mjs";
 
-// The Workbench DB resource is a single fixed pool. Other catalogs need a
-// fresh libpq session pinned to the selected database through COMMIT.
+// Branch transactions can use a pinned lease from the native Workbench gateway.
 export function postgres(database,oid=""){
   if(!/^[a-zA-Z0-9_.-]{1,63}$/.test(database))throw Error("Invalid database");
-  async function connection(fn,retry=true,branch=""){
-    const {STUDIO_PG_SOCKET,STUDIO_PG_CLIENT,STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE}=process.env;
+  function connection(fn,retry=true){
+    const {STUDIO_PG_CLIENT,STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE}=studioEnv;
     if(!STUDIO_PG_CLIENT?.startsWith("/"))throw Error("Missing PostgreSQL client");
-    const pooled=!!branch&&/^\d+$/.test(oid)&&STUDIO_PG_SOCKET?.startsWith("/");
-    const args=pooled?["--lease",database,oid,branch]:[database];
-    const proc=spawn(STUDIO_PG_CLIENT,args,{stdio:"pipe",env:{
-      ...(pooled?{STUDIO_PG_SOCKET}:{STUDIO_AUTH_PGPORT,STUDIO_DB_USER,STUDIO_MANAGEMENT_PASSFILE}),PGCONNECT_TIMEOUT:"4"
-    }});
-    let buffer="",pending,closed=false;
-    const ready=new Promise((resolve,reject)=>{pending={resolve,reject}});
-    const fail=()=>{
-      closed=true;
-      pending?.reject(Error("Database connection failed"));
-      pending=null;
-    };
-    proc.on("error",fail);proc.on("close",fail);
-    proc.stdout.on("data",chunk=>{
-      buffer+=chunk.toString();
-      if(!pending||!buffer.includes("\n"))return;
-      const line=buffer.slice(0,buffer.indexOf("\n"));buffer=buffer.slice(line.length+1);
-      if(line==="ready"){pending.resolve();pending=null;return}
-      try{pending.resolve(JSON.parse(Buffer.from(line,"base64").toString("utf8")))}
-      catch{fail()}
-      pending=null;
-    });
-    const query=(sql,params=[])=>new Promise((resolve,reject)=>{
-      if(pending||closed)return reject(Error("Database connection unavailable"));
-      pending={resolve,reject};
-      proc.stdin.write(JSON.stringify({sql,params})+"\n");
-    });
-    const timer=setTimeout(()=>{fail();proc.kill()},16000);
-    try{
-      // Retry only the handshake. Never replay a command or a commit.
-      await ready.catch(()=>{});
-      if(closed){
-        if(retry)return connection(fn,false);
-        throw Error("Database connection failed");
-      }
-      return await fn({query,preparedBranch:pooled});
-    }
-    finally{clearTimeout(timer);if(!closed){proc.stdin.end();proc.kill()}}
+    const env={STUDIO_AUTH_PGHOST:pgHost(),STUDIO_AUTH_PGPORT,STUDIO_DB_USER,PGPASSFILE:STUDIO_MANAGEMENT_PASSFILE,PGCONNECT_TIMEOUT:"4"};
+    return bridge(STUDIO_PG_CLIENT,[database],env,
+      send=>fn({query:(sql,params=[])=>send({sql,params})}),
+      retry?()=>connection(fn,false):null);
   }
   return {
     query:(sql,params)=>connection(c=>c.query(sql,params)),
-    transaction:(fn,options)=>connection(async tx=>{
-      // inBranch starts its own transaction after selecting the branch.
-      if(options?.branchSetup)tx.fresh=true;
-      else if(!(await tx.query("BEGIN")).ok)throw Error("BEGIN failed");
-      try{
-        const result=await fn(tx);
-        const commit=await tx.query("COMMIT");
-        if(!commit.ok)throw Error(commit.error);
-        return result;
-      }catch(error){await tx.query("ROLLBACK").catch(()=>{});throw error}
-    },true,options?.branchSetup?options.branch:"")
+    transaction:(fn,options)=>{
+      const readOnly=options?.readOnly!==false;
+      const socket=readOnly?studioEnv.STUDIO_SCOPED_READ_SOCKET:studioEnv.STUDIO_SCOPED_WRITE_SOCKET;
+      if(options?.branchSetup&&/^\d+$/.test(oid)&&socket)
+        return scopedBranchTransaction(socket,database,String(oid),options.branch,readOnly,fn,options.trace,options.gateway);
+      return connection(async tx=>{
+        if(!(await tx.query("BEGIN")).ok)throw Error("BEGIN failed");
+        let message="";
+        try{
+          const result=await fn({...tx,setCommitMessage(value){message=value}});
+          const commit=message?await tx.query("COMMIT MESSAGE $1",[message]):await tx.query("COMMIT");
+          if(!commit.ok)throw Error(commit.error);
+          return result;
+        }catch(error){await tx.query("ROLLBACK").catch(()=>{});throw error}
+      });
+    }
   };
 }

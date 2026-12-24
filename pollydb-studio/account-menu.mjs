@@ -12,7 +12,7 @@ header .brand{font-size:16px;letter-spacing:-.4px}
 #usersDialog h2{font-size:16px;margin:0}
 #usersDialog .row{gap:8px;flex-wrap:wrap}
 #usersDialog button,#usersDialog select{font-size:13px}
-#userList{max-height:45vh;overflow:auto;margin-top:14px;border-block:1px solid var(--line)}
+#userList{max-height:45vh;overflow:auto;border-block:1px solid var(--line)}
 #userList>div{display:grid;grid-template-columns:minmax(0,1fr) 76px 128px 128px 82px;align-items:center;gap:10px;min-height:45px;padding:7px 4px}
 #userList>div+div{border-top:1px solid var(--line)}
 #userList code{overflow-wrap:anywhere;font:13px var(--mono)}
@@ -22,14 +22,15 @@ header .brand{font-size:16px;letter-spacing:-.4px}
 #userList .status:before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:5px}
 #userList [data-state=enabled] .toggleLogin{color:#a32e29}
 #userList [data-state=disabled] .toggleLogin{color:var(--green)}
-#userFilter{margin-top:12px}
-#userEmpty{text-align:center;color:var(--sub);font-size:13px}
+#usersDialog>:is(#userFilter,#userList,#userEmpty,#accountForm){margin-block-start:var(--workspace-gap)}
+#userList:not(:has(>div:not([hidden]))){display:none}
+#userEmpty{margin-block-end:0;text-align:center;color:var(--sub);font-size:13px}
 @media(max-width:670px){
   #userList>div{grid-template-columns:1fr 1fr auto;gap:6px}
   #userList code{grid-column:span 2}
   #userList button{padding:4px}
 }
-#accountForm{display:grid;gap:12px;margin-top:16px}
+#accountForm{display:grid;gap:var(--workspace-gap)}
 #accountForm label{display:grid;gap:5px;font-size:13px}
 #accountForm .row{justify-content:flex-end}
 #accountNotice{margin-top:10px;font-size:13px;color:var(--green)}

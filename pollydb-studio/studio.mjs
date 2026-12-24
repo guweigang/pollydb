@@ -1,3 +1,6 @@
+import {reviewMembers} from "./review-policy.mjs";
+import {saveNamespace,namespaceChoices} from "./namespaces.mjs";
+import {commitSchema} from "./schema-history.mjs";
 import {instancePage,matrix,instanceJob} from "./instance.mjs";
 import {valid} from "./database-requests.mjs";
 import {writeAccount} from "./management.mjs";
@@ -25,7 +28,7 @@ const consoleApp={
   },
   canReview:branch=>branch==="main",
   canRead:()=>true,
-  canWrite:branch=>!branch.startsWith("studio_fork_")
+  canWrite:branch=>!branch.startsWith("studio_fork_")&&!branch.startsWith("hub_pr_")
 };
 
 export function studio(ctx){
@@ -34,6 +37,12 @@ export function studio(ctx){
 
 async function adminRoutes(ctx,session){
   const {path,get,post,systemAdmin,user}=session;
+  if(path==="/api/groups"&&post){
+    if(!systemAdmin)return ctx.json({error:"Access denied"},403);
+    if(ctx.bodyText("").length>4096)return ctx.json({error:"Invalid request"},413);
+    const r=await saveNamespace(ctx.runtime.db,session,ctx.jsonBody(null),true);
+    return ctx.json(r,r.status||201);
+  }
   if(path==="/api/instance")return instanceJob(ctx,session);
   if(path==="/instance"||path==="/api/matrix"){
     if(!systemAdmin||!get)return ctx.json({error:"Access denied"},403);
@@ -62,7 +71,7 @@ async function adminRoutes(ctx,session){
     try{
       const input=get?{op:"list"}:ctx.jsonBody(null);
       const result=await enrollment(session.db,input,user,tables);
-      if(get)result.data.primary=session.db.primary;
+      if(get){result.data.primary=session.db.primary;result.data.namespaces=await namespaceChoices(ctx.runtime.db)}
       return ctx.json(result.data,result.status);
     }catch{return ctx.json({error:"Settings unavailable"},503)}
   }
@@ -102,13 +111,13 @@ async function preview({query,branch,ctx}){
 }
 
 async function newBranch({ctx,query,branch,body,head,denied}){
-  if(String(body?.name).startsWith("studio_fork_"))return denied();
+  if(/^(studio_fork_|hub_pr_)/.test(String(body?.name)))return denied();
   if(!body || body.branch!==branch || body.head!==head) return ctx.json({error:"分支已更新，请刷新后重试"},409);
   await createBranch(query,body.name,branch);
   return ctx.json({ok:true},200);
 }
 
-async function changeSchema({ctx,query,branch,body,head,bad}){
+export async function changeSchema({ctx,query,branch,body,head,bad,session}){
   if(!body || body.branch!==branch || body.head!==head)return ctx.json({error:"版本已更新，请刷新"},409);
   const sql=ddl(body.spec);
   if(body.preview!==sql || body.databaseWide!==true)return bad("请确认全库结构变更");
@@ -123,7 +132,7 @@ async function changeSchema({ctx,query,branch,body,head,bad}){
   }
   if(body.spec.action.startsWith("drop") && body.confirm!==(body.spec.action==="dropIndex"?body.spec.index:body.spec.column||body.spec.name||body.spec.schema))
     return bad("删除前需输入完整名称");
-  await query(sql);
+  await commitSchema(query,session.db.oid,head,body.spec,sql);
   return ctx.json({ok:true},200);
 }
 
@@ -137,9 +146,10 @@ async function mergeBranches({ctx,query,branch,branches,body,head,denied}){
   return ctx.json({ok:true},200);
 }
 
-async function mergeReview({ctx,query,body,session,onCommit}){
+export async function mergeReview({ctx,query,branch,body,session,onCommit,denied}){
+  if(branch!=="main"||session.role!=="admin")return denied();
   const {approveReview,recordMerge}=reviewStore(session.db.scope);
-  const request=await approveReview(query,body);
+  const request=await approveReview(query,body,await reviewMembers(ctx.runtime.db,session.db));
   onCommit(()=>recordMerge(request,session.user,body.text));
   return ctx.json({ok:true},200);
 }

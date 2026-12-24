@@ -1,5 +1,5 @@
 // Isolate Tabulator's editable model from PollyDB's committed rows and keys.
-export function dataGrid({ui,$,el,button,blobs,table,rows,offset,sort,dir,order,stage,changes,readOnly,notice,edit,markdown,picks,pickAll,checked}){
+export function dataGrid({onBuilt,ui,$,el,button,blobs,table,rows,offset,sort,dir,order,stage,changes,readOnly,notice,edit,markdown,picks,pickAll,checked}){
   let host=$("sheet");
   const freeze=$("freeze"), fields=table.columns;
   const pref="studio-grid:"+JSON.stringify([document.documentElement.dataset.owner,document.documentElement.dataset.oid,$("database").textContent,table.sqlName,fields.map(c=>c.name)]);
@@ -176,7 +176,7 @@ export function dataGrid({ui,$,el,button,blobs,table,rows,offset,sort,dir,order,
       try{write(r,i,[[cell.getValue()]])}catch(e){notice(e.message,true)}
       refresh(r);
     });
-    grid.on("tableBuilt",()=>{fitFrozen();if(!readOnly)picks()});
+    grid.on("tableBuilt",()=>{fitFrozen();if(!readOnly)picks();onBuilt?.()});
     grid.on("renderComplete",fitFrozen);
     grid.on("columnResized",fitFrozen);
   }

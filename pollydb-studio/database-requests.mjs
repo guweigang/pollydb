@@ -1,6 +1,8 @@
+import {flushHubRecords} from "./hub-state.mjs";
+import {assignNewProject} from "./publication.mjs";
 import fs from "node:fs";
 import crypto from "node:crypto";
-import {activeIdentity,dataDirectory,fetchRecord,hash,saveRecord} from "./access.mjs";
+import {activeIdentity,dataDirectory,fetchRecord,hash,saveRecord,recordFiles} from "./access.mjs";
 import {writeAccount} from "./management.mjs";
 import {identifier} from "./repository.mjs";
 
@@ -11,7 +13,7 @@ export const valid=name=>typeof name==="string"&&/^[A-Za-z_][A-Za-z0-9_-]{0,62}$
 
 export async function databaseRequests(db,user,identity,admin,body){
   const dir=dataDirectory("database-requests");
-  const list=()=>fs.readdirSync(dir).filter(f=>/^[0-9a-f]{64}\.json$/.test(f))
+  const list=()=>recordFiles(dir).filter(f=>/^[0-9a-f]{64}\.json$/.test(f))
     .map(f=>fetchRecord(dir,f.slice(0,-5))).filter(Boolean);
   if(!body){
     const items=list().filter(r=>admin||r.identity===identity).sort((a,b)=>b.at-a.at)
@@ -47,10 +49,12 @@ export async function databaseRequests(db,user,identity,admin,body){
     if(!valid(r.name)||await activeIdentity(db,r.user)!==r.identity)return fail("Account unavailable");
     // Never grant on a name collision or replay a partially completed approval.
     finish("creating");
+    await flushHubRecords();
     try{
       await writeAccount("CREATE DATABASE "+identifier(r.name)+" ENGINE pollytree");
     }catch{return finish("failed")}
     try{
+      await assignNewProject(db,r.name,r.user);
       await writeAccount("GRANT ADMIN ON DATABASE "+identifier(r.name)+" TO "+identifier(r.user));
     }catch{return finish("ungranted")}
     return finish("created");

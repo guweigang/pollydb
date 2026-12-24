@@ -156,7 +156,7 @@ export function transferCenter({ui,$,button,el,request,scope,uploads,resumeBlob}
         anchor(t,link.get);t.native=true;return finish();
       }
       save();
-      const worker=state.worker=new Worker((location.pathname==="/"?"":"/admin")+"/assets/transfer-worker.js");
+      const worker=state.worker=new Worker((document.documentElement.dataset.app==="studio"?"/admin":"")+"/assets/transfer-worker.js");
       let time=performance.now(),base;
       worker.onerror=e=>finish(e.message||"浏览器无法启动下载任务");
       worker.onmessage=async({data})=>{

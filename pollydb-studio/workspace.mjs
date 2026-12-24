@@ -1,5 +1,10 @@
+import {projectNavigation,projectNavigationCSS} from "./project-navigation.mjs";
+import {mentionNames,mentionRecipients,reviewMembers} from "./review-policy.mjs";
+import {schemaDiff,labelCommit} from "./schema-history.mjs";
 import {tables} from "./catalog.mjs";
 import {publication} from "./publication.mjs";
+import {signal} from "./live.mjs";
+import {refreshReviews,legacyMigration,legacyMigrationBusy} from "./database-forks.mjs";
 import {forkFor} from "./access.mjs";
 import {forkLabels} from "./dashboard.mjs";
 import {consoleSelect} from "./console.mjs";
@@ -9,21 +14,35 @@ import {inspectBlob} from "./blobs.mjs";
 import {uploadsJS} from "./uploads-vendor.mjs";
 import {sqlJS} from "./sql-vendor.mjs";
 import {filesJS} from "./files-vendor.mjs";
-import {fileResponse} from "./objects.mjs";
+import {fileDiff,fileResponse} from "./objects.mjs";
 import {nodePlan,queryNodes} from "./nodes.mjs";
 import {accessible,textSearch} from "./experience.mjs";
 import {historyForUI,previewMerge,revert,commitGraph,metadata,identifier,inBranch,changeRows,whereClause,readRows,diff} from "./repository.mjs";
 import {page,guestPage,pageEnglish,guestEnglish} from "./page.mjs";
 import {reviewStore,reviewRows,reviewSummary} from "./reviews.mjs";
+import {queryGateway,queryTiming} from "./hub-state.mjs";
 
 const reads=["catalog","history","diff","graph","rows","reviews","review","health"];
 const writes=["sql","blob","files","nodes","rows","search","commit","revert","review-action"];
 
 export async function workspace(ctx,session,app){
   const {user,identity,role,systemAdmin,path,get,post,en,prefix,pageRequest}=session;
-  const {reviewAction,lockReviews,openReviews,reviewPlan}=reviewStore(session.db.scope);
+  const {reviewAction,lockReviews,openReviews,reviewPlan,approvalProgress}=reviewStore(session.db.scope);
   const guest=app.id==="pollyhub";
-  if(pageRequest)return ctx.html((guest?(en?guestEnglish:guestPage):(en?pageEnglish:page)).replace('<html','<html data-owner="'+identity+'" data-oid="'+session.db.oid+'" data-database="'+session.db.name+'"').replaceAll('src="/assets/', 'src="'+prefix+'/assets/'),200);
+  const independent=guest&&role==="admin";
+  if(pageRequest){
+    const project=session.project;
+    const view=session.projectView;
+    const discussion=["issues","reviews"].includes(view);
+    const communityPanel=view==="overview"||discussion;
+    const template=guest?(en?guestEnglish:guestPage):(en?pageEnglish:page);
+    const layout=project?template.replace("/* project navigation styles */",projectNavigationCSS).replace(/<header>\s*<div class="headerControls">([\s\S]*?)<\/div>\s*<button[^>]+id="language"[^>]*>[^<]*<\/button>\s*<\/header>/,(_,toolbar)=>
+      projectNavigation(ctx,project,session.projectView,session.projectViewer||user,false)
+      +'<div class="row workspaceToolbar">'+toolbar.replace(/<img class="logo".*?<\/div>\n/s,"")+'</div><div id="projectOverview"'+(view==="overview"?"":" hidden")+'></div><div id="projectDiscussions"'+(discussion?"":" hidden")+'></div>'):template;
+    const initial=communityPanel?layout.replace('class="row workspaceToolbar"','class="row workspaceToolbar" hidden')
+      .replace("<aside>","<aside hidden>").replace("<main>","<main hidden>"):layout;
+    return ctx.html(initial.replace('<html','<html data-project-view="'+(session.projectView||"")+'" '+(independent?'data-independent="yes" ':'')+'data-fork="'+(guest?forkFor(identity):'')+'" data-owner="'+identity+'" data-oid="'+session.db.oid+'" data-database="'+session.db.name+'"').replaceAll('src="/assets/', 'src="'+prefix+'/assets/'),200);
+  }
   if(get && ["/assets/studio-files.js","/assets/studio-editors.js","/assets/studio-uploads.js"].includes(path)){
     ctx.header("content-type","application/javascript; charset=utf-8");
     if(path==="/assets/studio-uploads.js")return ctx.text(uploadsJS,200);
@@ -51,8 +70,12 @@ export async function workspace(ctx,session,app){
   const writing=files&&["delete","begin","signPart","complete","abort"].includes(body.op);
   const branch=ctx.queryParam("branch","main"), own=forkFor(identity);
   const denied=()=>ctx.json({error:"当前账号无权执行此操作"},403);
-  if(!app.canRead(branch,own))return denied();
-  const writable=app.canWrite(branch,own);
+  const adminBranch=independent&&!branch.startsWith("studio_fork_")&&!branch.startsWith("hub_pr_");
+  if(!app.canRead(branch,own)&&!adminBranch)return denied();
+  const writable=(app.canWrite(branch,own)||adminBranch)&&!(guest&&branch===own&&legacyMigration(session.db,identity));
+  if(guest&&branch===own&&post&&(writing||["/api/commit","/api/revert"].includes(path))&&legacyMigrationBusy(session.db,identity))
+    return ctx.json({error:"Fork migration in progress"},409);
+  if(guest&&path==="/api/schema"&&(!independent||!adminBranch))return denied();
   if(!writable && post && (writing||["/api/commit","/api/revert","/api/schema","/api/merge"].includes(path)))
     return denied();
   if(post && ctx.queryParam("snapshot","") && (!files||writing) && !["/api/blob","/api/nodes","/api/rows","/api/search"].includes(path))
@@ -61,12 +84,18 @@ export async function workspace(ctx,session,app){
   try {
     if(post&&["/api/review-action","/api/reviews","/api/approve"].includes(path)){
       if(!body||typeof body!=="object"||ctx.bodyText("").length>3000000)return bad("申请参数无效");
-      if(!app.canReview(branch,own,path==="/api/review-action"?body.action:null))return denied();
+      const reviewActionRoute=path==="/api/review-action"&&guest&&(branch==="main"||branch===own);
+      const mergeRoute=path==="/api/approve"&&guest&&branch==="main"&&role==="admin";
+      if(!reviewActionRoute&&!mergeRoute&&!app.canReview(branch,own,path==="/api/review-action"?body.action:null))return denied();
       unlock=lockReviews();
     }
+    if(["/api/review","/api/reviews","/api/review-action","/api/approve","/api/dashboard"].includes(path))
+      await refreshReviews(ctx.runtime.db,session.db,!!unlock);
     let fileTask,afterCommit;
+    const rowsRequest=path==="/api/rows";
+    const headOnly=rowsRequest||consoleRequest;
     const response=await inBranch(session.db,branch,async(query,head,branches)=>{
-      const database=metadata((await query("SELECT current_database() AS db_name")).rows)[0].DB_NAME;
+      const database=headOnly?session.db.name:metadata((await query("SELECT current_database() AS db_name")).rows)[0].DB_NAME;
       if(database!==session.db.name)throw Error("数据源与登录数据库不一致");
       if(operation)return operation({ctx,query,branch,branches,head,own,body,session,bad,denied,onCommit:fn=>{afterCommit=fn}});
       if(consoleRequest){
@@ -79,19 +108,25 @@ export async function workspace(ctx,session,app){
       }
       if(guest&&post&&path==="/api/review-action"&&body.action==="resubmit"&&!(await publication(query)).allowPR)return denied();
       if(path==="/api/reviews" && get){
-        const requests=openReviews(branches,guest?identity:null,true).map(({id,title,user,head,status,at})=>({id,title,user,head,status,at}));
+        const member=role==="admin"||(await reviewMembers(ctx.runtime.db,session.db)).some(person=>person.id===identity);
+        const requests=openReviews(branches,role==="admin"?null:identity,true,member).map(({id,number,title,user,head,status,at})=>({id,number,title,user,head,status,at}));
         return ctx.json({requests},200);
       }
       if(path==="/api/review-action"&&post){
-        const updated=await reviewAction(query,body,{user,identity,guest},()=>tables(query));
-        return ctx.json({request:updated},200);
+        const members=await reviewMembers(ctx.runtime.db,session.db);
+        const mentions=await mentionRecipients(ctx.runtime.db,mentionNames(body.text));
+        const updated=await reviewAction(query,body,{user,identity,guest,admin:role==="admin",members,mentions},()=>tables(query));
+        return ctx.json({request:updated,approvalProgress:approvalProgress(updated,updated.plan,members)},200);
       }
       if(path==="/api/review" && get){
         const id=ctx.queryParam("id",""),source=ctx.queryParam("source","");
         let result;
         if(guest){
-          if(branch!==own||source)return denied();
-          if(id)result=await reviewPlan(query,id,identity,branches);
+          if((branch!==own&&!(branch==="main"&&id))||source)return denied();
+          if(id){
+            const members=await reviewMembers(ctx.runtime.db,session.db);
+            result=await reviewPlan(query,id,role==="admin"?null:identity,branches,members.some(person=>person.id===identity),members);
+          }
           else{
             const plan=await previewMerge(query,"main",own);
             const pending=openReviews(branches,identity,true).find(r=>r.head===plan.SOURCE_COMMIT);
@@ -100,7 +135,7 @@ export async function workspace(ctx,session,app){
           }
         }else{
           if(branch!=="main")return bad("请切换到 main 审核");
-          if(id)result=await reviewPlan(query,id,null,branches);
+          if(id)result=await reviewPlan(query,id,null,branches,false,await reviewMembers(ctx.runtime.db,session.db));
           else if(source!=="main"&&branches.some(b=>b.BRANCH_NAME===source))
             result={plan:await previewMerge(query,"main",source)};
           else return bad("请选择不同的分支");
@@ -116,18 +151,26 @@ export async function workspace(ctx,session,app){
           if(!table||!Number.isSafeInteger(page)||page<0||page>50000000)return bad("分页或排序参数无效");
           return ctx.json(await reviewRows(query,table,plan,ctx.queryParam("side","source"),page),200);
         }
+        if(result.request){
+          const author=result.request.identity===identity;
+          result.viewer={canAssign:role==="admin"||author,canMerge:role==="admin"&&branch==="main",
+            canApprove:(role==="admin"||result.request.reviewers?.some(person=>person.id===identity))&&
+              !(author&&result.approvalProgress?.preventSelf),
+            canReject:role==="admin",canResubmit:guest&&author&&(await publication(query)).allowPR,author};
+        }
         result.merged=result.merged||plan.SOURCE_COMMIT===plan.BASE_COMMIT||plan.SOURCE_COMMIT===plan.TARGET_COMMIT;
         result.summary=await reviewSummary(query,catalog,plan);
         return ctx.json(result,200);
       }
       if(guest){
-        branches=branches.filter(ref=>ref.BRANCH_NAME==="main" || ref.BRANCH_NAME===own);
+        branches=branches.filter(ref=>ref.BRANCH_NAME==="main"||ref.BRANCH_NAME===own||
+          independent&&!ref.BRANCH_NAME.startsWith("hub_pr_")&&!ref.BRANCH_NAME.startsWith("studio_fork_"));
         if(path==="/api/diff"){
           const ids=[ctx.queryParam("from",""),ctx.queryParam("to","")];
           const visibleHeads=new Set(branches.map(ref=>ref.HEAD_COMMIT));
           if(!ids.every(id=>visibleHeads.has(id))&&!await accessible(query,branch,ids))return denied();
         }
-        if(writing && body.branch!==own)return denied();
+        if(writing && (!writable||body.branch!==branch))return denied();
       }
       if(files){
         const id=ctx.queryParam("snapshot","")||head;
@@ -143,8 +186,10 @@ export async function workspace(ctx,session,app){
         fileTask=()=>fileResponse(ctx,database,branch,head,id,body,log);
         return null;
       }
-      if(get && path==="/api/graph")
-        return ctx.json({branches,head,...await commitGraph(query,branches,head)},200);
+      if(get && path==="/api/graph"){
+        const graph=await commitGraph(query,branches,head);
+        return ctx.json({branches,head,...graph,nodes:graph.nodes.map(labelCommit)},200);
+      }
       if(post&&path==="/api/revert"){
         if(!body || body.branch!==branch || head!==body.head)
           return ctx.json({error:"目标分支已变化，请刷新后重试"},409);
@@ -154,11 +199,37 @@ export async function workspace(ctx,session,app){
       if (get && path==="/api/history"){
         const commits=metadata((await query("SELECT * FROM POLLY_LOG('"+branch.replace(/'/g,"''")+"', 100)")).rows);
         const items=ctx.queryParam("parents","")==="1"?await historyForUI(query,commits):commits;
-        return ctx.json({commits:items,branches,head},200);
+        return ctx.json({commits:items.map(labelCommit),branches,head},200);
       }
       if (get && path==="/api/diff"){
-        const table=(await tables(query)).find(t=>t.sqlName===ctx.queryParam("table",""));
-        return ctx.json({changes:await diff(query,table,ctx.queryParam("from",""),ctx.queryParam("to",""))},200);
+        const from=ctx.queryParam("from",""),to=ctx.queryParam("to","");
+        if(!guest&&ctx.queryParam("scope","")==="summary"&&[from,to].includes("before")){
+          const other=from==="before"?to:from;
+          if(!/^[a-f0-9]{64}$/.test(other))return bad("请选择要对比的两个提交");
+          const structure=await schemaDiff(query,session.db.oid,branch,from==="before"?"":from,to==="before"?"":to);
+          return ctx.json({structure,summary:[],files:[],structureOnly:true},200);
+        }
+        if(![from,to].every(id=>/^[a-f0-9]{64}$/.test(id)))return bad("请选择要对比的两个提交");
+        const catalog=await tables(query),plan={BASE_COMMIT:from,SOURCE_COMMIT:to,TARGET_COMMIT:from};
+        if(ctx.queryParam("scope","")==="summary"){
+          let structure=null;
+          try{structure=await schemaDiff(query,session.db.oid,branch,from,to)}catch{ /* keep rows and files available */ }
+          const summary=await reviewSummary(query,catalog,plan);
+          // Release the SQL connection before listing immutable file metadata.
+          fileTask=async()=>{
+            let files=null;
+            try{files=await fileDiff(database,from,to)}catch{ /* show incomplete coverage in the UI */ }
+            return ctx.json({summary,files,structure},200);
+          };
+          return null;
+        }
+        const table=catalog.find(t=>t.sqlName===ctx.queryParam("table",""));
+        if(ctx.queryParam("scope","")==="rows"){
+          const page=Number(ctx.queryParam("page","0"));
+          if(!table||!Number.isSafeInteger(page)||page<0||page>50000000)return bad("分页或排序参数无效");
+          return ctx.json(await reviewRows(query,table,plan,"source",page),200);
+        }
+        return ctx.json({changes:await diff(query,table,from,to)},200);
       }
       if(post&&path==="/api/commit"){
         if(!body || body.branch!==branch || body.head!==head) return ctx.json({error:"分支已更新，请刷新后重试"},409);
@@ -173,13 +244,15 @@ export async function workspace(ctx,session,app){
           const policy=await publication(query);
           info.forkLabels=await forkLabels(query,branches,database,user,identity,guest);
           info.allowFork=policy.allowFork;info.allowPR=policy.allowPR;
-          Object.assign(info,{databases:session.databases,primary:session.db.primary,tables:await tables(query),schemas,branches,head,branch,guest,writable,
+          const visibleBranches=guest?branches.filter(b=>!b.BRANCH_NAME.startsWith("studio_fork_")||b.BRANCH_NAME===branch):branches;
+          Object.assign(info,{databases:session.databases,primary:session.db.primary,tables:await tables(query),schemas,branches:visibleBranches,head,branch,guest,writable,
             account:{user,role:systemAdmin?"sysadmin":role}});
         }
         return ctx.json(info,200);
       }
       if (((get || post) && path === "/api/rows") || (post && ["/api/blob","/api/search","/api/nodes"].includes(path))) {
-        const table = (await tables(query)).find(t=>t.schema===ctx.queryParam("schema","public") && t.name===ctx.queryParam("table",""));
+        const schema=ctx.queryParam("schema","public"),name=ctx.queryParam("table","");
+        const table = (await tables(query,false,rowsRequest?{schema,name}:null)).find(t=>t.schema===schema&&t.name===name);
         if (!table) return ctx.json({error:"找不到表"},404);
         const snapshot=ctx.queryParam("snapshot","");
         if(snapshot && (!/^[a-f0-9]{64}$/.test(snapshot) || (guest && !await accessible(query,branch,[snapshot]))))
@@ -205,18 +278,23 @@ export async function workspace(ctx,session,app){
         const tie = table.keys.filter(k=>k!==table.columns[sort].name).map(k=>", "+identifier(k)).join("");
         if(post && !body?.filter)return bad("缺少筛选条件");
         const {sql,params}=whereClause(table,body?.filter);
-        const total = (await query("SELECT COUNT(*) AS total FROM "+table.sqlName+asOf+sql,params)).rows[0];
         const result = await readRows(query,table,asOf+sql+` ORDER BY ${order}${tie} LIMIT ${size} OFFSET ${offset}`,params);
+        if(offset===0 && result.rows.length<size)
+          return ctx.json({...result,head,total:result.rows.length},200);
+        const total = (await query("SELECT COUNT(*) AS total FROM "+table.sqlName+asOf+sql,params)).rows[0];
         return ctx.json({...result,head,total:Number(total.TOTAL ?? total.total)},200);
       }
       return ctx.json({error:"not_found"},404);
-    },{readOnly:consoleRequest||get&&!operation});
+    },{readOnly:headOnly||get&&!operation,headOnly,trace:queryTiming(ctx),gateway:queryGateway(ctx)});
     if(afterCommit)afterCommit();
-    return fileTask?await fileTask():response;
+    const result=fileTask?await fileTask():response;
+    if(post&&((files&&["complete","delete"].includes(body.op))||["/api/branch","/api/commit","/api/revert","/api/schema","/api/merge","/api/approve"].includes(path)))
+      signal(session.db.scope,branch==="main"&&path!=="/api/branch"?"main":"branches",Date.now());
+    return result;
   } catch (err) {
     if(["/api/review-action","/api/approve","/api/reviews","/api/review"].includes(path)){
       const reason=String(err.message);
-      if(/^(申请|分支已|来源分支已|请逐行|请先|请填写|评论最多|变更行|请检查行|找不到评论|当前账号|找不到合并申请)/.test(reason))
+      if(/^(申请|分支已|来源分支已|请逐行|请先|请填写|评论最多|变更行|请检查行|找不到评论|当前账号|找不到合并申请|审批规则|Reviewer|无权指定|冲突选择)/.test(reason))
         return ctx.json({error:reason},409);
     }
     if(consoleRequest&&guest)return bad("查询失败，请检查 SQL 语法、表名和字段名。");

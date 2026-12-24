@@ -1,5 +1,24 @@
 export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editDocument,context,refresh,setHead}){
   let folder="",cursor="",trail=[],version="",generation=0,job=0,busy=false;
+  let key,position={},mounted;
+  const main=document.querySelector("main");
+  function remember(){
+    if(mounted?.folder===folder&&mounted.cursor===cursor)
+      position={...mounted.position(),mainTop:main.scrollTop,mainLeft:main.scrollLeft};
+    if(key)try{sessionStorage.setItem(key,JSON.stringify({folder,cursor,trail,version,position}))}catch{}
+  }
+  function restoreScope(scope){
+    if(scope===key)return;
+    key=scope;
+    let saved;
+    try{saved=JSON.parse(sessionStorage.getItem(key))}catch{}
+    folder=typeof saved?.folder==="string"?saved.folder:"";
+    cursor=typeof saved?.cursor==="string"?saved.cursor:"";
+    trail=Array.isArray(saved?.trail)?saved.trail:[];
+    version=typeof saved?.version==="string"?saved.version:"";
+    position=saved?.position||{};
+  }
+  addEventListener("pagehide",remember);
   const size=n=>n>=1024**3?(n/1024**3).toFixed(2)+" GiB":n>=1024**2?(n/1024**2).toFixed(2)+" MiB":n<1024?n+" B":(n/1024).toFixed(1)+" KiB";
   const name=key=>key.split("/").pop();
   const urls=[];
@@ -9,8 +28,13 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
   function api(op,key,params={},cid=""){
     return request("files"+(cid?"?snapshot="+cid:""),{op,key,branch:context().branch,...params});
   }
-  function folderAt(path){
-    folder=path;cursor="";trail=[];refresh();
+  function browse(nextFolder,nextCursor,nextTrail){
+    remember();
+    const search=nextFolder===folder?position.search:"";
+    folder=nextFolder;cursor=nextCursor;trail=nextTrail;
+    position={search};
+    mounted?.destroy();mounted=null;
+    return refresh();
   }
   function writable(){
     if(context().snapshot)throw Error(ui.t("快照只读"));
@@ -26,7 +50,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
       const result=op==="put"?await replaceFile(key,params):await api(op,key,{...params,head:context().head});
       if(ticket!==generation)return;
       if(modal.open)modal.close();
-      cursor="";trail=[];await refresh();
+      await browse(folder,"",[]);
       if(result.commit)notice(tr=>tr("文件已提交 · ")+result.commit.slice(0,10));
     }finally{busy=false;$("fileStatus").textContent=""}
   }
@@ -258,8 +282,8 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
       store.save(task,true);
       if(current!==generation)return;
       center.completed(task.name,task.key,task.total,"已提交 · "+result.commit.slice(0,10));
-      setHead(result.commit);cursor="";trail=[];
-      await refresh();notice(tr=>tr("文件已提交 · ")+result.commit.slice(0,10));
+      setHead(result.commit);
+      await browse(folder,"",[]);notice(tr=>tr("文件已提交 · ")+result.commit.slice(0,10));
     }finally{busy=false}
   }
   async function discard(task){
@@ -448,13 +472,12 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
     path.focus();
   };
   $("uploadFile").onclick=attempt(()=>upload());
-  $("filePrev").onclick=()=>{cursor=trail.pop()||"";refresh()};
+  $("filePrev").onclick=()=>browse(folder,trail.at(-1)||"",trail.slice(0,-1));
   $("fileVersion").onchange=()=>{context().travelFiles($("fileVersion").value)};
-  let unmount;
   function component(src,global,label){
     let pending;
     return ()=>pending??=new Promise((resolve,reject)=>{
-      const script=el("script","");script.src=(location.pathname==="/"?"":"/admin")+"/assets/studio-"+src+".js";
+      const script=el("script","");script.src=(document.documentElement.dataset.app==="studio"?"/admin":"")+"/assets/studio-"+src+".js";
       script.onload=()=>{if(window[global])resolve();else script.onerror()};
       script.onerror=()=>{pending=null;script.remove();reject(Error(label+ui.t("加载失败，请刷新重试")))};
       document.head.append(script);
@@ -464,7 +487,13 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
   const loadUploads=component("uploads","StudioUploads","上传组件");
   async function open(){
     const ticket=++generation;
-    const {snapshot}=context();
+    const {snapshot,head,branch,session}=context();
+    const {app,owner,oid}=document.documentElement.dataset;
+    restoreScope("pollydb-file-list:"+JSON.stringify([app,owner,oid||$("database").textContent,branch,snapshot,session]));
+    if(cursor&&version&&version!==(snapshot||head)){
+      cursor="";trail=[];
+      position={search:position.search};
+    }
     $("fileTools").hidden=false;$("fileList").hidden=true;
     $("uploadFile").hidden=!context().writable||!!snapshot;
     $("filePrev").hidden=$("fileNext").hidden=true;
@@ -476,7 +505,7 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
       if(ticket!==generation)return;
       version=r.cid;setHead(r.head);tasks();
       $("filePrev").hidden=!trail.length;$("fileNext").hidden=!r.next;
-      $("fileNext").onclick=()=>{trail.push(cursor);cursor=r.next;refresh()};
+      $("fileNext").onclick=()=>browse(folder,r.next,[...trail,cursor]);
       await loadManager();
       if(ticket!==generation)return;
       const actions=$("fileSelection");
@@ -497,10 +526,13 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
       }
       choose(null);
       $("fileList").hidden=false;
-      unmount=StudioFiles.mount($("fileRows"),{folder,folders:r.folders,files:r.files,
-        navigate:path=>{if(ticket===generation)folderAt(path)},
+      mounted={folder,cursor,...StudioFiles.mount($("fileRows"),{folder,folders:r.folders,files:r.files,position,
+        navigate:path=>{if(ticket===generation)browse(path,"",[])},
         refresh:()=>{if(ticket===generation)refresh()},open:f=>attempt(()=>inspect(f.key,r.cid,"",f))(),
-        download:f=>attempt(()=>saveFile(f,r.cid))(),select:choose});
+        download:f=>attempt(()=>saveFile(f,r.cid))(),select:choose,
+        ready:()=>{
+          if(ticket===generation){main.scrollTop=position.mainTop||0;main.scrollLeft=position.mainLeft||0}
+        }})};
       ui.set($("fileCount"),tr=>tr("本页 ")+r.folders.length+tr(" 个目录 · ")+r.files.length+tr(" 个文件"));notice("");
       const log=await request("history");
       if(ticket!==generation)return;
@@ -529,5 +561,5 @@ export function fileBrowser({ui,center,$,el,button,request,notice,markdown,editD
         }};
     }));
   }
-  return {busy:()=>active.size>0,jobs,blobTask,discardBlob,blobUpload:blob=>upload(null,blobTask(blob.key),blob),open,clear(){generation++;unmount?.();unmount=null;$("uploadTasks").hidden=true;$("fileList").hidden=$("fileTools").hidden=true},reset(){folder="";cursor="";trail=[]}};
+  return {busy:()=>active.size>0,jobs,blobTask,discardBlob,blobUpload:blob=>upload(null,blobTask(blob.key),blob),open,clear(){remember();generation++;mounted?.destroy();mounted=null;$("uploadTasks").hidden=true;$("fileList").hidden=$("fileTools").hidden=true}};
 }

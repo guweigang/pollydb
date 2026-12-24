@@ -1,3 +1,5 @@
+import {studioEnv} from "./runtime-config.mjs";
+import {namespaceName,group,lockedNamespace} from "./namespaces.mjs";
 import {writeAccount} from "./management.mjs";
 import {grantDatabase,roleFor,validName,invalidateSessions} from "./access.mjs";
 import {identifier} from "./repository.mjs";
@@ -7,7 +9,14 @@ const enabled=value=>["1","t","true"].includes(String(value));
 const fail=(error,status=400)=>({error,status});
 
 export async function manageUsers(db,actor,body=null,write=writeAccount){
-  const database=db.name||process.env.STUDIO_AUTH_DATABASE;
+  if(body?.op==="create"){
+    if(!namespaceName(body.user)||body.user.includes("."))return fail("用户名不可用");
+    return lockedNamespace(body.user,()=>account(db,actor,body,write));
+  }
+  return account(db,actor,body,write);
+}
+async function account(db,actor,body,write){
+  const database=db.name||studioEnv.STUDIO_AUTH_DATABASE;
   const grants=db.name||grantDatabase();
   async function run(sql,params=[]){
     const result=await db.query(sql,params);
@@ -23,14 +32,14 @@ export async function manageUsers(db,actor,body=null,write=writeAccount){
     if(!validName(user)||user==="polly.system")continue;
     const system=enabled(row.rolsuper??row.ROLSUPER);
     users.push({user,enabled:enabled(row.rolcanlogin??row.ROLCANLOGIN),role:system?"sysadmin":roleFor(memberships,user)||"none",
-      protected:system||user===actor||user===process.env.STUDIO_DB_USER});
+      protected:system||user===actor||user===studioEnv.STUDIO_DB_USER});
   }
   if(body===null)return {database,users:users.sort((a,b)=>a.user.localeCompare(b.user))};
   const {op,user,password,role}=body;
   if(!validName(user)||!/^[A-Za-z0-9_-]+$/.test(user))return fail("用户名仅支持字母、数字、下划线和短横线");
   const target=users.find(item=>item.user===user);
   if(op==="create"){
-    if(target)return fail("用户名已存在",409);
+    if(group(user)||users.some(u=>u.user.toLowerCase()===user.toLowerCase()))return fail("用户名已存在",409);
   }else if(!target||target.protected)return fail("此账号受保护或不存在",403);
   if(op==="create"||op==="password"){
     const length=typeof password==="string"?Buffer.byteLength(password):0;

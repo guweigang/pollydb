@@ -1,8 +1,11 @@
 import {activityHTML} from "./review-workflow.mjs";
 export const reviewCSS=`
 .reviewing body>aside,.reviewing body>main,.reviewing header :is(#branch,#create,#review,.branchLabel,#menu){display:none!important}
-.reviewing #language{margin-left:auto}
-#reviewPage{grid-column:1/-1;min-height:0;min-width:0;display:flex;flex-direction:column;gap:12px;padding:16px 22px;overflow:auto;background:#fff}
+.reviewing:not([data-project-view=reviews]) #language{margin-left:auto}
+#reviewPage{grid-column:1/-1;min-height:0;min-width:0;display:flex;flex-direction:column;gap:var(--workspace-gap);padding:16px 22px;overflow:auto;background:#fff}
+[data-project-view=reviews] #reviewPage{grid-row:3}
+#reviewUpdate{background:#fff7dc;padding:8px 12px;border-radius:5px;color:#734400}
+#reviewPrevious{width:100%;padding:8px;max-height:86px;background:#f5f8fb}
 #reviewPage .row{gap:9px;flex-wrap:wrap}
 #reviewPage h1{font:600 18px system-ui}
 #reviewPage :is(select,button){font-size:13px;max-width:100%}
@@ -16,7 +19,7 @@ export const reviewCSS=`
 #reviewTables button span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #reviewTables button:hover,#reviewTables button[aria-pressed=true]{background:#dceef3;color:#005675}
 #reviewTables small{white-space:nowrap;font:12px var(--mono)}
-#reviewArea{display:flex;flex-direction:column;min-width:0;min-height:0}
+#reviewArea{display:flex;flex-direction:column;gap:var(--workspace-gap);min-width:0;min-height:0}
 #reviewArea>.row{padding:9px;border-bottom:1px solid var(--line)}
 #reviewArea button[aria-pressed=true]{background:#e0f3f4;border-color:#56a8b4;color:#005d69}
 #reviewRows{overflow:auto;flex:1}
@@ -25,7 +28,7 @@ export const reviewCSS=`
 #reviewRows th{font-weight:600}
 #reviewRows .minus{background:#fff1ee;color:#872d24}
 #reviewRows .plus{background:#e8f8ef;color:#155c40}
-#reviewRows>p{margin:16px;color:var(--sub)}
+#reviewRows>p{margin:0 16px 16px;color:var(--sub)}
 #reviewPage .warn{color:#a34712}
 #reviewStatus:empty,#reviewText:empty{display:none}
 #reviewForm{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px}
@@ -41,6 +44,8 @@ export const reviewHTML=`
   <span id="reviewPhase" hidden></span><button id="reviewDiscuss" hidden>讨论与记录</button>
   <select class="push" id="reviewChoice" aria-label="选择申请或比较分支"></select>
   <button id="reviewRefresh">刷新</button></div>
+  <div class="row" id="reviewUpdate" role="status" hidden><strong id="reviewUpdateText"></strong><button id="reviewLatest" class="push">查看最新版本</button></div>
+  <textarea id="reviewPrevious" readonly hidden aria-label="上一版本草稿"></textarea>
   <div id="reviewMeta"></div><div id="reviewText"></div>
   <div id="reviewGrid" hidden>
     <div id="reviewTables"></div>
@@ -63,16 +68,17 @@ export const reviewHTML=`
   </form>
 </section>`;
 
-export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,load,notice}){
+export function reviewPage(workflowFactory,{$,ui,el,button,request:sendRequest,guest,state,load,notice}){
   const root=$("reviewPage"),choice=$("reviewChoice"),list=$("reviewTables"),rows=$("reviewRows"),
     form=$("reviewForm"),send=$("reviewSend"),title=$("reviewTitle"),
     comment=$("reviewComment"),status=$("reviewStatus"),grid=$("reviewGrid"),pager=$("reviewPager");
   const txt=(node,key)=>ui.set(node,t=>t(key));
   const msg=(key,warn=false)=>{status.classList.toggle("warn",warn);txt(status,key)};
   const short=id=>id.slice(0,10);
-  let version=0,detail=0,current,item,side,page=0,query={},busy=false,stale=false;
+  let version=0,detail=0,current,item,side,page=0,query={},busy=false,stale=false,project;
+  const request=(path,body)=>sendRequest(path,body,project?"main":undefined);
   const workflow=workflowFactory({state,$,ui,el,button,guest,request,refresh:open,report:msg,
-    reload:async()=>{close();await load();notice(t=>t("已合并到 main"))},
+    reload:async()=>{if(project){await open();return}close();await load();notice(t=>t("已合并到 main"))},
     go:async thread=>{
       const next=current.summary.find(t=>t.table===thread.table);
       if(!next)return;
@@ -82,6 +88,61 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
       const cell=[...rows.querySelectorAll(".threadBtn")].find(b=>b.title.endsWith(thread.table+" · "+thread.key+(thread.field?" · "+thread.field:"")));
       cell?.focus();
     }});
+  let unsubscribe,pending;
+  const banner=$("reviewUpdate"),previousDraft=$("reviewPrevious");
+  function resetUpdate(){
+    banner.hidden=true;pending=null;
+    $("reviewControls").inert=false;$("reviewCompose").inert=false;
+  }
+  function deferUpdate(result){
+    pending=result;stale=true;canSend();
+    $("reviewControls").inert=true;$("reviewCompose").inert=true;
+    for(const b of $("reviewControls").querySelectorAll("button"))b.disabled=true;
+    banner.hidden=false;
+    txt($("reviewUpdateText"),result.plan.SOURCE_COMMIT!==current.plan.SOURCE_COMMIT?"来源分支有新提交，草稿已保留":"评审已更新，草稿已保留");
+  }
+  async function liveReview(){
+    if(root.hidden)return;
+    if(busy||workflow.saving())throw Error("Review update in progress");
+    const token=version,selected=choice.value;
+    if(!project){
+      const {requests}=await request("reviews");
+      if(root.hidden||token!==version)return;
+      if(busy||workflow.saving())throw Error("Review update in progress");
+      for(const r of requests){
+        const value="id:"+r.id,old=[...choice.options].find(o=>o.value===value);
+        if(old)ui.set(old,t=>workflow.label(r,t));
+        else choice.add(ui.option(t=>workflow.label(r,t),value));
+      }
+      choice.hidden=guest&&!requests.length;
+    }
+    if(!current?.request){
+      if(!selected&&requests.length)await inspect();
+      return;
+    }
+    const result=await request("review?"+new URLSearchParams({id:current.request.id}));
+    if(root.hidden||token!==version||selected!==choice.value)return;
+    if(busy||workflow.saving())throw Error("Review update in progress");
+    const r=result.request,old=current.request;
+    if(!r||r.id!==old.id||r.version<old.version)return;
+    const same=current.plan.SOURCE_COMMIT===result.plan.SOURCE_COMMIT&&current.plan.TARGET_COMMIT===result.plan.TARGET_COMMIT;
+    const sameControls=JSON.stringify(result.approvalProgress)===JSON.stringify(current.approvalProgress)&&
+      JSON.stringify(r.reviewers)===JSON.stringify(old.reviewers);
+    if(same&&r.status===old.status&&sameControls&&!pending){
+      if(r.version!==old.version){current=result;workflow.discussion(result)}
+      return;
+    }
+    if(workflow.editing()||pending||title.value||comment.value)return deferUpdate(result);
+    await inspect(result);
+  }
+  $("reviewLatest").onclick=async()=>{
+    if(!pending)return;
+    const draft=workflow.draft();
+    if(draft){
+      previousDraft.value=draft;previousDraft.hidden=false;
+    }
+    await inspect(pending);
+  };
   const value=v=>v===undefined?"—":v===null?"NULL":v===""?'""':typeof v==="object"?JSON.stringify(v):String(v);
   function matrix(headers,data){
     const table=el("table",""),top=table.createTHead().insertRow(),body=table.createTBody();
@@ -160,12 +221,15 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
     $("reviewMeta").replaceChildren();$("reviewText").replaceChildren();
     workflow.render(null);msg("正在读取差异…");
   }
-  async function inspect(){
+  async function inspect(live=null){
+    const keep=live&&item?{table:item.table,side,page,x:rows.scrollLeft,y:rows.scrollTop,top:list.scrollTop,discuss:!$("reviewActivity").hidden}:null;
+    if(!live)previousDraft.hidden=true;
+    resetUpdate();
     const ticket=++version;
     clear();
     query=choice.value.startsWith("id:")?{id:choice.value.slice(3)}:guest?{}:{source:choice.value.slice(7)};
     try{
-      const result=await request("review?"+new URLSearchParams(query));
+      const result=live||await request("review?"+new URLSearchParams(query));
       if(ticket!==version)return;
       current=result;workflow.render(result);
       const {plan,summary,request:proposal,merged}=result;
@@ -173,7 +237,7 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
       const unavailable=summary.filter(x=>x.unavailable).length;
       const count=changes.reduce((n,x)=>n+x.source.total,0);
       const meta=$("reviewMeta");
-      meta.append(el("code",t=>state().labelFor(plan.source)+" @ "+short(plan.SOURCE_COMMIT)),
+      meta.append(el("code",t=>(proposal?.sourceDatabase?proposal.sourceDatabase.owner+"/"+proposal.sourceDatabase.database+" · main":state().labelFor(plan.source))+" @ "+short(plan.SOURCE_COMMIT)),
         el("span","→"),el("code","main @ "+short(plan.TARGET_COMMIT)),
         el("small",t=>t("共同版本")+" "+short(plan.BASE_COMMIT)),
         el("strong",t=>changes.length+" "+t("张变更表")+" · "+count+" "+t("行变更")));
@@ -193,7 +257,16 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
         b.append(el("span",entry.name),el("small",entry.unavailable?"?":c.total?"+"+c.INSERT+" ~"+c.UPDATE+" −"+c.DELETE:entry.target.total?"main · "+entry.target.total:"—"));
         list.append(b);
       }
-      if(summary.length)select(summary[0]);
+      const retained=keep&&summary.find(x=>x.table===keep.table);
+      if(retained){
+        item=retained;
+        for(const b of list.children)b.setAttribute("aria-pressed",String(b.dataset.table===item.table));
+        const tab=keep.side==="conflicts"&&!conflicts?"source":keep.side;
+        await show(tab,Math.min(keep.page,Math.max(0,Math.ceil((item[tab]?.total||0)/40)-1)));
+        if(ticket!==version)return;
+        rows.scrollLeft=keep.x;rows.scrollTop=keep.y;list.scrollTop=keep.top;
+        workflow.panel(keep.discuss);
+      }else if(summary.length)select(summary[0]);
       else rows.append(el("p",t=>t("没有可比较的数据表")));
       stale=false;
       form.hidden=!!(merged||proposal||!guest||!state().allowPR);
@@ -209,10 +282,33 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
     root.hidden=false;
     document.documentElement.classList.add("reviewing");
     const ticket=++version,previous=preferred?"id:"+preferred:choice.value;
+    txt($("reviewBack"),project?"← 返回合并申请列表":"← 返回工作台");
     clear();choice.replaceChildren();
     try{
+      if(project){
+        choice.hidden=true;
+        const query=new URLSearchParams({repo:project.repo,section:"reviews",pull:project.number});
+        const {items}=await request("project?"+query);
+        if(ticket!==version)return;
+        const item=items[0];
+        if(!item){msg("找不到合并申请",true);return}
+        const [title,author,status,at,number,id]=item;
+        if(!id){
+          $("reviewMeta").append(el("strong","#"+number+" "+title),el("small",author),el("small",at?new Date(Number(at)).toLocaleString():""));
+          const phase=$("reviewPhase");
+          phase.hidden=false;phase.dataset.phase=status;
+          ui.set(phase,t=>workflow.statusLabel(status,t));
+          msg("");
+          return;
+        }
+        choice.add(ui.option(t=>workflow.label({status,title,user:author},t),"id:"+id));
+        unsubscribe??=window.pollyLive?.(document.documentElement.dataset.database,liveReview);
+        await inspect();
+        return;
+      }
       const {requests}=await request("reviews");
       if(ticket!==version)return;
+      unsubscribe??=window.pollyLive?.(document.documentElement.dataset.database,liveReview);
       choice.hidden=guest&&!requests.length;
       if(guest)choice.add(ui.option(t=>t("当前分支"),"current"));
       for(const r of requests)choice.add(ui.option(t=>workflow.label(r,t),"id:"+r.id));
@@ -225,18 +321,21 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
     }catch(error){if(ticket===version)msg(error.message,true)}
   }
   function close(){
-    version++;detail++;root.hidden=true;
+    const wasProject=!!project;
+    unsubscribe?.();unsubscribe=null;resetUpdate();previousDraft.hidden=true;
+    version++;detail++;root.hidden=true;project=null;
     document.documentElement.classList.remove("reviewing");
-    if(location.hash==="#review"){
+    if(!wasProject&&location.hash==="#review"){
       const url=new URL(location.href);url.hash="";url.searchParams.delete("pr");
       history.replaceState(history.state,"",url);
     }
   }
   $("review").onclick=()=>{if(location.hash!=="#review")history.pushState(history.state,"","#review");open()};
-  $("reviewBack").onclick=close;
-  const route=()=>{if(location.hash==="#review"&&!$("review").disabled)open(new URLSearchParams(location.search).get("pr")||"");else close()};
+  $("reviewBack").onclick=()=>project?project.back():close();
+  const route=()=>{if(project)return;if(location.hash==="#review"&&!$("review").disabled)open(new URLSearchParams(location.search).get("pr")||"");else close()};
   addEventListener("hashchange",route);
-  $("reviewRefresh").onclick=()=>open();
+  $("reviewRefresh").onclick=()=>current?.request?liveReview().catch(e=>msg(e.message,true)):open();
+  txt($("reviewLatest"),"查看最新版本");
   choice.onchange=()=>{
     const url=new URL(location.href);
     if(choice.value.startsWith("id:"))url.searchParams.set("pr",choice.value.slice(3));else url.searchParams.delete("pr");
@@ -261,5 +360,8 @@ export function reviewPage(workflowFactory,{$,ui,el,button,request,guest,state,l
     }catch(error){msg(error.message,true);if(error.status===409)stale=true}
     finally{busy=false;choice.disabled=$("reviewRefresh").disabled=$("reviewBack").disabled=false;canSend()}
   };
-  return route;
+  return {
+    route,close,saving:()=>busy||workflow.saving(),
+    openProject(repo,number,back){project={repo,number,back};return open()}
+  };
 }

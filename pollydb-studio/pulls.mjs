@@ -1,3 +1,5 @@
+import {mentionNames,mentionRecipients,reviewMembers} from "./review-policy.mjs";
+import {refreshReviews} from "./database-forks.mjs";
 import {publication} from "./publication.mjs";
 import fs from "node:fs";
 import {activeIdentity,dataDirectory,validName,forkFor,roleFor,localAdmin} from "./access.mjs";
@@ -11,7 +13,7 @@ const closed=r=>["withdrawn","rejected","outdated","merged"].includes(r.status);
 function describe(r,plan=r.plan){
   return {id:r.id,title:r.title,body:r.comment,user:{login:r.user},state:closed(r)?"closed":"open",
     status:r.status,version:r.version,merged:r.status==="merged",created_at:new Date(r.at).toISOString(),
-    head:{ref:r.branch,sha:r.head},base:{ref:"main",sha:plan?.TARGET_COMMIT},
+    head:{ref:r.branch,sha:r.head,...(r.sourceDatabase?{repo:{full_name:r.sourceDatabase.owner+"/"+r.sourceDatabase.database},source_ref:"main"}:{})},base:{ref:"main",sha:plan?.TARGET_COMMIT},
     merge_base:plan?.BASE_COMMIT,conflicts:Number(plan?.CONFLICT_COUNT||0)};
 }
 
@@ -49,10 +51,11 @@ export async function pullRequest(pool,key,catalog){
       if(!body||typeof body!=="object"||Array.isArray(body))return failure(400,"Invalid JSON");
       unlock=lockReviews();
     }
+    await refreshReviews(pool,db,!!unlock);
     const result=await inBranch(db,"main",async(query,head,branches)=>{
       const [current]=metadata((await query("SELECT current_database() AS db_name")).rows);
       if(current.DB_NAME!==ticket.database)return failure(403,"Database mismatch");
-      const requests=openReviews(branches,owner,true);
+      const requests=openReviews(branches,owner,true,true);
       if(action==="pr_list"){
         const state=params.get("state")??"open";
         if(!["open","closed","all"].includes(state))return failure(422,"Invalid state");
@@ -71,54 +74,61 @@ export async function pullRequest(pool,key,catalog){
         if(sha===plan.BASE_COMMIT||sha===head)return failure(422,"No new commits");
         const existing=requests.find(r=>r.branch===source&&r.head===sha);
         if(existing)return failure(409,"Pull request already exists: "+existing.id);
-        const r=submitReview(user,identity,source,sha,{title:body.title,comment:body.body,head:sha},plan);
+        const mentions=await mentionRecipients(pool,mentionNames(body.title,body.body));
+        const r=submitReview(user,identity,source,sha,{title:body.title,comment:body.body,head:sha},plan,null,null,mentions);
         return {status:201,data:describe(r)};
       }
       const matches=requests.filter(r=>r.id.startsWith(id));
       if(matches.length!==1)return failure(matches.length?409:404,matches.length?"Ambiguous ID":"Pull request not found");
-      const {request:r,plan}=await reviewPlan(query,matches[0].id,owner,branches);
+      const members=await reviewMembers(pool,db);
+      const {request:r,plan,approvalProgress}=await reviewPlan(query,matches[0].id,owner,branches,true,members);
       const pr=describe(r,plan);
       if(action==="pr_show")return ok({...pr,threads:r.threads,events:r.events,
-        conflict_rows:plan.conflicts,approval:r.status==="approved"?r.approval:null});
+        conflict_rows:plan.conflicts,approval:r.status==="approved"?r.approval:null,approval_progress:approvalProgress,reviewers:r.reviewers||[]});
       if(action==="pr_read_reviews")return ok(r.events);
       if(action==="pr_read_comments")return ok(r.threads);
       if(writing){
         const comment=action==="pr_write_comments";
         if(!comment&&body.event==="close")body.event=r.identity===identity?"withdraw":"reject";
         const allowed=comment?["comment","reply","resolve","reopen"]:
-          ["approve","request-changes","reject","withdraw","resubmit","reopen"];
+          ["approve","request-changes","reject","withdraw","resubmit","reopen","assign-reviewers"];
         if(!allowed.includes(body.event))return failure(422,"Invalid event");
         const author=!comment&&["withdraw","resubmit","reopen"].includes(body.event);
-        if((author&&r.identity!==identity)||(!author&&!comment&&role!=="admin"))
+        const assigned=!!r.reviewers?.some(person=>person.id===identity);
+        if((author&&r.identity!==identity)||(!author&&!comment&&role!=="admin"&&
+          !(assigned&&["approve","request-changes"].includes(body.event))&&!(r.identity===identity&&body.event==="assign-reviewers")))
           return failure(403,"Access denied");
         if(body.sha!==r.head||body.base_sha!==plan.TARGET_COMMIT||body.version!==r.version)
           return failure(409,"Stale review or branch");
         if(!comment&&body.event==="reopen"){
           if(!["withdrawn","rejected"].includes(r.status))return failure(409,"Request cannot be reopened");
+          if(r.sourceDatabase&&requests.some(x=>!closed(x)&&x.sourceDatabase?.oid===r.sourceDatabase.oid))
+            return failure(409,"Pull request already exists");
           const fresh=await previewMerge(query,"main",r.branch);
           if(fresh.SOURCE_COMMIT!==r.head||fresh.TARGET_COMMIT!==body.base_sha||
              fresh.SOURCE_COMMIT===fresh.BASE_COMMIT||fresh.SOURCE_COMMIT===fresh.TARGET_COMMIT)
             return failure(409,"Branch changed or already merged");
           return ok(describe(submitReview(user,identity,r.branch,r.head,
-            {head:r.head,title:r.title,comment:r.comment,version:r.version},fresh)));
+            {head:r.head,title:r.title,comment:r.comment,version:r.version},fresh,r.sourceDatabase,r.id)));
         }
         if(closed(r))return failure(409,"Request is closed");
-        const event=({approve:"approved","request-changes":"changes",reject:"rejected",withdraw:"withdrawn"})[body.event]||body.event;
+        const event=({approve:"approved","request-changes":"changes",reject:"rejected",withdraw:"withdrawn","assign-reviewers":"reviewers"})[body.event]||body.event;
         const input={action:event,id:r.id,version:r.version,head:body.base_sha,sourceHead:body.sha,
-          text:body.body,thread:body.thread,choices:body.choices};
+          text:body.body,thread:body.thread,choices:body.choices,reviewers:body.reviewers};
         if(event==="comment"){
           const table=(await catalog(query)).find(t=>t.schema+"."+t.name===body.table);
           if(!table)return failure(422,"Unknown table");
           Object.assign(input,{table:table.sqlName,key:body.key,side:body.side??"source",
             page:(body.page??1)-1,field:body.field??""});
         }
-        const updated=await reviewAction(query,input,{user,identity,guest:author||role!=="admin"},()=>catalog(query));
+        const mentions=await mentionRecipients(pool,mentionNames(body.body));
+        const updated=await reviewAction(query,input,{user,identity,guest:role!=="admin",admin:role==="admin",members,mentions},()=>catalog(query));
         return ok({...describe(updated),event:updated.events.at(-1)});
       }
       if(action==="pr_merge"){
-        if(r.status!=="approved")return failure(409,"Current revision must be approved in Studio");
+        if(r.status!=="approved")return failure(409,"Current revision does not meet the approval rules");
         if(body.sha!==r.head||body.base_sha!==head||body.version!==r.version)return failure(409,"Stale approval or branch");
-        merged=await approveReview(query,{id:r.id,head,sourceHead:r.head,version:r.version});
+        merged=await approveReview(query,{id:r.id,head,sourceHead:r.head,version:r.version},members);
         return ok({...pr,state:"closed",merged:true,status:"merged",version:r.version+1});
       }
       if(action!=="pr_diff")return failure(404,"Unknown operation");
@@ -137,7 +147,7 @@ export async function pullRequest(pool,key,catalog){
     if(merged)recordMerge(merged,user,"");
     return result;
   }catch(e){
-    if(/^(申请|分支已|来源分支|请逐行|请先|请填写|找不到合并申请|变更行|请检查行|找不到评论|评论最多)/.test(e.message))return failure(409,e.message);
+    if(/^(申请|分支已|来源分支|请逐行|请先|请填写|找不到合并申请|变更行|请检查行|找不到评论|评论最多|审批规则|冲突选择|Reviewer|无权指定)/.test(e.message))return failure(409,e.message);
     return failure(503,"Studio request failed. Refresh before retrying.");
   }finally{unlock?.()}
 }

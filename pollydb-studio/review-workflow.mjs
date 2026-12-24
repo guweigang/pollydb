@@ -3,9 +3,9 @@ export const workflowCSS=`
 #reviewPhase[data-phase=approved],#reviewPhase[data-phase=merged]{background:#def5ea;color:#146847}
 #reviewPhase[data-phase=changes],#reviewPhase[data-phase=rejected]{background:#ffefde;color:#914d14}
 #reviewGrid.discuss{grid-template-columns:minmax(175px,19%) minmax(0,1fr) minmax(255px,25%)}
-#reviewActivity{min-width:0;border-left:1px solid var(--line);display:flex;flex-direction:column;background:#f8fbfd}
+#reviewActivity{min-width:0;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:var(--workspace-gap);background:#f8fbfd}
 #reviewActivity>.row{padding:8px 11px;border-bottom:1px solid var(--line)}
-#reviewLog{flex:1;overflow:auto;padding:10px}
+#reviewLog{flex:1;min-height:0;overflow:auto;padding:0 10px 10px}
 #reviewLog article{padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere;font-size:13px}
 #reviewLog article:first-child{padding-top:0}
 #reviewLog p{margin:6px 0;white-space:pre-wrap;line-height:1.45}
@@ -36,15 +36,21 @@ export const activityHTML=`
 </div>`;
 
 export function reviewWorkflow({state,$,ui,el,button,guest,request,refresh,reload,go,report}){
-  const labels={pending:"待审核",changes:"已要求修改",approved:"已批准",rejected:"已拒绝",withdrawn:"已撤回",
-    merged:"已合并",outdated:"分支已更新",resubmit:"重新提交",comment:"行评论",reply:"回复",resolve:"标记已解决",reopen:"重新打开"};
+  const labels={synchronized:"来源分支已更新",base_updated:"目标分支已更新",pending:"待审核",changes:"已要求修改",approved:"已批准",rejected:"已拒绝",withdrawn:"已撤回",
+    merged:"已合并",outdated:"分支已更新",resubmit:"重新提交",reviewers:"更新 Reviewer",comment:"行评论",reply:"回复",resolve:"标记已解决",reopen:"重新打开"};
   const actions={withdrawn:"撤回申请",resubmit:"重新提交",approved:"批准申请",changes:"要求修改",rejected:"拒绝申请",merge:"合并到 main"};
   const activity=$("reviewActivity"),log=$("reviewLog"),compose=$("reviewCompose"),message=$("reviewMessage"),
     phase=$("reviewPhase"),controls=$("reviewControls"),note=$("reviewNote"),toggle=$("reviewDiscuss");
-  let data,choices={},anchor,saving=false,approve,stamp;
+  let data,choices={},anchor,saving=false,approve,stamp,reviewerText="";
+  const reviewerInput=el("input","");
+  reviewerInput.type="text";
+  ui.set(reviewerInput,t=>t("用逗号分隔 Reviewer 用户名"),"placeholder");
+  ui.set(reviewerInput,t=>t("Reviewer 用户名"),"aria-label");
+  ui.set(message,t=>t("编写评论，可用 @用户名 提及"),"placeholder");
   const active=()=>data?.request&&!data.archived&&!data.merged;
-  const canChoose=()=>active()&&!guest&&data.request.status==="pending";
-  const label=(r,t)=>t(labels[r.status])+" · "+r.title+" · "+r.user;
+  const canChoose=()=>active()&&(data.viewer?.canApprove??!guest)&&["pending","approved"].includes(data.request.status);
+  const statusLabel=(status,t)=>t(labels[status]||status);
+  const label=(r,t)=>statusLabel(r.status,t)+" · "+r.title+" · "+r.user;
   const threadName=x=>x.table+" · "+x.key+(x.field?" · "+x.field:"");
   function panel(on){
     activity.hidden=!on;
@@ -75,12 +81,15 @@ export function reviewWorkflow({state,$,ui,el,button,guest,request,refresh,reloa
       const article=el("article","");
       const thread=byId.get(e.thread);
       article.append(el("strong",t=>e.user+" · "+t(labels[e.action]||e.action)),el("small",timestamp(e.at)));
+      if(e.after)article.append(el("code",e.action==="base_updated"?e.previousTarget.slice(0,10)+" → "+e.target.slice(0,10):e.before.slice(0,10)+" → "+e.after.slice(0,10)));
       if(e.title)article.append(el("p",e.title));
       if(e.text)article.append(el("p",e.text));
+      if(e.action==="reviewers"&&e.reviewers?.length)
+        article.append(el("p",e.reviewers.map(person=>"@"+person.user).join(", ")));
       if(thread&&e.action==="comment"){
         const jump=button(threadName(thread),()=>go(thread));
-        jump.disabled=thread.commit!==(thread.side==="source"?data.plan.SOURCE_COMMIT:data.plan.TARGET_COMMIT);
-        article.append(jump,el("small",t=>thread.commit.slice(0,10)+" · "+t(thread.resolved?"已解决":"未解决")));
+        jump.disabled=!!thread.outdated||thread.commit!==(thread.side==="source"?data.plan.SOURCE_COMMIT:data.plan.TARGET_COMMIT);
+        article.append(jump,el("small",t=>thread.commit.slice(0,10)+" · "+t(thread.outdated?"评论已过期":thread.resolved?"已解决":"未解决")));
         for(const m of thread.messages)article.append(el("p",m.user+" · "+timestamp(m.at)+"\n"+m.text));
         if(active()){
           const op=thread.resolved?"reopen":"resolve";
@@ -100,7 +109,7 @@ export function reviewWorkflow({state,$,ui,el,button,guest,request,refresh,reloa
     data=result;
     const r=result?.request;
     phase.hidden=toggle.hidden=!r;controls.hidden=true;approve=null;
-    const next=r?r.id+":"+result.plan.TARGET_COMMIT+":"+r.status:"";
+    const next=r?r.id+":"+result.plan.SOURCE_COMMIT+":"+result.plan.TARGET_COMMIT+":"+r.status:"";
     if(next!==stamp){
       stamp=next;choices={...r?.approval?.choices};note.value="";$("reviewCancel").click();panel(false);
     }
@@ -111,8 +120,31 @@ export function reviewWorkflow({state,$,ui,el,button,guest,request,refresh,reloa
     if(!active())return;
     controls.hidden=false;
     controls.replaceChildren(note);
-    const ops=guest?(r.status==="changes"&&state().allowPR?["withdrawn","resubmit"]:["withdrawn"]):
-      r.status==="approved"?["rejected","changes","merge"]:r.status==="changes"?["rejected"]:["rejected","changes","approved"];
+    const viewer=result.viewer||{author:guest,canApprove:!guest,canMerge:!guest,canReject:!guest};
+    const people=(r.reviewers||[]).map(person=>person.user);
+    reviewerText=people.join(", ");
+    reviewerInput.value=reviewerText;
+    if(people.length)controls.append(el("small","Reviewers · "+people.map(name=>"@"+name).join(", ")));
+    if(viewer.canAssign)controls.append(reviewerInput,button(t=>t("保存 Reviewer"),()=>post("reviewers",{
+      reviewers:reviewerInput.value.split(/[\s,，]+/).map(name=>name.replace(/^@/,"")).filter(Boolean)
+    })));
+    const progress=result.approvalProgress;
+    if(progress){
+      controls.append(el("small",t=>t("审批")+" "+progress.count+"/"+progress.minimum));
+      if(progress.needReviewer)controls.append(el("small",t=>t("请先指定 Reviewer")));
+      if(progress.missingAssigned.length)controls.append(el("small",t=>t("等待 Reviewer")+" · "+progress.missingAssigned.join(", ")));
+      if(progress.unresolved)controls.append(el("small",t=>t("未解决讨论")+" · "+progress.unresolved));
+    }
+    const ops=[];
+    if(viewer.author&&guest)ops.push("withdrawn");
+    if(viewer.author&&guest&&r.status==="changes"&&(viewer.canResubmit??state().allowPR))ops.push("resubmit");
+    if(viewer.canReject)ops.push("rejected");
+    if(viewer.canApprove&&r.status!=="changes"){
+      ops.push("changes");
+      const identity=document.documentElement.dataset.owner;
+      if(!(r.approvals||[]).some(person=>person.identity&&person.identity===identity))ops.push("approved");
+    }
+    if(viewer.canMerge&&r.status==="approved"&&(progress?.ready??true))ops.push("merge");
     for(const action of ops){
       const b=button(t=>t(actions[action]),()=>post(action,{text:note.value}));
       b.dataset.action=action;
@@ -138,6 +170,7 @@ export function reviewWorkflow({state,$,ui,el,button,guest,request,refresh,reloa
       if(["reply","resolve","reopen","comment"].includes(action)){
         $("reviewCancel").click();
         data.request=res.request;
+        if(res.approvalProgress)data.approvalProgress=res.approvalProgress;
         render(data);panel(true);report("已保存");
       }else await refresh(r.id);
     }catch(error){report(error.message,true)}
@@ -176,5 +209,17 @@ export function reviewWorkflow({state,$,ui,el,button,guest,request,refresh,reloa
     if(canChoose()||choices[key])cell.append(picker);
     paint();
   }
-  return {render,row,conflict,label};
+  function discussion(result){
+    const nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<30,top=log.scrollTop;
+    data=result;
+    ui.set(toggle,t=>t("讨论与记录")+" · "+result.request.threads.filter(x=>!x.resolved).length);
+    drawLog();
+    if(!nearBottom)log.scrollTop=top;
+  }
+  function draft(){
+    const selected=canChoose()?Object.entries(choices).map(([key,v])=>key+" → "+v):[];
+    return [note.value,message.value&&$("reviewAnchor").textContent+" · "+message.value,
+      reviewerInput.value!==reviewerText?reviewerInput.value:"",...selected].filter(Boolean).join("\n");
+  }
+  return {render,row,conflict,label,statusLabel,discussion,draft,editing:()=>!!anchor||!!draft(),saving:()=>saving,panel};
 }

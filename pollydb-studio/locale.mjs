@@ -1,6 +1,10 @@
 // Bind only application-authored labels. A Text node stays bound until a new
 // render replaces it. Data cells, editor buffers and input values are never scanned.
-export const languageButton='<button type="button" id="language" class="language" lang="en">English</button>';
+import {projectLabels} from "./project-navigation.mjs";
+
+import {languageControl} from "./site-chrome.mjs";
+
+export const languageButton=languageControl();
 
 function createLocale(messages,api){
   const root=document.documentElement;
@@ -89,6 +93,7 @@ export function english(template){
 }
 
 const messages={
+  ...projectLabels,
   "在新标签页打开":"Open in a new tab",
   "在当前标签页打开":"Open in this tab",
   "收藏 SQL":"Save SQL",
@@ -339,6 +344,18 @@ const messages={
   "作者": "Author",
   "提交时间": "Committed at",
   "两个版本相同。请先提交修改，或选择其他版本。": "Identical versions. Commit a change or select another version.",
+  "变更内容": "Changed items",
+  "文件路径": "File path",
+  "版本已更改，请点击对比。": "Versions changed. Click Compare to refresh.",
+  "文件未能比较，请检查文件服务或清单大小。": "Files could not be compared. Check file service availability and listing size.",
+  "未发现行或文件变化。": "No row or file changes found.",
+  "表结构无变化。": "No schema changes.",
+  "没有对应的结构快照。仅能比较 Studio 已记录的结构变更。": "No matching schema snapshots. Only schema changes recorded by Studio can be compared.",
+  "首次结构变更前": "Before the first schema change",
+  "全库表结构": "Database-wide schema",
+  "表": "Table",
+  "对象": "Object",
+  " 项变化": " changes",
   "比较快照…": "Compare snapshots…",
   " 行变化": " changed rows",
   "操作": "Action",
@@ -420,6 +437,7 @@ const messages={
   "密码对所有数据库生效，原工作台会话将失效。": "This changes the password for all databases and signs the user out of Studio.",
   "仅修改当前库的权限。读写用户可通过数据库连接直接写入。": "Applies to this database only. Writers can write through direct database connections.",
   "已创建，请点击无权限分配角色。": "Created. Click No access to assign a role.",
+  "← 返回合并申请列表":"← Back to pull requests",
   "← 返回工作台": "\u2190 Back to workspace",
   "合并申请": "Merge requests",
   "选择申请或比较分支": "Select request or compare branches",
@@ -472,10 +490,21 @@ const messages={
   "标记已解决": "Resolve",
   "重新打开": "Reopen",
   "撤回申请": "Withdraw",
+   "更新 Reviewer":"Updated reviewers","Reviewer 用户名":"Reviewer usernames",
+  "用逗号分隔 Reviewer 用户名":"Reviewer usernames, separated by commas","编写评论，可用 @用户名 提及":"Write a comment or mention @username",
+  "保存 Reviewer":"Save reviewers","审批":"Approvals","请先指定 Reviewer":"Assign a reviewer",
+  "等待 Reviewer":"Waiting for reviewers","未解决讨论":"Unresolved conversations",
   "批准申请": "Approve",
   "拒绝申请": "Reject",
   "合并到 main": "Merge into main",
   "待解决冲突": "Unresolved conflicts",
+  "来源分支已更新": "Source branch updated",
+  "目标分支已更新": "Base branch updated",
+  "来源分支有新提交，草稿已保留": "New source commit. Draft preserved.",
+  "评审已更新，草稿已保留": "Review updated. Draft preserved.",
+  "查看最新版本": "View latest version",
+  "上一版本草稿": "Previous draft",
+  "评论已过期": "Outdated comment",
   "已解决": "Resolved",
   "未解决": "Open",
   "请填写审核意见": "Enter a review note",

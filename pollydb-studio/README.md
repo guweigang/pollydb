@@ -245,7 +245,8 @@ policies still apply. Set these in the vhttpd process environment:
 | `STUDIO_LOCAL_SYSADMIN` | Optional local bootstrap account for legacy databases without explicit grants. Requires a valid password and live superuser status on every session check. Leave unset for grant-only access. |
 | `STUDIO_GRANT_DATABASE` | Registry name for the same database if its connection alias differs. Defaults to `STUDIO_AUTH_DATABASE`. Verify both names refer to the same data directory. |
 | `STUDIO_DB_USER` | Name of the configured service account. Studio protects this account from changes in the user list. |
-| `STUDIO_MANAGEMENT_PASSFILE` | Absolute path to a private libpq password file for the service account on the postgres management database. |
+| `STUDIO_MANAGEMENT_PASSFILE` | Absolute path to the environment's private libpq credential file. Include entries covering the management, Hub and business databases served by this account. |
+| `STUDIO_AUTH_PGHOST` | PostgreSQL host used by login, account management and the direct SQL bridge. Match `resources.db.pollydb.host`. Defaults to loopback for local development. |
 | `STUDIO_AUTH_PGPORT` | Same local PostgreSQL port as the resource |
 | `STUDIO_PSQL` | Absolute path to `psql`, or omit if it is on PATH |
 | `STUDIO_STATE_DIR` | Private, persistent absolute directory for sessions and merge requests |
@@ -257,14 +258,17 @@ For example:
 kind = "pgsql"
 host = "127.0.0.1"
 port = 15474
-username = "${env.STUDIO_DB_USER}"
-password = "${env.STUDIO_DB_PASSWORD}"
+username = "studio_admin"
 database = "postgres"
 pool_size = 3
 options = {socket = "/tmp/pollydb-studio.sock", pool_name = "studio"}
 ```
 
-Use a state directory owned by the Studio process and excluded from source
+Start vhttpd through `scripts/with_studio_pool.sh` to pass the credential
+file to the native PostgreSQL resources as `PGPASSFILE`. Keep the service
+username and port aligned with the resource. Use the same file for libpq
+clients and include a database wildcard for the service account when it
+must access all Meta-managed databases. Use a state directory owned by the Studio process and excluded from source
 control and deployment bundles. Keep it across restarts. Login delegates
 password validation to the local PollyDB server through `psql`. Studio
 stores opaque 30-minute sessions and checks the database role and active
@@ -314,18 +318,18 @@ On `/admin`, open the account menu beside the logo and select **Users**.
 Only the verified `STUDIO_LOCAL_SYSADMIN` account can open this panel.
 Studio lists roles and grants on the business connection. Account creation,
 password resets, grants and revocations use a separate authenticated
-`postgres` connection on the same loopback port through psql 16 or later.
+`postgres` connection on the configured private PostgreSQL endpoint
+through psql 16 or later.
 Use the same `STUDIO_DB_USER` as the Workbench resource, with system
 administrator rights. Database admins and guest sessions cannot call this API.
 
 In secured named mode, pollyd provides the management endpoint only to system
 administrators. Do not mount a business database named `postgres` for this
-deployment. Store a
-libpq password file outside the application bundle with owner-only permissions
-(0600) and a matching entry such as
-`127.0.0.1:15474:postgres:studio_admin:<service password>`. Set
-`STUDIO_MANAGEMENT_PASSFILE` to its absolute path. Keep the password file in
-sync with the Workbench resource when rotating the service password.
+deployment. Store the libpq password file outside the application bundle
+with owner-only permissions (0600). For example,
+`db.internal:15474:*:studio_admin:<service password>` covers the management
+and dynamic business connections for that service account. Set
+`STUDIO_MANAGEMENT_PASSFILE` to its absolute path.
 
 Create a login with a 12–1024 byte password. Click **No access** on its row
 to assign Reader, Writer or Database admin on this database. Choose **No access**
@@ -341,7 +345,51 @@ on this instance. Re-enabling restores login with the existing grants.
 Password resets apply across databases. Changes to passwords or roles through
 this panel invalidate the affected account's Studio sessions on this instance.
 System administrators and the configured service user are protected. Rotate
-service credentials together with the Workbench connection configuration.
+service credentials in the environment's password file and recycle existing
+database connections after rotation.
+
+### Workbench production environment
+
+Set the application's `STUDIO_SETTINGS_FILE` variable to the absolute path
+of a private JSON file whose `STUDIO_*` values are strings. This supplies
+configuration to the vjsx app when Workbench starts it directly. Bind the
+`transfer` credential to the target environment's PollyDB object service
+credential group. Start the separate events process with the matching
+settings in its environment. The native database resource uses the
+runtime account's libpq credential source.
+
+Create or update the Workbench HTTPS gateway for the production hostname and
+route it to the Studio business listener with the original Host header.
+Use the gateway's environment credential binding for the DNS provider if
+using DNS-01. Keep the business listener, pollyd management endpoints, object
+service and event upstream on loopback or the private network. Configure
+`STUDIO_PUBLIC_ORIGIN` as the exact HTTPS origin accepted by Studio. Browser
+writes and events use that origin, and sessions set the Secure cookie flag
+there. The pollyd callbacks use the direct loopback listener.
+
+In the target's vhttpd configuration bind `resources.db.pollydb` to the pollyd
+PostgreSQL endpoint and `resources.db.pollyhub-internal` to the same endpoint
+with database `pollyhub_internal`. Match the host, port and account in
+`STUDIO_AUTH_PGHOST`, `STUDIO_AUTH_PGPORT` and `STUDIO_DB_USER` for the
+login and maintenance clients. Provision `STUDIO_MANAGEMENT_PASSFILE` on
+the target with mode 0600. Store DNS and service secrets in the target
+environment, outside the application release artifact.
+
+Set `STUDIO_S3_ORIGIN` to the internal pollyd object endpoint. Native Proxy
+and Studio's control requests use this single origin, including its authority
+for signing. Provision the matching `STUDIO_S3_ACCESS_KEY_ID` and
+`STUDIO_S3_STUDIO_KEY` in the service environment. A separate Demo uses
+`STUDIO_DEMO_S3_ORIGIN`, `STUDIO_DEMO_S3_ACCESS_KEY_ID` and
+`STUDIO_S3_GUEST_KEY`. Configure any pollyd-to-S3 backend credentials in
+pollyd's own target environment.
+
+Set `STUDIO_EVENTS_ORIGIN` for the SSE Proxy and
+`STUDIO_EVENTS_BIND_HOST` / `STUDIO_EVENTS_BIND_PORT` for the events process
+when its bind address differs from the local default.
+Set `STUDIO_PUBLIC_PG_HOST` and `STUDIO_PUBLIC_PG_PORT`, and
+`STUDIO_PUBLIC_REPO_ORIGIN` for the endpoints clients can actually reach.
+With `STUDIO_PUBLIC_ORIGIN` set, unconfigured direct endpoints are omitted
+from the connection guide. The guide and share links contain no credentials.
 Run `node examples/studio/users.mjs` for mock tests. Run
 `node examples/studio/users-integration.mjs` with the built CLI and daemon
 to exercise a temporary named database, including the password lifecycle,
@@ -429,9 +477,21 @@ confirmed batch creates one repository commit. The editor uses catalog primary k
 on updates, binds field values, and rejects stale branch heads. Recheck History
 before retrying a timed-out write. The SQL Console stays SELECT-only.
 
-History shows up to 100 first-parent commits. Diff compares the selected
-table by primary key between commits or branch heads using AS OF COMMIT.
-Both versions must fit the current schema and have at most 2,000 rows each.
+History shows up to 100 first-parent commits. Diff selects a changed table,
+file list or schema. Row details use AS OF COMMIT and require a compatible
+current schema. Tables over 2,000 rows or without primary keys show row keys
+and operations. File comparison uses metadata for up to 2,000 files per snapshot.
+
+Studio records the repository-wide catalog before and after each schema edit
+in the DDL transaction. Back up STUDIO_STATE_DIR/schema-* alongside the database.
+The commit message references the record by digest. Uncommitted records do
+not appear in history. Single edits preserve rename information. Within a
+first-parent range Studio compares the first recorded before-image to the
+last recorded after-image. Two recorded branch tips can also be compared.
+Earlier commits, external DDL, and missing records have no guaranteed historical
+catalog. Studio cannot reconstruct those definitions from current pg_catalog.
+Run node examples/studio/schema-integration.mjs with build/polly, build/pollyd,
+build/studio-pg and psql to test with temporary data.
 In Graph, pick Base and Compare to highlight unique commits (+ on Compare,
 − on Base). Swap reverses the comparison without switching the active branch.
 Table diff opens the current table at the two selected tips. Guests only see
@@ -591,7 +651,7 @@ For the management daemon use port 19274, access_key_id studio-studio,
 secret_env STUDIO_S3_STUDIO_KEY and database studio. Use a PollyHub user
 authorized for that database. Supply a different random secret to each
 daemon and both secrets to the Workbench vhttpd process environment.
-Keep the S3 upstream addresses in component.toml and objects.mjs in sync.
+Set the shared `STUDIO_S3_ORIGIN` for both the Proxy and Studio.
 The proxy replaces Host with the configured upstream for SigV4. Upgrade
 pollyd and the Studio component together. Reload old browser tabs before
 resuming saved tasks.
@@ -853,23 +913,173 @@ See [Studio pull requests](../docs/pull-requests.md) to configure pollyd and use
 the CLI for row discussions, reviews, conflict decisions and merges with this
 Studio review journal. The same guide covers optional signed webhook delivery.
 
-### Local read connection pool (Unix)
+### PollyHub project pages
 
-Build the bridge with make studio-pg. In the existing launcher, after setting
-STUDIO_PG_CLIENT, STUDIO_MANAGEMENT_PASSFILE, STUDIO_AUTH_PGPORT and
-STUDIO_DB_USER, run the listener through the repository wrapper.
+Open /owner/database from Explore. Public readers see the configured main
+tables and the root README.md. History, fork metadata and PR summaries have
+independent publication switches. Publishing fork metadata reveals usernames,
+timestamps and counts, never a grant to read a fork. Signed-in readers with
+database access may open main and their own fork. Administrators can inspect
+other branches. README writes require the current branch head and conditional
+object write. Only database administrators can write main. A legacy description
+is offered as initial content until README.md exists. Relative attachments use
+the signed-in file API. Markdown HTML and external images are disabled.
 
-```sh
-exec "$ROOT/scripts/with_studio_pool.sh" "$VHTTPD" --config "$PROJECT/vhttpd.toml"
-```
+Fork creation times live in STUDIO_STATE_DIR/forks-* and start with this
+version. Old forks show an unknown creation date. Divergence uses both parents
+with a 512-node budget. Incomplete ancestry is reported as unknown. Overview
+shows up to 100 commits and checks up to 12 recent transitions per table
+(48 across the page) for the latest row change. Missing values mean no change
+was verified in that window. Signed-in file counts are capped at 1000+.
+Run node examples/studio/project.mjs for access and rendering tests.
 
-The wrapper starts a libpq read pool on a private Unix socket and keeps the
-vhttpd PID. Pool keys contain name and database OID. Each checkout explicitly
-selects the branch and starts a repeatable-read, read-only transaction. Only
-successful transaction ends allow reuse. A failed handshake can fall back to
-a dedicated connection before any application queries. Writes continue to
-use separate connections. The pool holds at most four database pools with
-three connections each, two idle. Pools idle for a minute are retired. The
-management resource remains attached to postgres. The combined pg_catalog
-query joins attributes, relation OIDs, namespaces and index owners on each
-catalog read so DDL does not require a cache flush.
+### Stars, upstream sync, connection guides and sharing
+
+Star records live under STUDIO_STATE_DIR/stars-* and use database and account
+OIDs. Only the count is public. The dashboard filters favorites by current
+access. Upstream sync uses the authenticated account's fork as the sole target,
+checks main and fork heads at merge time and requires an explicit side for
+every conflicting key. Review any open PR after syncing its source branch.
+
+Local connection examples default to the login host and port.
+`STUDIO_REPO_PORT` selects the local PollyDB HTTP port (19174 by default).
+Production uses the public endpoint settings above. Share links retain normal
+access checks and encode the selected branch, table, view and page. A commit
+link resolves the full ID within the branch's most recent 10,000 first-parent
+commits. It shows the commit record, not archived row contents.
+
+### Native scoped transactions (Unix)
+
+Enable `scoped_reads = "true"` and `scoped_writes = "true"` in the options of
+the local vhttpd DB resource. Set `STUDIO_SCOPED_READ_SOCKET` and
+`STUDIO_SCOPED_WRITE_SOCKET` to its Unix socket path. Its directory must be
+owned by the runtime account with mode 0700. vhttpd chooses a pool by
+PostgreSQL database name and PollyDB catalog OID. The leased connection
+selects the branch before BEGIN and stays with the transaction through commit
+or rollback. The gateway rolls back abandoned transactions at their deadline.
+A named PollyDB commit sends its message with the final commit operation.
+
+Reads and writes without the corresponding gateway use dedicated PostgreSQL
+connections. Cross-database transfer and account commands use their existing
+management connections. The maintenance resource stays attached to
+`postgres`. Run the launch wrapper with Node.js for the loopback SSE upstream.
+
+### PollyHub namespace routes
+
+User profiles resolve live Meta roles by OID. Disabled accounts do not have a
+public page. Group records and optional user profile fields live in the Meta
+`namespaces` directory beside `publications`. The built-in `pollytree` group
+preserves the existing database URLs. User and group names are checked
+case-insensitively at Studio account creation, signup and group creation.
+Only system administrators create groups in Studio publishing settings.
+The namespace on a publication does not grant database permissions.
+
+- `/<owner>/` shows a personal or group page. A missing trailing slash redirects.
+- `/<owner>/<database>` shows the overview. Subpages include `data`, `schema`,
+  `commits[/<sha>]`, `branches`, `forks`, `pulls[/<number>]` and `settings`.
+- Non-default branches use `?ref=`. Table and page are query parameters.
+  Old tab links normalize to these paths in the browser.
+- Public activity observes publication visibility, history, PR and fork flags.
+  The activity grid samples the latest 100 visible events. Stars are private
+  to the account.
+
+### Organization membership and ownership
+
+Visit `/<group>/#members` when signed in. New groups start with their creator
+as owner. A system administrator can add the first owner to an existing group.
+Only members and the system administrator can see the roster. Roles use login
+OIDs and the last active owner cannot be removed or demoted through this UI.
+
+- Members can view the roster.
+- Admins can also edit the profile and add or remove ordinary members.
+- Owners can also assign roles and transfer a visible database between
+  namespaces they control. The system administrator can transfer to another
+  active user or registered organization from Studio publishing settings.
+
+Transfers require the full old slug, database OID and publication version.
+The publication stores actor, time and former owners for redirects. Old paths
+still require access to the current project. SQL ownership, grants, the actual
+database name, branches and PRs stay unchanged.
+
+### Independent forks and upstream reviews
+
+On a signed-in project page, choose **Fork database** to copy the upstream
+main history, tables and files into a uniquely named private database.
+The creating account gets database admin access. Its own main is writable
+in Studio. Owners of legacy personal branches with unique commits or open
+reviews can preview a one-time migration from their personal dashboard.
+Migration retains the source branch and preserves open review numbers and discussions.
+
+**Open upstream PR** copies a snapshot to a dedicated upstream review
+branch before showing the table summary. Upstream admins can read this
+history even if the dialog is closed. Open cross-database PRs follow the source main. Subsequent commits are
+shared automatically while the PR is open. The daemon signals published
+main changes through a one-time local ticket. Startup and review requests
+also reconcile missed updates. Meta audit writes are excluded.
+
+Each update keeps the PR ID, number and discussion. Source or target
+changes invalidate approvals and conflict choices. Comments on changed
+rows remain visible as outdated. The previous snapshots remain available
+to upstream administrators. Closing or merging stops tracking. A new
+preview for the same open pair links back to its PR.
+
+The local Meta remote protocol requires compatible catalogs and does not
+migrate sequence state. Use a pollyd build with local sidecar synchronization
+for file and SQL BLOB support. A failed copy can leave a private managed
+database requiring administrator attention. Check the catalog before retrying.
+Run `node examples/studio/database-forks.mjs` with a newly built daemon,
+CLI, studio-pg and psql for an isolated end-to-end test.
+
+### Live review and project pages
+
+Run the original Workbench environment via `scripts/with_studio_pool.sh`
+with Node.js on PATH. The wrapper starts the loopback notification upstream on
+127.0.0.1:19783 with the existing Studio bridge configuration. The native
+vhttpd Proxy serves `GET /studio/_events?mode=revision&db=<database>` on port 19874.
+The upstream exits with vhttpd. Set the allowed origin and proxy port
+together if changing the listener. No npm dependencies are needed at runtime.
+
+Commit notifications and review saves update opaque revision files under
+`STUDIO_STATE_DIR/live`. Visible pages check the opaque revision with short
+requests every five to six seconds, then use their authenticated endpoints
+to read fresh data when the revision changes. Hidden tabs pause checks.
+Legacy EventSource clients receive a single revision and reconnect.
+
+A new head preserves the selected table, side and scroll position. An
+unfinished note, comment or conflict choice pauses replacement. Viewing
+the new version retains draft text and old choices as a read-only reference.
+No conflict choice or comment is submitted against another commit implicitly.
+Run `node examples/studio/live-review.mjs` with jsdom installed for the
+review and browser reconnection tests.
+
+
+### PollyHub data in PollyDB
+
+For the local Workbench installation, `pollyhub_internal` is a private
+PollyDB database owned by `studio_admin`. Its `hub_records` table stores Hub
+records such as repository settings, organizations, Fork relationships,
+review journals, Issues, subscriptions and notification read state.
+PollyDB's Meta catalog continues to manage database identities and grants.
+
+With the Workbench app and its events process stopped, load the same
+`STUDIO_*` settings used to launch the app and run
+`node scripts/migrate_hub_state.mjs` from the repository root. The migration
+checks ownership and grants, copies and compares the records, then writes
+the database name and OID to `hub-storage.json` in `STUDIO_STATE_DIR`.
+Set `STUDIO_REQUIRE_HUB_DATABASE=1` in the launcher after activation. A missing
+marker will then stop Hub requests from using the old files. The old JSON files
+are preserved for backup. Restart the Workbench app after activation.
+
+
+The Workbench environment can bind a `memory` cache resource to the Studio
+listener. Set `STUDIO_OVERVIEW_CACHE_SOCKET` to its Unix socket path and use a
+current `studio-pg` client. Overview statistics use a five-minute TTL and are
+recomputed if the cache is unavailable. Authorization, the branch head, and
+the selected schema are checked before reuse.
+
+For Hub reads, bind a native `pgsql` resource to `pollyhub_internal` and point
+`STUDIO_HUB_DB_SOCKET` to the resource's DB gateway socket. Limit the socket
+directory to the Workbench account. vhttpd 0.9.6 binds DB resources per
+listener, so the local environment attaches the private pool to a loopback
+listener whose HTTP handler returns 404. Hub record writes use the scoped write gateway when enabled. Login sessions
+remain in PollyDB.

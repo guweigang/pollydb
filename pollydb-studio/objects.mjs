@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import {studioEnv,transferEndpoint} from "./runtime-config.mjs";
 
 const encode=s=>encodeURIComponent(s).replace(/[!'()*]/g,c=>"%"+c.charCodeAt(0).toString(16).toUpperCase());
 const hash=(bytes,format)=>crypto.createHash("sha256").update(bytes).digest(format);
@@ -18,9 +19,10 @@ function authorize(target,method,suffix,params,headers,digest,presign=false){
   const demo=target===true;
   const bucket=demo?"playground":target===false?"studio":target;
   if(typeof bucket!=="string"||!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$/.test(bucket))throw Error("Invalid database");
-  const credential=demo?"studio-playground":"studio-studio";
-  const host=demo?"127.0.0.1:19276":"127.0.0.1:19274";
-  const secret=target===true?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
+  const credential=demo?(studioEnv.STUDIO_DEMO_S3_ACCESS_KEY_ID||"studio-playground"):
+    (studioEnv.STUDIO_S3_ACCESS_KEY_ID||"studio-studio");
+  const endpoint=transferEndpoint(demo),host=endpoint.host;
+  const secret=target===true?studioEnv.STUDIO_S3_GUEST_KEY:studioEnv.STUDIO_S3_STUDIO_KEY;
   if(!secret)throw Error("S3 未配置");
   const date=new Date().toISOString().replace(/[-:]|\.\d{3}/g,""),day=date.slice(0,8);
   const proxy=!demo&&["/_parts","/_download"].includes(suffix);
@@ -41,7 +43,7 @@ function authorize(target,method,suffix,params,headers,digest,presign=false){
   if(presign)return path+"?"+query+"&X-Amz-Signature="+signature;
   delete all.host;
   all.authorization="AWS4-HMAC-SHA256 Credential="+credential+"/"+scope+", SignedHeaders="+list+", Signature="+signature;
-  return {host,url:path+(query?"?"+query:""),headers:all};
+  return {origin:endpoint.origin,url:path+(query?"?"+query:""),headers:all};
 }
 
 // Sign only a server-resolved immutable object. Leave Range unsigned so
@@ -53,21 +55,21 @@ export function downloadLinks(target,commit,source){
 
 async function signed(target,method,suffix="",params={},headers={},body){
   const auth=authorize(target,method,suffix,params,headers,hash(body||Buffer.from(""),"hex"));
-  const res=await fetch("http://"+auth.host+auth.url,{method,headers:auth.headers,body,redirect:"error"});
+  const res=await fetch(auth.origin+auth.url,{method,headers:auth.headers,body,redirect:"error"});
   if(res.status>=300)throw Object.assign(Error("S3 "+res.status),{status:res.status});
   return res;
 }
 function tag(xml,key){
   return (xml.split("<"+key+">")[1]||"").split("</"+key+">")[0].replace(/&quot;|&#34;|&#x22;/g,'"');
 }
-export async function listObjects(target,cid,prefix="",cursor="",exact=false){
+export async function listObjects(target,cid,prefix="",cursor="",exact=false,recursive=false){
   const stem="commits/"+cid+"/";
   // vjsx encodes spaces in query strings as "+", whereas S3 signs "%20".
   // Scan the containing prefix in that case and match decoded names locally.
   const scan=prefix.includes(" ");
   const base=scan?prefix.split(" ")[0]:prefix;
-  const args={"list-type":"2","encoding-type":"url",prefix:stem+base,"max-keys":scan?"1000":exact?"1":"100"};
-  if(!exact&&!scan)args.delimiter="/";
+  const args={"list-type":"2","encoding-type":"url",prefix:stem+base,"max-keys":scan||recursive?"1000":exact?"1":"100"};
+  if(!exact&&!scan&&!recursive)args.delimiter="/";
   if(cursor)args["continuation-token"]=cursor;
   const xml=await (await signed(target,"GET","",args)).text();
   const files=[],folders=[];
@@ -90,6 +92,29 @@ export async function listObjects(target,cid,prefix="",cursor="",exact=false){
   const next=tag(xml,"NextContinuationToken");
   if(exact&&!files.length&&next)throw Error("路径范围过大");
   return {files,folders,next};
+}
+
+// Compare immutable object listings only. Never download payloads or compare
+// a partial listing as if missing entries were deleted.
+export async function fileDiff(target,from,to,list=listObjects){
+  async function snapshot(cid){
+    const files=new Map();
+    let cursor="";
+    for(let page=0;page<2;page++){
+      const result=await list(target,cid,"",cursor,false,true);
+      for(const item of result.files)files.set(item.key,item);
+      if(!result.next)return files;
+      cursor=result.next;
+    }
+    throw Error("File listing exceeds the comparison limit");
+  }
+  const left=await snapshot(from),right=await snapshot(to),changes=[];
+  for(const key of new Set([...left.keys(),...right.keys()])){
+    const before=left.get(key),after=right.get(key);
+    if(before&&after&&before.etag===after.etag&&before.size===after.size)continue;
+    changes.push({key,action:!before?"新增":!after?"删除":"修改",before,after});
+  }
+  return changes;
 }
 
 export async function writeObject(target,branch,key,bytes,type,etag){
@@ -126,7 +151,7 @@ const branchPath=(branch,key)=>"/branches/"+encode(encode(branch))+"/"+key.split
 // Bind the original destination and overwrite condition to the upload.
 // A resumed client cannot turn a create-only request into a replacement.
 function proof(target,branch,key,id,total,etag){
-  const secret=target===true?process.env.STUDIO_S3_GUEST_KEY:process.env.STUDIO_S3_STUDIO_KEY;
+  const secret=target===true?studioEnv.STUDIO_S3_GUEST_KEY:studioEnv.STUDIO_S3_STUDIO_KEY;
   const msg=JSON.stringify(["studio-multipart-v1",target==="studio"?false:target,branch,key,id,total,etag]);
   return Buffer.from(mac(hash(secret),msg)).toString("hex");
 }
