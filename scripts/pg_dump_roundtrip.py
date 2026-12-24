@@ -265,12 +265,16 @@ def check_snapshot_lifetime(pq, port, process, source, other):
 def check_parallel_dependencies(log):
     started, finished = {}, {}
     active_loads, peak_loads = set(), 0
-    for n, line in enumerate(log.splitlines()):
-        event = re.search(r"pg_restore:\s*(launching|finished) item [0-9]+ (.+)", line)
+    # Parallel workers share stderr, so pg_restore's "pg_restore:" prefix and
+    # message body can interleave across writes. Split on the prefix so events
+    # are parsed regardless of how the worker output was interleaved.
+    normalized = log.replace("pg_restore:", "\n")
+    for n, line in enumerate(normalized.splitlines()):
+        event = re.search(r"^\s*(launching|finished) item [0-9]+ (.+)", line)
         if event is None:
             continue
         action, item = event.groups()
-        item = item.split("pg_restore:", 1)[0].strip()
+        item = item.strip()
         if action == "launching":
             started[item] = n
             if item.startswith("TABLE DATA "):
