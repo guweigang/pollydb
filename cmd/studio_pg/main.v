@@ -49,35 +49,28 @@ fn watch() {
 }
 
 fn config(database string) !pg.Config {
-	port := os.getenv('STUDIO_AUTH_PGPORT')
+	host := os.getenv('STUDIO_AUTH_PGHOST')
+	port := os.getenv('STUDIO_AUTH_PGPORT').int()
 	user := os.getenv('STUDIO_DB_USER')
-	prefix := '127.0.0.1:${port}:postgres:${user}:'
-	lines := os.read_lines(os.getenv('STUDIO_MANAGEMENT_PASSFILE'))!
-	record := lines.filter(it.starts_with(prefix))[0] or { return error('missing account') }
+	if host == '' || port < 1 || port > 65535 || user == '' || os.getenv('PGPASSFILE') == '' {
+		return error('missing Studio PostgreSQL connection settings')
+	}
 	return pg.Config{
-		password: record[prefix.len..].replace('\\:', ':').replace('\\\\', '\\')
-		host:     '127.0.0.1'
-		port:     os.getenv('STUDIO_AUTH_PGPORT').int()
-		user:     os.getenv('STUDIO_DB_USER')
+		host:     host
+		port:     port
+		user:     user
 		dbname:   database
-		ssl_mode: .disable
 	}
 }
 
 fn main() {
 	$if !windows {
-		if os.args.len == 2 && os.args[1] == '--serve' {
-			serve_pool() or {
-				eprintln(err)
-				exit(1)
-			}
-			return
-		}
-		if os.args.len == 5 && os.args[1] == '--lease' {
+		if os.args.len == 3 && os.args[1] == '--vhttpd-wire' {
 			spawn watch()
-			relay_read() or { exit(1) }
+			run_native_exchange(os.args[2]) or { exit(1) }
 			return
 		}
+
 	}
 	spawn watch()
 	if os.args.len != 2 { exit(1) }
