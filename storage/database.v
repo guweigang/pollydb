@@ -5111,13 +5111,26 @@ pub fn (session DatabaseSession) table_reader(mut database PersistentDatabase, t
 pub fn (mut database PersistentDatabase) snapshot_table_reader_for_commit(commit_cid string, table_name string) !SnapshotTableReader {
 	spec := database.table_spec(table_name)!
 	commit := database.engine.commit_by_cid(commit_cid)!
-	root_cid := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), commit.root_cid)
+	history := database.engine.repository.merged_history_catalog(commit_cid, false)!
+	mut codec := TypedRowCodec.new(spec.table)
+	mut storage_name := spec.table.storage_name()
+	if history.len > 0 {
+		old_specs, _, _, _ := catalog_from_data(history)!
+		if old := old_specs[table_name] {
+			codec = TypedRowCodec{ ...codec, historical_table: old.table }
+			storage_name = old.table.storage_name()
+		} else {
+			return SnapshotTableReader{commit_cid: commit_cid, spec: spec, codec: codec,
+				row_prefix: database_table_row_prefix(storage_name), node_store: database.engine.repository.node_store}
+		}
+	}
+	root_cid := typed_index_reader_row_root_cid(commit, storage_name, commit.root_cid)
 	return SnapshotTableReader{
 		commit_cid: commit_cid
 		root_cid:   root_cid
 		spec:       spec
-		codec:      TypedRowCodec.new(spec.table)
-		row_prefix: database_table_row_prefix(spec.table.storage_name())
+		codec:      codec
+		row_prefix: database_table_row_prefix(storage_name)
 		node_store: database.engine.repository.node_store
 	}
 }

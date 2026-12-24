@@ -97,6 +97,7 @@ mut:
 
 pub struct TypedRowCodec {
 	sql_history_programs map[string]vsql.RowProgram
+	historical_table ?TableDef
 pub:
 	table TableDef
 }
@@ -4764,6 +4765,9 @@ fn write_encoded_value(mut out ByteWriter, value ColumnValue, typ ColumnType) ! 
 }
 
 pub fn (codec TypedRowCodec) decode(data []u8) !TypedRowData {
+	if table := codec.historical_table {
+		return codec.decode_historical_projection(table, data, [])
+	}
 	if codec.table.sql_layout.slots.len > 0 {
 		return codec.decode_sql_layout_row(data, [])
 	}
@@ -4814,6 +4818,9 @@ fn (codec TypedRowCodec) decode_table_fields(data []u8, fields []bool) !TypedRow
 }
 
 pub fn (codec TypedRowCodec) decode_projected(data []u8, columns []string) !TypedRowData {
+	if table := codec.historical_table {
+		return codec.decode_historical_projection(table, data, columns)
+	}
 	if codec.table.sql_layout.slots.len > 0 {
 		return codec.decode_sql_layout_row(data, columns)
 	}
@@ -4867,6 +4874,31 @@ pub fn (codec TypedRowCodec) decode_projected(data []u8, columns []string) !Type
 		return error('typed row payload trailing bytes')
 	}
 	return row
+}
+
+fn (codec TypedRowCodec) decode_historical_projection(table TableDef, data []u8, columns []string) !TypedRowData {
+	row := TypedRowCodec.new(table).decode(data)!
+	mut projected := TypedRowData.new()
+	for column in codec.table.columns {
+		if columns.len > 0 && column.name !in columns { continue }
+		if before := table.column(column.name) {
+			if before.typ == column.typ {
+				value := row.get(column.name)!
+				if value is NullValue {
+					projected.set_null(column.name)
+					continue
+				}
+				validate_column_value_type(column, value) or {
+					projected.set_null(column.name)
+					continue
+				}
+				projected.set(column.name, value)
+				continue
+			}
+		}
+		projected.set_null(column.name)
+	}
+	return projected
 }
 
 pub fn (codec TypedRowCodec) decode_i64_column(data []u8, name string) !i64 {

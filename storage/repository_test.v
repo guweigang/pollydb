@@ -1353,6 +1353,10 @@ fn test_journal_backed_open_keeps_commits_visible_to_standard_recovery() ! {
 
 	mut recovered := PersistentRepository.open_default(dir, 'main')!
 	defer { recovered.close_without_checkpoint() }
+	// Recovery persisted both indexes at the new offsets. If either index
+	// was missing or stale, opening the recovered store would rebuild it.
+	assert !recovered.node_store.chunks.index_dirty
+	assert !recovered.commit_store.chunks.index_dirty
 	assert recovered.branch('main')!.commit_cid == second.branch.commit_cid
 	assert recovered.tree_at_branch('main')!.root.cid == updated.root.cid
 	assert checkpoint_journal_size(dir) == 0

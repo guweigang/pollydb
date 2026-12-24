@@ -713,6 +713,10 @@ pub fn sync_branch_fast_forward(mut source PersistentRepository, source_branch s
 	target_catalog := sync_repository_catalog(target, Branch{ name: target_branch, commit_cid: expected })!
 	publication := catalog_for_repository_import(target_catalog, source_catalog)!
 	exchange := full_sync_exchange_for_offer(mut source, offer)!
+	mut pins := BlobPins{}
+	defer { pins.release() }
+	sync_local_sidecars(repository_root_dir_from_metadata_path(source.path),
+		repository_root_dir_from_metadata_path(target.path), exchange, mut pins)!
 	import_sync_exchange_objects(mut target, exchange)!
 	return target.publish_branch_head(target_branch, expected, offer.target_commit_cid, publication)
 }

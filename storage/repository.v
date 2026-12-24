@@ -319,6 +319,9 @@ fn write_repository_head_batch(root_dir string, node_records []u8, commit_record
 	$if darwin || linux || windows {
 		chunk_store_fsync_fd(file.fd)!
 	}
+	for head in heads {
+		notify_main_change(root_dir, head.name, head.old_commit_cid, head.new_commit_cid)
+	}
 }
 
 // A deletion is separate from a branch whose head is empty.
@@ -520,8 +523,11 @@ fn replay_checkpoint_journal_into(root_dir string, nodes_path string, commits_pa
 		cursor = record.end
 	}
 	if cursor > 0 {
-		node_store.chunks.checkpoint_mode(.data_only)!
-		commit_store.chunks.checkpoint_mode(.data_only)!
+		// Replay already added the new chunks to the loaded indexes. Publish
+		// those indexes before retiring the journal so the next open can reuse
+		// them at the new chunk file offsets.
+		node_store.chunks.checkpoint()!
+		commit_store.chunks.checkpoint()!
 		if latest_catalog.len > 0 {
 			catalog_from_data(latest_catalog)!
 			atomic_write_bytes(database_catalog_path(root_dir), latest_catalog)!
@@ -553,9 +559,10 @@ fn write_branch_head_journal(root_dir string, branch_name string, old_commit_cid
 	$if darwin || linux || windows {
 		chunk_store_fsync_fd(file.fd)!
 	}
+	notify_main_change(root_dir, branch_name, old_commit_cid, new_commit_cid)
 }
 
-fn branch_head_journal_size(root_dir string) u64 {
+pub fn branch_head_journal_size(root_dir string) u64 {
 	path := repository_branch_head_journal_path(root_dir)
 	if !os.exists(path) {
 		return 0
@@ -1408,6 +1415,7 @@ struct CatalogPublication {
 	updated []u8
 	sequence_counter_checks map[string][]u8
 	row_writes []TypedWriteOp
+	single_branch bool
 }
 
 fn (mut persistent PersistentRepository) publish_branch_head(name string, old_commit_cid string, new_commit_cid string, catalog ?CatalogPublication) !Branch {
@@ -1441,6 +1449,9 @@ fn (mut persistent PersistentRepository) publish_branch_head_checked(name string
 	}
 	mut snapshot := []u8{}
 	if change := catalog {
+		if change.single_branch && current_repo.branches.keys().any(it != name) {
+			return error_with_code('catalog replacement requires a single destination branch', 55000)
+		}
 		if current_catalog != change.expected {
 			return error_with_code('40001: catalog changed during the transaction', 40001)
 		}
@@ -1456,7 +1467,15 @@ fn (mut persistent PersistentRepository) publish_branch_head_checked(name string
 	row_writes := if change := catalog { change.row_writes } else { []TypedWriteOp{} }
 	persistent.validate_sql_constraint_publication(name, new_commit_cid, current_repo,
 		current_catalog, snapshot, row_writes)!
+	if snapshot.len > 0 && snapshot != current_catalog {
+		remember_catalog_version(root_dir, old_commit_cid, current_catalog)!
+	}
 	persistent.persist_pending_records_and_branch_to_journal(name, old_commit_cid, new_commit_cid, snapshot)!
+	if snapshot.len > 0 && snapshot != current_catalog {
+		// The published journal remains authoritative if the auxiliary
+		// archive could not be written after the commit became durable.
+		remember_catalog_version(root_dir, new_commit_cid, snapshot) or {}
+	}
 	persistent.repo.branches[name] = new_commit_cid
 	persistent.meta_dirty = true
 	return persistent.repo.branch(name)

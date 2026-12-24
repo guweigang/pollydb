@@ -46,3 +46,24 @@ pub fn (mut session TransactionSession) stage_sql_primary_key(table_name string,
 	next := TypedTableSpec{ ...spec, table: table }
 	session.replace_staged_table_spec(next, session.working_set.tx.current_tree())!
 }
+
+pub fn sql_primary_key(table TableDef, row TypedRowData) ![]u8 {
+	mut parts := []string{}
+	for column in table.primary_key_columns()! {
+		value := row.get(column.name)!
+		if value is NullValue {
+			return error('23502: primary key column ${column.name} is NULL')
+		}
+		if table.primary_key.len == 1 {
+			match value {
+				string { return value.bytes() }
+				i64 { return value.str().bytes() }
+				bool { return value.str().bytes() }
+				[]u8 { return value.clone() }
+				else {}
+			}
+		}
+		parts << TypedValueEncoder.encode_value(value, column.typ)!.hex()
+	}
+	return parts.join('/').bytes()
+}
