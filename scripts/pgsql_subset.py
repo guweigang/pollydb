@@ -16,7 +16,6 @@ ENGINES = ("pollytree", "file", "memory")
 DEFERRED = {
     "identity column and generated keys",
     "UPDATE FROM and DELETE USING",
-    "per-transaction isolation and access settings",
     "READ COMMITTED observes commits between statements",
     "search_path resolves unqualified names",
     "user-defined ENUM",
@@ -188,6 +187,64 @@ CASES = (
     Case("P1 txn", "per-transaction isolation and access settings", (
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY", "SHOW transaction_isolation",
         "SHOW transaction_read_only", "ROLLBACK",
+    ), ()),
+    Case("P0 txn", "SERIALIZABLE isolation and SET TRANSACTION", (
+        Tag("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+        "SHOW transaction_isolation",
+        Tag("ROLLBACK"),
+        Tag("BEGIN"),
+        Tag("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+        "SHOW transaction_isolation",
+        "SELECT id FROM {s}.items WHERE id = 1",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        Tag("ROLLBACK"),
+    )),
+    Case("P0 txn", "SELECT FOR UPDATE locking clauses", (
+        Tag("BEGIN"),
+        "SELECT id, qty FROM {s}.items WHERE id = 1 FOR UPDATE",
+        "SELECT id FROM {s}.items ORDER BY id LIMIT 1 FOR UPDATE NOWAIT",
+        "SELECT id FROM {s}.items ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        Tag("COMMIT"),
+    )),
+    Case("P0 JSONB", "JSONB types, CHECK, GIN index, operators and functions", (
+        "CREATE TABLE {s}.docs ("
+        "doc_id VARCHAR(64) PRIMARY KEY, "
+        "note TEXT NOT NULL DEFAULT '', "
+        "cfg JSONB NOT NULL DEFAULT '{{}}'::jsonb, "
+        "body JSONB NOT NULL CHECK (jsonb_typeof(body) = 'object'), "
+        "CHECK (body ? '_id' AND jsonb_typeof(body->'_id') = 'string' AND body->>'_id' = doc_id))",
+        "CREATE INDEX docs_body_gin ON {s}.docs USING GIN (body)",
+        "CREATE INDEX docs_id_desc ON {s}.docs (doc_id DESC)",
+        "INSERT INTO {s}.docs (doc_id, body) VALUES "
+        "('d1', '{{\"_id\":\"d1\",\"title\":\"alpha\",\"visits\":1,\"nested\":{{\"k\":\"v\",\"arr\":[10,20]}}}}'::jsonb), "
+        "('d2', '{{\"_id\":\"d2\",\"title\":\"beta\",\"visits\":2}}'::jsonb)",
+        "INSERT INTO {s}.docs (doc_id, body) VALUES ('bad', '[1,2]'::jsonb)",
+        "INSERT INTO {s}.docs (doc_id, body) VALUES ('bad', '{{\"_id\":\"other\"}}'::jsonb)",
+        "SELECT doc_id, body->>'title', jsonb_typeof(body->'visits'), body ? '_id', body ? 'missing', "
+        "body #> '{{nested,k}}'::text[], body->'nested'->'arr'->>-1 FROM {s}.docs ORDER BY body #> '{{visits}}'::text[] DESC",
+        "UPDATE {s}.docs SET body = jsonb_set(body, '{{visits}}'::text[], "
+        "to_jsonb((COALESCE(body #> '{{visits}}'::text[], '0'::jsonb)::text)::numeric + 5::numeric), true) WHERE doc_id = 'd1'",
+        "UPDATE {s}.docs SET body = (body #- '{{nested,k}}'::text[]) WHERE doc_id = 'd1'",
+        "SELECT body->>'visits', (body #> '{{nested,k}}'::text[]) IS NULL FROM {s}.docs WHERE doc_id = 'd1'",
+        Bind("SELECT body::text AS document FROM {s}.docs WHERE (body #> $1::text[]) = $2::jsonb "
+             "ORDER BY (body #> $3::text[]) ASC, doc_id ASC LIMIT $4::integer OFFSET $5::integer",
+             (b"{title}", b'"alpha"', b"{visits}", b"10", b"0")),
+    ), ()),
+    Case("P0 DML", "writable CTEs and UPSERT RETURNING xmax", (
+        "CREATE TABLE {s}.kv (k VARCHAR(32) PRIMARY KEY, body JSONB NOT NULL)",
+        Bind("INSERT INTO {s}.kv (k, body) VALUES ($1, $2::jsonb) "
+             "ON CONFLICT (k) DO UPDATE SET body = EXCLUDED.body RETURNING (xmax = 0)::text AS created",
+             (b"k1", b'{"n":1}')),
+        Bind("INSERT INTO {s}.kv (k, body) VALUES ($1, $2::jsonb) "
+             "ON CONFLICT (k) DO UPDATE SET body = EXCLUDED.body RETURNING (xmax = 0)::text AS created",
+             (b"k1", b'{"n":2}')),
+        Bind("WITH changed AS (UPDATE {s}.kv SET body = jsonb_set(body, $1::text[], $2::jsonb, true) "
+             "WHERE k = $3 RETURNING 1) SELECT count(*)::text AS affected FROM changed",
+             (b"{n}", b"9", b"k1")),
+        "SELECT body->>'n' FROM {s}.kv WHERE k = 'k1'",
+        "WITH changed AS (DELETE FROM {s}.kv WHERE k = 'k1' RETURNING 1) "
+        "SELECT count(*)::text AS affected FROM changed",
+        "SELECT count(*)::text FROM {s}.kv",
     ), ()),
     Case("P1 txn", "READ COMMITTED observes commits between statements", (
         "BEGIN", "SELECT qty FROM {s}.items WHERE id=1",
