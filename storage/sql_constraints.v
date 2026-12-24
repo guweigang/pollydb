@@ -243,6 +243,68 @@ fn validate_sql_constraint_tree(tree Tree, specs map[string]TypedTableSpec, cons
 	validate_sql_constraint_views(rows, specs, constraints)!
 }
 
+// Incremental constraint check for ordinary writes where existing rows were
+// already valid before this write set.
+fn validate_sql_constraint_writes(tree Tree, specs map[string]TypedTableSpec, constraints map[string][]SQLConstraint, writes []TypedWriteOp) ! {
+	if constraints.len == 0 || tree.root.cid == '' || writes.len == 0 {
+		return
+	}
+	mut mutated := map[string]bool{}
+	mut put_keys := map[string][][]u8{}
+	mut seen_keys := map[string]bool{}
+	for op in writes {
+		mutated[op.table_name] = true
+		if !op.delete {
+			seen_id := op.table_name + '\x00' + op.primary_key.bytestr()
+			if seen_id !in seen_keys {
+				seen_keys[seen_id] = true
+				put_keys[op.table_name] << op.primary_key
+			}
+		}
+	}
+	mut name_order := constraints.keys()
+	name_order.sort()
+	for name in name_order {
+		spec := specs[name] or { return error('missing SQL constraint table ${name}') }
+		local_puts := put_keys[name] or { [][]u8{} }
+		for constraint in constraints[name] {
+			if constraint.check_expression != '' {
+				if local_puts.len == 0 {
+					continue
+				}
+				local_view := TableView.new(tree, spec.table.storage_name())
+				validate_sql_check_keys(local_view, spec.table, constraint, local_puts)!
+				continue
+			}
+			if constraint.is_unique() {
+				if local_puts.len == 0 {
+					continue
+				}
+				local_view := TableView.new(tree, spec.table.storage_name())
+				columns := constraint_columns(spec.table, constraint.columns)!
+				_ = constraint_keys(local_view, spec.table, columns, constraint.name)!
+				continue
+			}
+			// Foreign key: check only if child received puts or parent was mutated.
+			if local_puts.len == 0 && !mutated[constraint.referenced_table] {
+				continue
+			}
+			local_view := TableView.new(tree, spec.table.storage_name())
+			columns := constraint_columns(spec.table, constraint.columns)!
+			parent := specs[constraint.referenced_table] or { return error('missing foreign key table') }
+			parent_view := TableView.new(tree, parent.table.storage_name())
+			parent_columns := constraint_columns(parent.table, constraint.referenced_columns)!
+			parent_keys := constraint_keys(parent_view, parent.table, parent_columns, '${constraint.name} referenced key')!
+			child_keys := constraint_keys(local_view, spec.table, columns, '')!
+			for key in child_keys.keys() {
+				if key !in parent_keys {
+					return sql_constraint_error('23503', 'foreign key ${constraint.name} on ${name} has no matching row in ${parent.name()}')
+				}
+			}
+		}
+	}
+}
+
 fn validate_sql_constraint_views(rows map[string]TableView, specs map[string]TypedTableSpec, constraints map[string][]SQLConstraint) ! {
 	mut name_order := constraints.keys()
 	name_order.sort()
@@ -308,7 +370,11 @@ fn (mut repository PersistentRepository) validate_sql_constraint_publication(bra
 	if constraints.len == 0 {
 		return
 	}
-	if row_writes.len > 0 && repository.validate_child_row_writes(commit_cid, row_writes, specs, constraints)! {
+	if updated_catalog.len == 0 && row_writes.len > 0 && repository.validate_child_row_writes(commit_cid, row_writes, specs, constraints)! {
+		return
+	}
+	if updated_catalog.len == 0 && row_writes.len > 0 {
+		repository.validate_sql_constraint_commit_writes(commit_cid, row_writes, specs, constraints)!
 		return
 	}
 	repository.validate_sql_constraint_commit(commit_cid, specs, constraints)!
@@ -334,14 +400,15 @@ fn (mut repository PersistentRepository) validate_sql_constraint_publication(bra
 }
 
 // A checked catalog and branch head guarantee that unchanged rows remain
-// valid. This path only accepts puts to one table with outgoing foreign keys.
+// valid. This fast path validates puts to one table with CHECK and/or outgoing
+// foreign keys without loading full trees for unrelated tables.
 fn (mut repository PersistentRepository) validate_child_row_writes(commit_cid string, writes []TypedWriteOp, specs map[string]TypedTableSpec, constraints map[string][]SQLConstraint) !bool {
 	owner := writes[0].table_name
 	if writes.any(it.delete || it.table_name != owner) {
 		return false
 	}
 	outgoing := constraints[owner] or { return false }
-	if outgoing.any(it.referenced_table == '' || it.check_expression != '') {
+	if outgoing.any(it.is_unique()) {
 		return false
 	}
 	for _, definitions in constraints {
@@ -354,12 +421,26 @@ fn (mut repository PersistentRepository) validate_child_row_writes(commit_cid st
 	row_root := typed_index_reader_row_root_cid(commit, table.storage_name(), commit.root_cid)
 	codec := TypedRowCodec.new(table)
 	mut rows := []TypedRowData{cap: writes.len}
+	mut seen := map[string]bool{}
 	for write in writes {
+		key_id := write.primary_key.bytestr()
+		if key_id in seen {
+			continue
+		}
+		seen[key_id] = true
 		item := Tree.lookup_in_byte_store(row_root, encode_table_row_key(table.storage_name(),
 			write.primary_key), mut repository.node_store)!
 		rows << codec.decode(item.value)!
 	}
 	for constraint in outgoing {
+		if constraint.check_expression != '' {
+			program := compile_sql_check(table, constraint)!
+			columns := constraint.columns.map(table.column(it)!)
+			for row in rows {
+				validate_sql_check_row(program, table, constraint, columns, row)!
+			}
+			continue
+		}
 		columns := constraint_columns(table, constraint.columns)!
 		parent := specs[constraint.referenced_table]!.table
 		parent_keys := repository.child_write_parent_keys(commit, parent, constraint)!
@@ -371,6 +452,95 @@ fn (mut repository PersistentRepository) validate_child_row_writes(commit_cid st
 		}
 	}
 	return true
+}
+
+fn (mut repository PersistentRepository) validate_sql_constraint_commit_writes(commit_cid string, writes []TypedWriteOp, specs map[string]TypedTableSpec, constraints map[string][]SQLConstraint) ! {
+	if commit_cid == '' {
+		return
+	}
+	commit := repository.commit_store.get(commit_cid)!
+	if commit.root_cid == '' {
+		return
+	}
+	mut mutated := map[string]bool{}
+	mut put_keys := map[string][][]u8{}
+	mut seen_keys := map[string]bool{}
+	for op in writes {
+		mutated[op.table_name] = true
+		if !op.delete {
+			seen_id := op.table_name + '\x00' + op.primary_key.bytestr()
+			if seen_id !in seen_keys {
+				seen_keys[seen_id] = true
+				put_keys[op.table_name] << op.primary_key
+			}
+		}
+	}
+	mut trees := map[string]Tree{}
+	mut name_order := constraints.keys()
+	name_order.sort()
+	for name in name_order {
+		spec := specs[name] or { return error('missing SQL constraint table ${name}') }
+		local_puts := put_keys[name] or { [][]u8{} }
+		for constraint in constraints[name] {
+			if constraint.check_expression != '' {
+				if local_puts.len == 0 {
+					continue
+				}
+				program := compile_sql_check(spec.table, constraint)!
+				columns := constraint.columns.map(spec.table.column(it)!)
+				row_root := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), commit.root_cid)
+				codec := TypedRowCodec.new(spec.table)
+				for key in local_puts {
+					item := Tree.lookup_in_byte_store(row_root, encode_table_row_key(spec.table.storage_name(),
+						key), mut repository.node_store) or { continue }
+					validate_sql_check_row(program, spec.table, constraint, columns, codec.decode(item.value)!)!
+				}
+				continue
+			}
+			if constraint.is_unique() {
+				if local_puts.len == 0 {
+					continue
+				}
+				root := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), commit.root_cid)
+				tree := trees[root] or {
+					next := Tree.load(root, mut repository.node_store)!
+					trees[root] = next
+					next
+				}
+				local_view := TableView.new(tree, spec.table.storage_name())
+				columns := constraint_columns(spec.table, constraint.columns)!
+				_ = constraint_keys(local_view, spec.table, columns, constraint.name)!
+				continue
+			}
+			if local_puts.len == 0 && !mutated[constraint.referenced_table] {
+				continue
+			}
+			local_root := typed_index_reader_row_root_cid(commit, spec.table.storage_name(), commit.root_cid)
+			local_tree := trees[local_root] or {
+				next := Tree.load(local_root, mut repository.node_store)!
+				trees[local_root] = next
+				next
+			}
+			parent := specs[constraint.referenced_table] or { return error('missing foreign key table') }
+			parent_root := typed_index_reader_row_root_cid(commit, parent.table.storage_name(), commit.root_cid)
+			parent_tree := trees[parent_root] or {
+				next := Tree.load(parent_root, mut repository.node_store)!
+				trees[parent_root] = next
+				next
+			}
+			local_view := TableView.new(local_tree, spec.table.storage_name())
+			parent_view := TableView.new(parent_tree, parent.table.storage_name())
+			columns := constraint_columns(spec.table, constraint.columns)!
+			parent_columns := constraint_columns(parent.table, constraint.referenced_columns)!
+			parent_keys := constraint_keys(parent_view, parent.table, parent_columns, '${constraint.name} referenced key')!
+			child_keys := constraint_keys(local_view, spec.table, columns, '')!
+			for key in child_keys.keys() {
+				if key !in parent_keys {
+					return sql_constraint_error('23503', 'foreign key ${constraint.name} on ${name} has no matching row in ${parent.name()}')
+				}
+			}
+		}
+	}
 }
 
 fn (mut repository PersistentRepository) child_write_parent_keys(commit Commit, parent TableDef, constraint SQLConstraint) !map[string]bool {

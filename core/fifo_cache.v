@@ -14,6 +14,10 @@ pub fn (cache &FifoCache[T]) get(key string) ?T {
 	return cache.values[key] or { return none }
 }
 
+pub fn (cache &FifoCache[T]) len() int {
+	return cache.values.len
+}
+
 pub fn (mut cache FifoCache[T]) put(key string, value T) {
 	if cache.capacity <= 0 {
 		return
