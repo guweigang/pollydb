@@ -12,6 +12,7 @@ import net
 import net.http
 import os
 import rand
+import runtime
 import storage
 import time
 
@@ -28,11 +29,18 @@ struct S3ApiPayload {
 	checksums map[string]string
 }
 
+fn s3_api_worker_count() int {
+	cpus := runtime.nr_cpus()
+	default_workers := if cpus <= 2 { 2 } else if cpus >= 4 { 4 } else { cpus }
+	return env_int_bounded('POLLYD_S3_WORKERS', default_workers, 1, 32)
+}
+
 fn (api S3ApiHandler) serve(listener net.TcpListener) {
 	mut socket := listener
 	// Keep request spools and block buffers bounded even when clients are slow.
+	worker_count := s3_api_worker_count()
 	connections := chan &net.TcpConn{cap: 16}
-	for _ in 0 .. 8 {
+	for _ in 0 .. worker_count {
 		spawn api.serve_connections(connections)
 	}
 	for {

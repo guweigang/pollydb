@@ -213,3 +213,14 @@ fn test_toml_mounts_are_rejected_even_with_cli_overrides() ! {
 		assert false, 'unexpected TOML mount'
 	}
 }
+
+fn test_debug_memory_diagnostics_and_worker_bounds() {
+	init_gc_tuning()
+	payload := collect_memory_diagnostics(true)
+	assert payload.contains('"heap_bytes"')
+	assert payload.contains('"unmapped_bytes"')
+	assert payload.contains('"active_sessions"')
+	assert payload.contains('"sql_check_entries"')
+	assert http_worker_count() >= 1 && http_worker_count() <= 32
+	assert s3_api_worker_count() >= 1 && s3_api_worker_count() <= 32
+}

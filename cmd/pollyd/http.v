@@ -43,8 +43,11 @@ fn (handler RepositoryHttpHandler) dispatch(req http.Request) http.Response {
 	if security := handler.security {
 		return handler.handle_secured(security, req)
 	}
+	path := req.url.all_before('?')
+	if req.method == .get && path == '/debug/memory' {
+		return debug_memory_http_response(req)
+	}
 	if handler.repositories.len > 0 || handler.registry != none {
-		path := req.url.all_before('?')
 		if req.method == .get && path == '/' {
 			mut resp := http.new_response(
 				status: .ok
@@ -100,6 +103,19 @@ fn (handler RepositoryHttpHandler) repository_endpoint(name string) !(Repository
 	return endpoint, true
 }
 
+fn debug_memory_http_response(req http.Request) http.Response {
+	query := if req.url.contains('?') { req.url.all_after('?') } else { '' }
+	trigger_gc := query.split('&').any(it == 'gc=1' || it == 'gc=true')
+	mut resp := http.new_response(status: .ok, body: collect_memory_diagnostics(trigger_gc))
+	resp.header = http.new_header(key: .content_type, value: 'application/json')
+	resp.header.add(.cache_control, 'no-store')
+	return resp
+}
+
+fn http_worker_count() int {
+	return env_int_bounded('POLLYD_HTTP_WORKERS', 2, 1, 32)
+}
+
 fn start_repository_http(root_dir string, default_branch string, addr string) ! {
 	start_http(RepositoryHttpHandler{ root_dir: root_dir, default_branch: default_branch }, addr)!
 }
@@ -115,8 +131,9 @@ fn start_http(handler RepositoryHttpHandler, addr string) ! {
 		return error('PollyLink HTTP listen failed on ${addr}: ${err}')
 	}
 	mut server := &http.Server{
-		listener: listener
-		handler:  handler
+		listener:   listener
+		handler:    handler
+		worker_num: http_worker_count()
 	}
 	start_studio_hook(handler)!
 	spawn server.listen_and_serve()

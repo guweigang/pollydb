@@ -55,6 +55,17 @@ fn (handler RepositoryHttpHandler) handle_secured(registry pollymeta.Registry, r
 	if req.method == .get && path == '/health' {
 		return hub_http_response(.ok, 'ok')
 	}
+	if req.method == .get && path == '/debug/memory' {
+		state := registry.read_security() or { return hub_http_response(.service_unavailable, 'authorization unavailable') }
+		authorization := req.header.get(.authorization) or { '' }
+		user := state.authenticate_token(pollyhub.extract_bearer_token(authorization)) or {
+			return hub_http_response(.unauthorized, 'invalid bearer token')
+		}
+		if !user.sysadmin {
+			return hub_http_response(.forbidden, 'system administrator privileges are required')
+		}
+		return debug_memory_http_response(req)
+	}
 	parts := path.split('/')
 	mut routed := req
 	mut name := ''
