@@ -2,6 +2,7 @@
 
 module vsql
 
+import core
 import time
 
 // All possible root statments.
@@ -53,13 +54,30 @@ mut:
 	elapsed_parse time.Duration
 }
 
+@[heap]
+struct PreparedQueryExecBox {
+mut:
+	result Result
+	err    ?IError
+}
+
 // Execute the prepared statement.
 pub fn (mut p PreparedStmt) query(params map[string]Value) !Result {
 	p.c.require_idle_cursor()!
-	return p.query_backend(params) or {
-		p.c.transaction_aborted()
+	mut box := &PreparedQueryExecBox{}
+	stmt_ptr := &p
+	core.run_in_closure_scope(fn [stmt_ptr, params, mut box] () {
+		mut ps := unsafe { stmt_ptr }
+		box.result = ps.query_backend(params) or {
+			ps.c.transaction_aborted()
+			box.err = err
+			return
+		}
+	})
+	if err := box.err {
 		return err
 	}
+	return box.result
 }
 
 fn (p PreparedStmt) combined_params(params map[string]Value) map[string]Value {

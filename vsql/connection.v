@@ -113,7 +113,9 @@ pub fn (mut conn Connection) set_catalog_display_name(name string) {
 // set_time_zone sets the connection clock to an IANA time zone or Local.
 pub fn (mut conn Connection) set_time_zone(name string) ! {
 	location := time.load_location(name)!
+	old_clock := conn.sql_clock
 	conn.sql_clock = sql_clock_for_location(location)
+	core.destroy_closure(voidptr(old_clock))
 }
 
 // add_memory_catalog creates a catalog in a standalone in-memory connection.
@@ -324,7 +326,7 @@ fn (mut conn Connection) script_statements(script string) ![][]Token {
 	return statements
 }
 
-// close discards pending work on the connection.
+// close discards pending work on the connection and releases session-scoped closures.
 pub fn (mut conn Connection) close() {
 	if mut cursor := conn.active_cursor {
 		cursor.close()
@@ -337,7 +339,61 @@ pub fn (mut conn Connection) close() {
 		} else if catalog.storage.transaction_state != .not_active {
 			catalog.rollback_storage_transaction() or {}
 		}
+		for _, vt in catalog.virtual_tables {
+			core.destroy_closure(voidptr(vt.data))
+		}
+		catalog.virtual_tables.clear()
 	}
+	for i := conn.builtin_func_count; i < conn.funcs.len; i++ {
+		core.destroy_closure(voidptr(conn.funcs[i].func))
+	}
+	if conn.builtin_func_count < conn.funcs.len {
+		conn.funcs.trim(conn.builtin_func_count)
+	}
+	old_clock := conn.sql_clock
+	conn.sql_clock = default_now
+	core.destroy_closure(voidptr(old_clock))
+	if h := conn.create_database_handler {
+		core.destroy_closure(voidptr(h))
+		conn.create_database_handler = none
+	}
+	if h := conn.mount_database_handler {
+		core.destroy_closure(voidptr(h))
+		conn.mount_database_handler = none
+	}
+	if h := conn.access_handler {
+		core.destroy_closure(voidptr(h))
+		conn.access_handler = none
+	}
+	if h := conn.access_result_handler {
+		core.destroy_closure(voidptr(h))
+		conn.access_result_handler = none
+	}
+	if h := conn.access_batch_result_handler {
+		core.destroy_closure(voidptr(h))
+		conn.access_batch_result_handler = none
+	}
+	if h := conn.peer_access_handler {
+		core.destroy_closure(voidptr(h))
+		conn.peer_access_handler = none
+	}
+	if h := conn.current_branch_provider {
+		core.destroy_closure(voidptr(h))
+		conn.current_branch_provider = none
+	}
+	if h := conn.security_handler {
+		core.destroy_closure(voidptr(h))
+		conn.security_handler = none
+	}
+	if h := conn.commit_message_handler {
+		core.destroy_closure(voidptr(h))
+		conn.commit_message_handler = none
+	}
+	if h := conn.branch_change_handler {
+		core.destroy_closure(voidptr(h))
+		conn.branch_change_handler = none
+	}
+	conn.parse_cache = &core.FifoCache[SqlParse]{ capacity: 128 }
 }
 
 fn (mut conn Connection) transaction_aborted() {

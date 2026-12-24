@@ -234,8 +234,34 @@ fn (mut server PgwireServer) gated_dispatch(message string) !PgwireReply {
 	return server.dispatch(message)
 }
 
+@[heap]
+struct PgwireDispatchBox {
+mut:
+	reply PgwireReply
+	err   ?IError
+}
+
 fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 	request := json2.decode[PgwireRequest](message)!
+	if request.operation in ['open', 'close', 'auth_mode', 'auth_failure', 'auth_verifier', 'forget', 'abort'] {
+		return server.dispatch_request(request)
+	}
+	mut box := &PgwireDispatchBox{}
+	server_ptr := &server
+	core.run_in_closure_scope(fn [server_ptr, request, mut box] () {
+		mut s := unsafe { server_ptr }
+		box.reply = s.dispatch_request(request) or {
+			box.err = err
+			return
+		}
+	})
+	if err := box.err {
+		return err
+	}
+	return box.reply
+}
+
+fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireReply {
 	if request.operation == 'auth_mode' {
 		return PgwireReply{ tag: if server.authenticated == none { 'trust' } else { 'scram' } }
 	}
@@ -356,7 +382,21 @@ fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
 			}
 			copy_statement, copying := vsql.parse_pg_copy_table(sql_body)!
 			if copying {
-				reply := session.start_copy(mut db, copy_statement)!
+				mut copy_box := &PgwireDispatchBox{}
+				session_ptr := session
+				db_ptr := db
+				core.without_closure_tracking(fn [session_ptr, db_ptr, copy_statement, mut copy_box] () {
+					mut sess := unsafe { session_ptr }
+					mut conn := unsafe { db_ptr }
+					copy_box.reply = sess.start_copy(mut conn, copy_statement) or {
+						copy_box.err = err
+						return
+					}
+				})
+				if err := copy_box.err {
+					return err
+				}
+				reply := copy_box.reply
 				if previous_load == .truncated && copy_statement.matches_load_target(session.load_table) {
 					session.load_phase = .copying
 				}
@@ -618,19 +658,26 @@ fn pgwire_result_cell(value vsql.Value, oid int) !PgwireCell {
 	if oid == 17 && !value.is_null && value.blob_size() > (max_int - 2) / 2 {
 		return error('BLOB too large for one result cell, use POLLY_BLOB_HEX with a BIGINT offset')
 	}
+	mut text := ''
+	if !value.is_null {
+		if oid == 17 {
+			if source := value.blob_source {
+				defer { core.destroy_closure(voidptr(source.read)) }
+				text = r'\x' + value.blob_bytes()!.hex()
+			} else {
+				text = value.str()
+			}
+		} else if oid == 1700 {
+			text = value.fixed_point_text()
+		} else if oid in [1082, 1083, 1114, 1184, 1266] {
+			text = value.temporal_text()!
+		} else {
+			text = value.str()
+		}
+	}
 	return PgwireCell{
 		is_null: value.is_null
-		value:   if value.is_null {
-			''
-		} else if oid == 17 && value.blob_source != none {
-			r'\x' + value.blob_bytes()!.hex()
-		} else if oid == 1700 {
-			value.fixed_point_text()
-		} else if oid in [1082, 1083, 1114, 1184, 1266] {
-			value.temporal_text()!
-		} else {
-			value.str()
-		}
+		value:   text
 	}
 }
 
