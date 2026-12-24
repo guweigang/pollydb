@@ -1,19 +1,31 @@
 module pollysql
 
+import core
 import crypto.sha256
 import vsql
 import storage
 
+@[heap]
+struct DeferredBlobBox {
+mut:
+	val vsql.Value
+}
+
 fn stored_blob(store storage.BlobStore, ref storage.BlobRef) !vsql.Value {
 	checksum := store.checksum(ref)!
-	return vsql.deferred_blob(vsql.BlobSource{
-		ref:      ref.encode()!.hex()
-		checksum: checksum
-		size:     ref.size
-		read:     fn [store, ref] (start i64, end i64) ![]u8 {
-			return store.read_range(ref, start, end)
-		}
+	encoded_ref := ref.encode()!.hex()
+	mut box := &DeferredBlobBox{}
+	core.without_closure_tracking(fn [store, ref, checksum, encoded_ref, mut box] () {
+		box.val = vsql.deferred_blob(vsql.BlobSource{
+			ref:      encoded_ref
+			checksum: checksum
+			size:     ref.size
+			read:     fn [store, ref] (start i64, end i64) ![]u8 {
+				return store.read_range(ref, start, end)
+			}
+		})
 	})
+	return box.val
 }
 
 fn sql_blob_hex(args []vsql.Value) !vsql.Value {
