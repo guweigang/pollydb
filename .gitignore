@@ -18,7 +18,10 @@ thirdparty/native/
 bin/agentview
 bin/agentview_cli
 cmd/agentview_cli/agentview_cli
+/cmd/bench/bench
 cmd/pollydb/main
+/cmd/pollydb/pollydb
+/storage/tree_test
 
 # Local preview/debug artifacts.
 llm_preview_result.txt
