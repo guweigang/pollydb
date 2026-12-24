@@ -77,6 +77,20 @@ fn cast(mut conn Connection, msg string, v Value, t Type) !Value {
 			if !v.typ.uses_string() { return error_with_code('expected hexadecimal BLOB', sqlstate_to_int('42804')) }
 			return parse_blob_value(v.string_value())
 		}
+		.is_jsonb {
+			if v.typ.typ == .is_jsonb { return v }
+			if v.typ.uses_string() {
+				return new_jsonb_value(v.string_value())
+			}
+			return sqlstate_42846(v.typ, t)
+		}
+		.is_text_array {
+			if v.typ.typ == .is_text_array { return v }
+			if v.typ.uses_string() {
+				return new_text_array_value(v.string_value())
+			}
+			return sqlstate_42846(v.typ, t)
+		}
 		.is_character {
 			// - 3.b.i. If the declared type of T is fixed-length character string
 			// with length in characters L and the length in characters of V is equal
@@ -125,13 +139,21 @@ fn cast(mut conn Connection, msg string, v Value, t Type) !Value {
 			// length in characters of T is set to M.
 			//
 			// See note above about using v.str() instead of string_value().
-			s := v.str()
+			s := if t.pg_oid == 25 && v.typ.typ == .is_boolean {
+				if v.bool_value() == .is_true { 'true' } else { 'false' }
+			} else {
+				v.str()
+			}
 			characters := s.runes()
 
 			l := t.size
 			m := characters.len
 			if l == 0 || m <= l {
-				return new_varchar_value(s)
+				mut out := new_varchar_value(s)
+				if t.pg_oid != 0 {
+					out.typ.pg_oid = t.pg_oid
+				}
+				return out
 			}
 
 			// - 3.b.v. If the declared type of T is variable-length character string
@@ -141,7 +163,11 @@ fn cast(mut conn Connection, msg string, v Value, t Type) !Value {
 				// - 3.b.v.1. If the rightmost M–L characters of V are all <space>s,
 				// then the value of T is set to the first L characters of V and the
 				// length in characters of T is set to L.
-				return new_varchar_value(characters[..l].string())
+				mut out := new_varchar_value(characters[..l].string())
+				if t.pg_oid != 0 {
+					out.typ.pg_oid = t.pg_oid
+				}
+				return out
 			}
 
 			// - 3.b.v.2. If one or more of the rightmost M–L characters of V are

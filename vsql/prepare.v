@@ -29,6 +29,8 @@ type Stmt = AlterSequenceGeneratorStatement
 	| SequenceGeneratorDefinition
 	| SetCatalogStatement
 	| SetSchemaStatement
+	| SetTransactionStatement
+	| ShowVariableStatement
 	| StartTransactionStatement
 	| TableDefinition
 	| UpdateStatementSearched
@@ -201,6 +203,18 @@ fn (mut p PreparedStmt) query_internal(params map[string]Value) !Result {
 				return stmt.explain(mut p.c, all_params, p.elapsed_parse)
 			}
 
+			return stmt.execute(mut p.c, all_params, p.elapsed_parse)
+		}
+		SetTransactionStatement {
+			if p.explain {
+				return sqlstate_42601('Cannot EXPLAIN SET TRANSACTION')
+			}
+			return stmt.execute(mut p.c, all_params, p.elapsed_parse)
+		}
+		ShowVariableStatement {
+			if p.explain {
+				return sqlstate_42601('Cannot EXPLAIN SHOW')
+			}
 			return stmt.execute(mut p.c, all_params, p.elapsed_parse)
 		}
 		QueryExpression {

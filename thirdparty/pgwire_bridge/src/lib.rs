@@ -445,6 +445,12 @@ fn decode_parameter(portal: &Portal<Arc<Prepared>>, index: usize, ty: &Type) -> 
         Type::NAME | Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
             portal.parameter::<String>(index, ty)?
         }
+        Type::JSONB => portal
+            .parameter::<PgJsonbWire>(index, ty)?
+            .map(|value| value.0),
+        Type::TEXT_ARRAY => portal
+            .parameter::<PgTextArrayWire>(index, ty)?
+            .map(|value| value.0),
         Type::NUMERIC => portal
             .parameter::<ExactNumeric>(index, ty)?
             .map(ExactNumeric::into_plain)
@@ -500,6 +506,8 @@ fn encode_cell(encoder: &mut DataRowEncoder, field: &FieldInfo, cell: Cell) -> P
             &ExactNumeric::parse(&value).map_err(|err| error("ERROR", "22003", err.to_string()))?,
         ),
         &Type::NAME | &Type::TEXT | &Type::VARCHAR | &Type::BPCHAR => encoder.encode_field(&value),
+        &Type::JSONB => encoder.encode_field(&PgJsonbWire(value)),
+        &Type::TEXT_ARRAY if field.format() == FieldFormat::Text => encoder.encode_field(&value),
         _ if field.format() == FieldFormat::Text => encoder.encode_field(&value),
         ty => Err(error(
             "ERROR",
@@ -769,5 +777,105 @@ pub unsafe extern "C" fn polly_pgwire_serve(fd: i32, pool: *const Workers, verbo
             eprintln!("pgwire: {err}");
             1
         }
+    }
+}
+
+#[derive(Debug)]
+struct PgJsonbWire(String);
+
+impl<'a> postgres_types::FromSql<'a> for PgJsonbWire {
+    fn from_sql(_ty: &Type, value: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if value.first() != Some(&1) {
+            return Err("unsupported JSONB binary version".into());
+        }
+        Ok(Self(std::str::from_utf8(&value[1..])?.to_owned()))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSONB
+    }
+}
+
+impl pgwire::types::FromSqlText<'_> for PgJsonbWire {
+    fn from_sql_text(
+        _ty: &Type,
+        value: &[u8],
+        _: &pgwire::types::format::FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(std::str::from_utf8(value)?.to_owned()))
+    }
+}
+
+impl postgres_types::ToSql for PgJsonbWire {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(&[1]);
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(postgres_types::IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSONB
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl pgwire::types::ToSqlText for PgJsonbWire {
+    fn to_sql_text(
+        &self,
+        _ty: &Type,
+        out: &mut bytes::BytesMut,
+        _: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(postgres_types::IsNull::No)
+    }
+}
+
+#[derive(Debug)]
+struct PgTextArrayWire(String);
+
+impl<'a> postgres_types::FromSql<'a> for PgTextArrayWire {
+    fn from_sql(ty: &Type, value: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let items = Vec::<Option<String>>::from_sql(ty, value)?;
+        let mut out = String::from("{");
+        for (idx, item) in items.into_iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            match item {
+                None => out.push_str("NULL"),
+                Some(s) => {
+                    out.push('"');
+                    for ch in s.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                }
+            }
+        }
+        out.push('}');
+        Ok(Self(out))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TEXT_ARRAY
+    }
+}
+
+impl pgwire::types::FromSqlText<'_> for PgTextArrayWire {
+    fn from_sql_text(
+        _ty: &Type,
+        value: &[u8],
+        _: &pgwire::types::format::FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(std::str::from_utf8(value)?.to_owned()))
     }
 }

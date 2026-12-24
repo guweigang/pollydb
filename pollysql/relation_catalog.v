@@ -64,6 +64,8 @@ fn (backend PollyBackend) relation_details(table vsql.Table, spec storage.TypedT
 			'polly_selector'
 		} else if index.json_field != '' {
 			'polly_json'
+		} else if index.key_columns.len == 0 && (spec.table.column(index.column) or { storage.ColumnDef{} }).typ == .json_ {
+			'gin'
 		} else {
 			'btree'
 		}
@@ -128,8 +130,9 @@ fn relation_default(column storage.ColumnDef) !string {
 		.literal {
 			native := storage.TypedValueEncoder.decode_value(default.encoded, column.typ)!
 			value := column.sql_scalar_value(native)!
-			if value.typ.uses_string() || column.sql_temporal_kind != .none {
-				return "'" + value.str().replace("'", "''") + "'"
+			if value.typ.uses_string() || column.sql_temporal_kind != .none || value.typ.typ == .is_jsonb {
+				suffix := if value.typ.typ == .is_jsonb { '::jsonb' } else { '' }
+				return "'" + value.str().replace("'", "''") + "'" + suffix
 			}
 			return value.str()
 		}

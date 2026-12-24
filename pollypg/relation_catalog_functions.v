@@ -115,6 +115,8 @@ fn pg_format_catalog_type(args []vsql.Value) !vsql.Value {
 		23 { 'integer' }
 		25 { 'text' }
 		26 { 'oid' }
+		1009 { 'text[]' }
+		3802 { 'jsonb' }
 		700 { 'real' }
 		701 { 'double precision' }
 		1042, 1043 {

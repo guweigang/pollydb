@@ -14,6 +14,22 @@ pub fn (mut conn Connection) pg_set_read_only(enabled bool) {
 pub fn (mut conn Connection) pg_set_shared_snapshot_mode() {
 	conn.pg_read_only = true
 	conn.pg_shared_snapshot = true
+	conn.tx_isolation = .repeatable_read
+}
+
+pub fn (conn &Connection) transaction_isolation() TransactionIsolationLevel {
+	return conn.tx_isolation
+}
+
+pub fn (mut conn Connection) set_transaction_isolation(level TransactionIsolationLevel) {
+	conn.tx_isolation = level
+}
+
+pub fn (mut conn Connection) reset_transaction_state() {
+	conn.pg_read_only = false
+	conn.pg_shared_snapshot = false
+	conn.tx_isolation = .read_committed
+	conn.tx_has_executed = false
 }
 
 pub fn (mut conn Connection) pg_check_dump_lock(names string) ! {

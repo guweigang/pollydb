@@ -123,21 +123,31 @@ fn (mut plan Plan) push_scan_limit(stmt QueryExpression) {
 	}
 }
 
-fn scan_window(fetch ?ValueSpecification, offset ?ValueSpecification) int {
-	window := fetch or { return 0 }
-	if window !is Value {
+fn scan_window(fetch ?ValueExpression, offset ?ValueExpression) int {
+	window_expr := fetch or { return 0 }
+	window := scan_value_primary(window_expr) or { return 0 }
+	if window !is ValueSpecification {
 		return 0
 	}
-	size_value := window as Value
+	window_spec := window as ValueSpecification
+	if window_spec !is Value {
+		return 0
+	}
+	size_value := window_spec as Value
 	if size_value.is_null || !size_value.typ.uses_int() {
 		return 0
 	}
 	mut start := i64(0)
-	if skip := offset {
-		if skip !is Value {
+	if skip_expr := offset {
+		skip := scan_value_primary(skip_expr) or { return 0 }
+		if skip !is ValueSpecification {
 			return 0
 		}
-		skip_value := skip as Value
+		skip_spec := skip as ValueSpecification
+		if skip_spec !is Value {
+			return 0
+		}
+		skip_value := skip_spec as Value
 		if skip_value.is_null || !skip_value.typ.uses_int() {
 			return 0
 		}
@@ -368,12 +378,31 @@ fn markdown_scan_candidate(left RowValueConstructorPredicand, right ValueExpress
 fn scan_value_primary(expr ValueExpression) ?NonparenthesizedValueExpressionPrimary {
 	match expr {
 		CommonValueExpression {
-			if expr is CharacterValueExpression && expr is CharacterPrimary && expr is ValueExpressionPrimary {
-				if expr is NonparenthesizedValueExpressionPrimary {
-					return expr
+			cve := expr
+			match cve {
+				CharacterValueExpression {
+					if cve is CharacterPrimary {
+						cp := cve as CharacterPrimary
+						if cp is ValueExpressionPrimary {
+							vp := cp as ValueExpressionPrimary
+							if vp is NonparenthesizedValueExpressionPrimary {
+								return vp as NonparenthesizedValueExpressionPrimary
+							}
+						}
+					}
 				}
+				DatetimePrimary {
+					dp := cve
+					if dp is ValueExpressionPrimary {
+						vp := dp as ValueExpressionPrimary
+						if vp is NonparenthesizedValueExpressionPrimary {
+							return vp as NonparenthesizedValueExpressionPrimary
+						}
+					}
+				}
+				else {}
 			}
-			return scan_primary(RowValueConstructorPredicand(expr))
+			return scan_primary(RowValueConstructorPredicand(cve))
 		}
 		BooleanValueExpression {
 			if expr.expr != none || expr.term.term != none || expr.term.factor.value != none

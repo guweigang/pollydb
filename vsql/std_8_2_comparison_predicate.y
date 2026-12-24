@@ -34,6 +34,7 @@ comp_op:
 | not_equals_operator { $$.v = $1.v as string }
 | OPERATOR_REGEX { $$.v = "~" }
 | OPERATOR_NOT_REGEX { $$.v = "!~" }
+| OPERATOR_QUESTION { $$.v = "?" }
 | OPERATOR left_paren identifier period OPERATOR_REGEX right_paren {
     schema := new_schema_identifier(($3.v as IdentifierChain).identifier)!
     if schema.schema_name != 'PG_CATALOG' {

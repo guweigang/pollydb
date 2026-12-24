@@ -32,6 +32,11 @@ fn clock_column_default(value DatetimeValueFunction) !ColumnDefault {
 	return clock
 }
 
+fn cast_column_default_literal(value Value, target Type) !Value {
+	mut conn := &Connection{ sql_clock: default_now }
+	return cast(mut conn, 'for DEFAULT', value, target)
+}
+
 fn (value ColumnDefault) coerce(column Column, mut conn Connection) !ColumnDefault {
 	if value.kind != .literal {
 		return value

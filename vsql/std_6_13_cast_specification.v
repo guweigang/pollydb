@@ -36,12 +36,20 @@ fn pg_cast_type(name string) !Type {
 	return match name.to_upper().trim_string_left('PG_CATALOG.') {
 		'OID' { pg_oid_type }
 		'TEXT' { pg_text_type }
+		'JSONB' { pg_jsonb_type }
 		'INT2' { new_type('SMALLINT', 0, 0) }
 		'INT4' { new_type('INTEGER', 0, 0) }
 		'INT8' { new_type('BIGINT', 0, 0) }
 		'BOOL' { new_type('BOOLEAN', 0, 0) }
 		else { error_with_code('type does not exist: ${name}', sqlstate_to_int('42704')) }
 	}
+}
+
+fn pg_array_type(element Type) !Type {
+	if element.typ in [.is_varchar, .is_character] {
+		return pg_text_array_type
+	}
+	return error_with_code('unsupported array type: ${element}[]', sqlstate_to_int('0A000'))
 }
 
 fn (e CastSpecification) pstr(params map[string]Value) string {

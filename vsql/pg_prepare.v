@@ -57,6 +57,9 @@ pub fn (mut p PreparedStmt) describe_query(params map[string]Value) ![]Column {
 				[]Column{}
 			}
 		}
+		ShowVariableStatement {
+			return stmt.describe()
+		}
 		InsertStatement {
 			return p.describe_returning(stmt.table_name, Identifier{}, stmt.returning, params)
 		}
@@ -81,8 +84,9 @@ fn (mut p PreparedStmt) describe_returning(name Identifier, alias Identifier, pr
 		if alias.sub_entity_name != '' {
 			table = table.with_relation_name(Identifier{ entity_name: alias.sub_entity_name })
 		}
+		scoped_table, _ := returning_scope_table(table, selection)
 		operation := new_expr_operation(mut p.c, p.combined_params(params), selection, {
-			table.name.id(): table
+			scoped_table.name.id(): scoped_table
 		})!
 		return []Column(operation.columns())
 	}
@@ -93,6 +97,7 @@ pub fn (p PreparedStmt) pg_row_command_tag(count int) string {
 	return match p.stmt {
 		InsertStatement { 'INSERT 0 ${count}' }
 		SecurityStatement { 'CREATE TOKEN' }
+		ShowVariableStatement { 'SHOW' }
 		UpdateStatementSearched { 'UPDATE ${count}' }
 		DeleteStatementSearched { 'DELETE ${count}' }
 		MergeStatement { 'MERGE ${count}' }
@@ -137,7 +142,7 @@ pub fn (p PreparedStmt) pg_transaction_command() PgTransactionCommand {
 		CommitStatement { .commit }
 		RollbackStatement { .rollback }
 		SavepointStatement { .savepoint }
-		CreateDatabaseStatement, SecurityStatement { .standalone }
+		CreateDatabaseStatement, SecurityStatement, SetTransactionStatement, ShowVariableStatement { .standalone }
 		BranchStatement {
 			if p.stmt.change.action == .switch_branch { .standalone } else { .ordinary }
 		}
@@ -234,6 +239,27 @@ pub fn (mut p PreparedStmt) infer_pg_parameter_wire_types(values []Value, missin
 		DeleteStatementSearched {
 			p.infer_pg_write_types(p.stmt.table_name, p.stmt.where, map[string]UpdateSource{},
 				p.combined_params(params))!
+		}
+		QueryExpression {
+			combined := p.combined_params(params)
+			for cte in p.stmt.common {
+				if write_stmt := cte.write_stmt {
+					match write_stmt {
+						InsertStatement {
+							p.infer_pg_insert_types(write_stmt, combined)!
+						}
+						UpdateStatementSearched {
+							p.infer_pg_write_types(write_stmt.table_name, write_stmt.where,
+								write_stmt.set, combined)!
+						}
+						DeleteStatementSearched {
+							p.infer_pg_write_types(write_stmt.table_name, write_stmt.where,
+								map[string]UpdateSource{}, combined)!
+						}
+						else {}
+					}
+				}
+			}
 		}
 		else {}
 	}

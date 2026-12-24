@@ -18,5 +18,8 @@ cast_target:
     $$.v = pg_cast_type(($1.v as IdentifierChain).identifier + '.' +
       ($3.v as IdentifierChain).identifier)!
   }
+| cast_target OPERATOR_LEFT_BRACKET OPERATOR_RIGHT_BRACKET {
+    $$.v = pg_array_type($1.v as Type)!
+  }
 
 %%

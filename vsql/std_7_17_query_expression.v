@@ -10,9 +10,14 @@ import time
 struct QueryExpression {
 	body   SimpleTable
 	common []CommonTableExpression
-	fetch  ?ValueSpecification
-	offset ?ValueSpecification
+	fetch  ?ValueExpression
+	offset ?ValueExpression
 	order  []SortSpecification
+	lock   RowLockClause
+}
+
+fn (e QueryExpression) has_modifying_cte() bool {
+	return e.common.any(it.write_stmt != none)
 }
 
 fn (e QueryExpression) pstr(params map[string]Value) string {
@@ -22,11 +27,33 @@ fn (e QueryExpression) pstr(params map[string]Value) string {
 fn (stmt QueryExpression) execute(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
 	t := start_timer()
 
-	mut plan := create_plan(stmt, params, mut conn)!
-
-	rows := plan.execute([]Row{})!
-
-	return new_result(plan.columns(), rows, elapsed_parse, t.elapsed())
+	mut attempts := 0
+	for {
+		mut plan := create_plan(stmt, params, mut conn)!
+		rows := plan.execute([]Row{}) or {
+			if err.code() == row_lock_retry_code {
+				mut catalog := conn.catalog()
+				can_refresh := stmt.lock.mode != .none
+					&& conn.tx_isolation in [.read_committed, .read_uncommitted]
+					&& !catalog.transaction_writes
+					&& attempts < 32
+				if can_refresh {
+					if mut backend := catalog.backend {
+						if mut backend is RowLockingBackend {
+							if backend.refresh_read_committed_snapshot()! {
+								attempts++
+								continue
+							}
+						}
+					}
+				}
+				return sqlstate_40001('could not serialize access due to concurrent update')
+			}
+			return err
+		}
+		return new_result(plan.columns(), rows, elapsed_parse, t.elapsed())
+	}
+	return sqlstate_40001('could not serialize access due to concurrent update')
 }
 
 fn (stmt QueryExpression) explain(mut conn Connection, params map[string]Value, elapsed_parse time.Duration) !Result {
@@ -178,15 +205,15 @@ fn compare_order_keys(a OrderedRow, b OrderedRow, specs []SortSpecification) !in
 // A LimitOperation stops after a specified number of rows have been received.
 // It is also used for OFFSET clauses.
 struct LimitOperation {
-	fetch   ?ValueSpecification
-	offset  ?ValueSpecification
+	fetch   ?ValueExpression
+	offset  ?ValueExpression
 	params  map[string]Value
 	columns Columns
 mut:
 	conn &Connection
 }
 
-fn new_limit_operation(fetch ?ValueSpecification, offset ?ValueSpecification, params map[string]Value, mut conn Connection, columns Columns) &LimitOperation {
+fn new_limit_operation(fetch ?ValueExpression, offset ?ValueExpression, params map[string]Value, mut conn Connection, columns Columns) &LimitOperation {
 	return &LimitOperation{fetch, offset, params, columns, conn}
 }
 

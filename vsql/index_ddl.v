@@ -3,9 +3,10 @@ module vsql
 import time
 
 struct CreateIndexStatement {
-	name   Identifier
-	table  Identifier
-	columns []Identifier
+	name          Identifier
+	table         Identifier
+	method        string
+	columns       []Identifier
 	if_not_exists bool
 }
 
@@ -34,6 +35,10 @@ fn (stmt CreateIndexStatement) execute(mut conn Connection, elapsed_parse time.D
 		return sqlstate_42601('index and table must be in the same schema')
 	}
 
+	method := stmt.method.to_upper_ascii()
+	if method != '' && method !in ['BTREE', 'GIN'] {
+		return error_with_code('access method "${stmt.method}" does not exist', sqlstate_to_int('42704'))
+	}
 	mut catalog := conn.catalog()
 	if mut backend := catalog.backend {
 		if stmt.if_not_exists && catalog.sql_index_name_in_use(name)! {

@@ -100,8 +100,9 @@ pub:
 
 pub struct BackendRow {
 pub:
-	key    []u8
-	values map[string]Value
+	key         []u8
+	values      map[string]Value
+	system_xmax i64
 }
 
 pub enum RowChangeKind {
@@ -169,7 +170,7 @@ fn (row Row) backend_row(table Table, qualified bool) BackendRow {
 		name := col.name.sub_entity_name
 		values[name] = row.data[if qualified { col.name.id() } else { name }]
 	}
-	return BackendRow{row.id, values}
+	return BackendRow{ key: row.id, values: values }
 }
 
 fn (mut p PreparedStmt) query_backend(params map[string]Value) !Result {
@@ -189,7 +190,7 @@ fn (mut p PreparedStmt) query_backend(params map[string]Value) !Result {
 			p.c.track_committed_writes(stmt)
 		}
 		if stmt is CommitStatement || stmt is RollbackStatement {
-			p.c.pg_set_read_only(false)
+			p.c.reset_transaction_state()
 			p.c.pending_access.clear()
 		} else if requirement.level in [.writer, .admin] && p.c.pg_transaction_status() == `T`
 			&& requirement !in p.c.pending_access {
@@ -240,6 +241,20 @@ fn (mut conn Connection) track_committed_writes(stmt Stmt) {
 				conn.committed_writes++
 			}
 		}
+		QueryExpression {
+			if stmt.has_modifying_cte() {
+				state := if catalog.backend == none {
+					catalog.storage.transaction_state
+				} else {
+					catalog.backend_state
+				}
+				if state == .active {
+					catalog.transaction_writes = true
+				} else {
+					conn.committed_writes++
+				}
+			}
+		}
 		else {}
 	}
 }
@@ -247,6 +262,10 @@ fn (mut conn Connection) track_committed_writes(stmt Stmt) {
 interface ReadOnlyTransactionBackend {
 mut:
 	begin_read_only_transaction() !
+}
+
+fn is_read_only_query(stmt Stmt) bool {
+	return stmt is QueryExpression && !stmt.has_modifying_cte()
 }
 
 fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
@@ -276,7 +295,13 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				} else {
 					backend.begin()!
 				}
+				level := stmt.isolation or { TransactionIsolationLevel.read_committed }
 				p.c.pg_set_read_only(stmt.read_only)
+				p.c.tx_isolation = level
+				p.c.tx_has_executed = false
+				if mut backend is IsolationAwareBackend {
+					backend.set_isolation_level(level)
+				}
 				catalog.savepoints.clear()
 				catalog.backend_state = .active
 				return new_result_msg('START TRANSACTION', p.elapsed_parse, 0)
@@ -313,7 +338,8 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 				}
 				return stmt.execute(mut p.c, mut catalog, mut backend, p.elapsed_parse)
 			}
-			SetCatalogStatement, SetSchemaStatement, CreateDatabaseStatement, SecurityStatement {
+			SetCatalogStatement, SetSchemaStatement, SetTransactionStatement, ShowVariableStatement,
+			CreateDatabaseStatement, SecurityStatement {
 				return p.query_internal(params)
 			}
 			SchemaDefinition, DropSchemaStatement, TableDefinition, DropTableStatement, CreateIndexStatement,
@@ -332,15 +358,17 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 						catalog.projecting_relations = false
 					}
 				}
+				is_read_query := is_read_only_query(p.stmt)
 				if catalog.backend_state == .active {
-					if !p.explain && stmt !is QueryExpression
+					if !p.explain && !is_read_query
 						&& (catalog.transaction_branch_write || (stmt is BranchStatement && catalog.transaction_writes)) {
 						return error_with_code('a branch statement requires its own write transaction',
 							sqlstate_to_int('25001'))
 					}
+					p.c.tx_has_executed = true
 					return p.query_internal(params)
 				}
-				if stmt is QueryExpression {
+				if is_read_query {
 					backend.begin_read()!
 				} else {
 					backend.begin()!
@@ -349,7 +377,7 @@ fn (mut p PreparedStmt) execute_backend(params map[string]Value) !Result {
 					backend.rollback()
 				}
 				result := p.query_internal(params)!
-				if !p.explain && stmt !is QueryExpression {
+				if !p.explain && !is_read_query {
 					p.c.authorize_access(access_for_statement(stmt))!
 					backend.commit()!
 				}

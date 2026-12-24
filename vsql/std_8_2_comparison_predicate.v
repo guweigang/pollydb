@@ -19,6 +19,19 @@ fn (e ComparisonPredicate) pstr(params map[string]Value) string {
 fn (e ComparisonPredicate) compile(mut c Compiler) !CompileResult {
 	mut compiled_left := e.left.compile(mut c)!
 	mut compiled_right := e.right.compile(mut c)!
+	if e.op == '?' {
+		c.conn.hint_pg_parameter_type(compiled_left.parameter_name, pg_jsonb_type)!
+		c.conn.hint_pg_parameter_type(compiled_right.parameter_name, pg_text_type)!
+		return CompileResult{
+			run:          fn [compiled_left, compiled_right] (mut conn Connection, data Row, params map[string]Value) !Value {
+				left := compiled_left.run(mut conn, data, params)!
+				right := compiled_right.run(mut conn, data, params)!
+				return eval_jsonb_key_exists(left, right)
+			}
+			typ:          new_type('BOOLEAN', 0, 0)
+			contains_agg: compiled_left.contains_agg || compiled_right.contains_agg
+		}
+	}
 	if !compiled_right.typ.uses_string() {
 		compiled_left = coerce_pg_comparison_literal(compiled_left, compiled_right.typ, mut c)!
 	}
@@ -33,10 +46,12 @@ fn (e ComparisonPredicate) compile(mut c Compiler) !CompileResult {
 		return sqlstate_42883('operator ${e.op} does not accept ${compiled_left.typ} and ${compiled_right.typ}')
 	}
 	if compiled_right.parameter_name == '' {
-		c.conn.hint_pg_parameter(compiled_left.parameter_name, compiled_right.typ.typ)!
+		hint_type := if compiled_right.typ.typ == .is_varchar { pg_text_type } else { compiled_right.typ }
+		c.conn.hint_pg_parameter_type(compiled_left.parameter_name, hint_type)!
 	}
 	if compiled_left.parameter_name == '' {
-		c.conn.hint_pg_parameter(compiled_right.parameter_name, compiled_left.typ.typ)!
+		hint_type := if compiled_left.typ.typ == .is_varchar { pg_text_type } else { compiled_left.typ }
+		c.conn.hint_pg_parameter_type(compiled_right.parameter_name, hint_type)!
 	}
 
 	return CompileResult{
@@ -303,6 +318,12 @@ fn compare(xv Value, yv Value) !CompareResult {
 	// Canonical lower-case hex preserves unsigned byte ordering and prefixes.
 	if xv.typ.typ == .is_blob && yv.typ.typ == .is_blob {
 		return compare_blob(xv,yv)!
+	}
+	if xv.typ.typ == .is_jsonb && yv.typ.typ == .is_jsonb {
+		return compare_jsonb(xv, yv)!
+	}
+	if xv.typ.typ == .is_text_array && yv.typ.typ == .is_text_array {
+		return compare_text_array(xv, yv)!
 	}
 
 	// 5) The comparison of two binary string values X and Y, neither of which is

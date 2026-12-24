@@ -39,6 +39,7 @@ type NonparenthesizedValueExpressionPrimary = AggregateFunction
 	| CaseExpression
 	| CastSpecification
 	| Identifier
+	| JsonbOperatorExpr
 	| NextValueExpression
 	| RoutineInvocation
 	| ScalarSubquery
@@ -47,17 +48,17 @@ type NonparenthesizedValueExpressionPrimary = AggregateFunction
 fn (e NonparenthesizedValueExpressionPrimary) pstr(params map[string]Value) string {
 	return match e {
 		ValueSpecification, Identifier, AggregateFunction, RoutineInvocation, CaseExpression,
-		CastSpecification, NextValueExpression, ScalarSubquery, WindowFunction {
+		CastSpecification, JsonbOperatorExpr, NextValueExpression, ScalarSubquery, WindowFunction {
 			e.pstr(params)
 		}
 	}
 }
 
 fn (e NonparenthesizedValueExpressionPrimary) compile(mut c Compiler) !CompileResult {
-	match e {
-		ValueSpecification, Identifier, AggregateFunction, CaseExpression, CastSpecification,
-		NextValueExpression, RoutineInvocation, ScalarSubquery, WindowFunction {
-			return e.compile(mut c)!
+	return match e {
+		ValueSpecification, Identifier, AggregateFunction, RoutineInvocation, CaseExpression,
+		CastSpecification, JsonbOperatorExpr, NextValueExpression, ScalarSubquery, WindowFunction {
+			e.compile(mut c)!
 		}
 	}
 }

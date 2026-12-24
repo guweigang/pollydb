@@ -52,8 +52,15 @@ fn register_builtin_funcs(mut conn Connection) ! {
 	integer := Type{typ: SQLType.is_integer, size: 0, scale: 0, not_null: false}
 	varchar := Type{typ: SQLType.is_varchar, size: 0, scale: 0, not_null: false}
 	numeric := Type{typ: SQLType.is_numeric, size: 0, scale: 0, not_null: false}
+	boolean := Type{typ: SQLType.is_boolean, size: 0, scale: 0, not_null: false}
 
 	// Scalar functions.
+	conn.register_func(Func{'JSONB_TYPEOF', [pg_jsonb_type], false, func_jsonb_typeof, pg_text_type})!
+	conn.register_func(Func{'PG_CATALOG.JSONB_TYPEOF', [pg_jsonb_type], false, func_jsonb_typeof, pg_text_type})!
+	conn.register_func(Func{'JSONB_SET', [pg_jsonb_type, pg_text_array_type, pg_jsonb_type], false, func_jsonb_set_3, pg_jsonb_type})!
+	conn.register_func(Func{'PG_CATALOG.JSONB_SET', [pg_jsonb_type, pg_text_array_type, pg_jsonb_type], false, func_jsonb_set_3, pg_jsonb_type})!
+	conn.register_func(Func{'JSONB_SET', [pg_jsonb_type, pg_text_array_type, pg_jsonb_type, boolean], false, func_jsonb_set_4, pg_jsonb_type})!
+	conn.register_func(Func{'PG_CATALOG.JSONB_SET', [pg_jsonb_type, pg_text_array_type, pg_jsonb_type, boolean], false, func_jsonb_set_4, pg_jsonb_type})!
 	conn.register_func(Func{'ABS', [double_precision], false, func_abs, double_precision})!
 	conn.register_func(Func{'ABS', [numeric], false, func_abs_numeric, numeric})!
 	conn.register_func(Func{'ACOS', [double_precision], false, func_acos, double_precision})!

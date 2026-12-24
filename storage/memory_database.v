@@ -29,6 +29,10 @@ mut:
 	constraints        map[string][]SQLConstraint
 }
 
+pub fn (db &MemoryDatabase) lock_scope_id() string {
+	return if db.file_path != '' { 'file:' + db.file_path } else { 'mem:' + db.id }
+}
+
 pub fn MemoryDatabase.new(default_branch string) !&MemoryDatabase {
 	if default_branch == '' {
 		return error('memory database requires a default branch')

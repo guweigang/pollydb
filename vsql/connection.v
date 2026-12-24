@@ -37,6 +37,8 @@ mut:
 	pg_identifiers      bool
 	pg_read_only        bool
 	pg_shared_snapshot  bool
+	tx_isolation        TransactionIsolationLevel
+	tx_has_executed     bool
 	view_expansion      []string
 	view_dependencies   ?&ViewDependencies
 	scalar_scope        ?&ScalarQueryScope
@@ -327,6 +329,7 @@ pub fn (mut conn Connection) close() {
 	if mut cursor := conn.active_cursor {
 		cursor.close()
 	}
+	conn.reset_transaction_state()
 	for _, mut catalog in conn.catalogs {
 		if mut backend := catalog.backend {
 			backend.rollback()
@@ -383,6 +386,16 @@ fn (conn Connection) find_function(func_name string, arg_types []Type) !Func {
 
 		if found {
 			return f
+		}
+	}
+
+	if arg_types.len == 1 && func_name in ['TO_JSONB', 'PG_CATALOG.TO_JSONB'] {
+		return Func{
+			name:        func_name
+			arg_types:   [arg_types[0]]
+			is_agg:      false
+			func:        func_to_jsonb
+			return_type: pg_jsonb_type
 		}
 	}
 

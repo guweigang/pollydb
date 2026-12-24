@@ -15,6 +15,7 @@ pub fn (column ColumnDef) sql_type() vsql.Type {
 		.bool_ { vsql.SQLType.is_boolean }
 		.f32_ { vsql.SQLType.is_real }
 		.f64_ { vsql.SQLType.is_double_precision }
+		.json_ { vsql.SQLType.is_jsonb }
 		.i64_ {
 			match column.integer_bits {
 				16 { vsql.SQLType.is_smallint }
@@ -30,9 +31,17 @@ pub fn (column ColumnDef) sql_type() vsql.Type {
 			}
 		}
 	}
+	pg_oid := if typ == .is_jsonb {
+		3802
+	} else if typ == .is_varchar && column.character_width == 0 {
+		25
+	} else {
+		0
+	}
 	return vsql.Type{
-		typ:  typ
-		size: column.character_width
+		typ:    typ
+		size:   column.character_width
+		pg_oid: pg_oid
 	}
 }
 
@@ -56,14 +65,20 @@ pub fn (column ColumnDef) sql_scalar_value(value ColumnValue) !vsql.Value {
 			}
 		}
 		string {
-			if column.sql_fixed_kind != .none {
+			if column.typ == .json_ {
+				vsql.new_jsonb_value(value)!
+			} else if column.sql_fixed_kind != .none {
 				sql_value_from_fixed_text(value, column)!
 			} else if column.sql_temporal_kind != .none {
 				sql_value_from_temporal_text(value, column.sql_temporal_kind)!
 			} else if column.fixed_characters {
 				vsql.new_character_value(value)
 			} else {
-				vsql.new_varchar_value(value)
+				mut v := vsql.new_varchar_value(value)
+				if column.character_width == 0 {
+					v.typ.pg_oid = 25
+				}
+				v
 			}
 		}
 		[]u8 { vsql.new_varchar_value(hex.encode(value)) }

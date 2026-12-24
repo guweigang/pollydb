@@ -12,6 +12,10 @@ column_definition:
 
 data_type_or_domain_name:
   data_type { $$.v = $1.v as Type }
+| identifier { $$.v = pg_cast_type(($1.v as IdentifierChain).identifier)! }
+| data_type_or_domain_name OPERATOR_LEFT_BRACKET OPERATOR_RIGHT_BRACKET {
+    $$.v = pg_array_type($1.v as Type)!
+  }
 
 column_modifiers:
   { $$.v = []ColumnModifier{} }
@@ -33,7 +37,11 @@ column_modifier:
 
 column_default:
   literal { $$.v = ColumnDefault{kind: .literal, value: $1.v as Value} }
+| literal OPERATOR_DOUBLE_COLON cast_target {
+    $$.v = ColumnDefault{kind: .literal, value: cast_column_default_literal($1.v as Value, $3.v as Type)!}
+  }
 | NULL { $$.v = ColumnDefault{kind: .null_value} }
+| NULL OPERATOR_DOUBLE_COLON cast_target { $$.v = ColumnDefault{kind: .null_value} }
 | datetime_value_function { $$.v = clock_column_default($1.v as DatetimeValueFunction)! }
 
 column_key_constraint:

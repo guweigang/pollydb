@@ -156,6 +156,13 @@ fn access_for_statement(stmt Stmt) SqlAccess {
 		}
 		BranchStatement { branch_access(stmt.change) }
 		SecurityStatement { SqlAccess{ operation: 'authorization_statement' } }
+		QueryExpression {
+			if stmt.has_modifying_cte() {
+				SqlAccess{ level: .writer, head: .direct, operation: 'data_write' }
+			} else {
+				SqlAccess{ operation: 'query' }
+			}
+		}
 		else { SqlAccess{ operation: 'query' } }
 	}
 }

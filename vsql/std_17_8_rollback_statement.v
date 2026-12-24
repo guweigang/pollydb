@@ -18,6 +18,7 @@ fn (stmt RollbackStatement) execute(mut conn Connection, params map[string]Value
 		return sqlstate_2d000()
 	}
 	catalog.rollback_storage_transaction()!
+	conn.reset_transaction_state()
 	return new_result_msg('ROLLBACK', elapsed_parse, t.elapsed())
 }
 

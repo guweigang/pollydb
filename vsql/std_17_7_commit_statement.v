@@ -61,6 +61,7 @@ fn (stmt CommitStatement) execute(mut conn Connection, params map[string]Value, 
 
 	// We can erase these now.
 	catalog.storage.transaction_pages = map[int]bool{}
+	conn.reset_transaction_state()
 
 	return new_result_msg('COMMIT', elapsed_parse, t.elapsed())
 }

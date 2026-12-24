@@ -459,7 +459,7 @@ fn (v Value) pstr(params map[string]Value) string {
 	if v.typ.typ == .is_blob && !v.is_null {
 		return "X'${v.string_value()[2..]}'"
 	}
-	if v.typ.typ != .is_numeric && (v.typ.uses_string() || v.typ.uses_time()) {
+	if v.typ.typ != .is_numeric && (v.typ.uses_string() || v.typ.uses_time() || v.typ.typ in [.is_jsonb, .is_text_array]) {
 		return "'${v.str()}'"
 	}
 
@@ -486,7 +486,7 @@ pub fn (v Value) str() string {
 		.is_bigint, .is_integer, .is_smallint {
 			v.int_value().str()
 		}
-		.is_blob, .is_varchar, .is_character {
+		.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character {
 			v.string_value()
 		}
 		.is_date, .is_time_with_time_zone, .is_time_without_time_zone,

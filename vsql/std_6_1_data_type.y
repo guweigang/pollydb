@@ -19,11 +19,20 @@ character_string_type:
 | CHAR left_paren character_length right_paren {
     $$.v = parse_character_type('CHARACTER', $3.v as string)!
   }
+| CHARACTER VARYING {
+    $$.v = new_type('CHARACTER VARYING', 0, 0)
+  }
 | CHARACTER VARYING left_paren character_length right_paren {
     $$.v = parse_character_type('CHARACTER VARYING', $4.v as string)!
   }
+| CHAR VARYING {
+    $$.v = new_type('CHARACTER VARYING', 0, 0)
+  }
 | CHAR VARYING left_paren character_length right_paren {
     $$.v = parse_character_type('CHARACTER VARYING', $4.v as string)!
+  }
+| VARCHAR {
+    $$.v = new_type('CHARACTER VARYING', 0, 0)
   }
 | VARCHAR left_paren character_length right_paren {
     $$.v = parse_character_type('CHARACTER VARYING', $3.v as string)!

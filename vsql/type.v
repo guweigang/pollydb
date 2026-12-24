@@ -7,6 +7,8 @@ import strconv
 const max_fixed_point_scale = i16(32766)
 const pg_oid_type = Type{typ: .is_bigint, pg_oid: 26}
 const pg_text_type = Type{typ: .is_varchar, pg_oid: 25}
+const pg_jsonb_type = Type{typ: .is_jsonb, pg_oid: 3802}
+const pg_text_array_type = Type{typ: .is_text_array, pg_oid: 1009}
 
 // Represents a fully-qualified SQL type.
 pub struct Type {
@@ -42,6 +44,8 @@ pub enum SQLType {
 	is_decimal                     // DECIMAL
 	is_numeric                     // NUMERIC
 	is_blob
+	is_jsonb                       // JSONB
+	is_text_array                  // TEXT[]
 }
 
 // The SQL representation, such as ``TIME WITHOUT TIME ZONE``.
@@ -55,6 +59,8 @@ fn (t SQLType) str() string {
 		.is_real { 'REAL' }
 		.is_smallint { 'SMALLINT' }
 		.is_blob { 'BLOB' }
+		.is_jsonb { 'JSONB' }
+		.is_text_array { 'TEXT[]' }
 		.is_varchar { 'CHARACTER VARYING' }
 		.is_date { 'DATE' }
 		.is_time_without_time_zone { 'TIME WITHOUT TIME ZONE' }
@@ -104,6 +110,8 @@ fn (t SQLType) is_datetime() bool {
 fn (t SQLType) supertype() (i16, i16) {
 	return match t {
 		.is_blob { 6, 0 }
+		.is_jsonb { 7, 0 }
+		.is_text_array { 8, 0 }
 		// Booleans are on their own.
 		.is_boolean {
 			0, 0
@@ -185,6 +193,8 @@ fn new_type(name string, size int, scale i16) Type {
 
 	return match name_without_size {
 		'BLOB' { Type{typ: .is_blob} }
+		'JSONB' { pg_jsonb_type }
+		'TEXT[]' { pg_text_array_type }
 		'OID' { pg_oid_type }
 		'TEXT' { pg_text_type }
 		'BIGINT' {
@@ -246,6 +256,8 @@ fn (t Type) str() string {
 	}
 	mut s := match t.typ {
 		.is_blob { 'BLOB' }
+		.is_jsonb { 'JSONB' }
+		.is_text_array { 'TEXT[]' }
 		.is_bigint {
 			'BIGINT'
 		}
@@ -315,7 +327,7 @@ pub fn (t Type) uses_int() bool {
 		.is_boolean, .is_bigint, .is_smallint, .is_integer {
 			true
 		}
-		.is_blob, .is_varchar, .is_character, .is_double_precision, .is_real, .is_date,
+		.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character, .is_double_precision, .is_real, .is_date,
 		.is_time_with_time_zone, .is_time_without_time_zone, .is_timestamp_with_time_zone,
 		.is_timestamp_without_time_zone, .is_numeric, .is_decimal {
 			false
@@ -329,7 +341,7 @@ fn (t Type) uses_f64() bool {
 		.is_time_without_time_zone, .is_timestamp_with_time_zone, .is_timestamp_without_time_zone {
 			true
 		}
-		.is_boolean, .is_blob, .is_varchar, .is_character, .is_bigint, .is_smallint, .is_integer,
+		.is_boolean, .is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character, .is_bigint, .is_smallint, .is_integer,
 		.is_numeric, .is_decimal {
 			false
 		}
@@ -340,7 +352,8 @@ pub fn (t Type) uses_string() bool {
 	return match t.typ {
 		.is_boolean, .is_double_precision, .is_bigint, .is_real, .is_smallint, .is_integer,
 		.is_date, .is_time_with_time_zone, .is_time_without_time_zone,
-		.is_timestamp_with_time_zone, .is_timestamp_without_time_zone, .is_numeric, .is_decimal {
+		.is_timestamp_with_time_zone, .is_timestamp_without_time_zone, .is_numeric, .is_decimal,
+		.is_jsonb, .is_text_array {
 			false
 		}
 		.is_blob, .is_varchar, .is_character {
@@ -352,7 +365,7 @@ pub fn (t Type) uses_string() bool {
 fn (t Type) uses_time() bool {
 	return match t.typ {
 		.is_boolean, .is_double_precision, .is_bigint, .is_real, .is_smallint, .is_integer,
-		.is_blob, .is_varchar, .is_character, .is_numeric, .is_decimal {
+		.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character, .is_numeric, .is_decimal {
 			false
 		}
 		.is_date, .is_time_with_time_zone, .is_time_without_time_zone,
@@ -380,6 +393,8 @@ fn (t Type) number() u8 {
 		.is_decimal { 13 }
 		.is_numeric { 14 }
 		.is_blob { 15 }
+		.is_jsonb { 16 }
+		.is_text_array { 17 }
 	}
 }
 
@@ -401,6 +416,8 @@ fn type_from_number(number u8, size int, scale i16) Type {
 		13 { numeric_type_str('DECIMAL', size, scale) }
 		14 { numeric_type_str('NUMERIC', size, scale) }
 		15 { 'BLOB' }
+		16 { 'JSONB' }
+		17 { 'TEXT[]' }
 		else { panic(number) }
 	}, size, scale)
 }

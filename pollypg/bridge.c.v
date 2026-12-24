@@ -212,7 +212,11 @@ fn pgwire_dispatch(context voidptr, bytes voidptr, size u64, output voidptr, emi
 
 fn pgwire_error_reply(err IError) PgwireReply {
 	code := err.code()
-	state_code := if code >= vsql.sqlstate_to_int('01000') && code <= vsql.sqlstate_to_int('ZZZZZ') {
+	state_code := if code == 40001 {
+		'40001'
+	} else if code == 40003 {
+		'40003'
+	} else if code >= vsql.sqlstate_to_int('01000') && code <= vsql.sqlstate_to_int('ZZZZZ') {
 		vsql.sqlstate_from_int(code)
 	} else {
 		'XX000'
@@ -523,6 +527,8 @@ fn pgwire_sql_type(oid int) !vsql.SQLType {
 		700 { .is_real }
 		701 { .is_double_precision }
 		1042 { .is_character }
+		1009 { .is_text_array }
+		3802 { .is_jsonb }
 		1700 { .is_numeric }
 		1082 { .is_date }
 		1083 { .is_time_without_time_zone }
@@ -540,6 +546,8 @@ fn pgwire_value(oid int, cell PgwireCell) !vsql.Value {
 	}
 	return match typ {
 		.is_blob { vsql.parse_blob_value(cell.value)! }
+		.is_jsonb { vsql.new_jsonb_value(cell.value)! }
+		.is_text_array { vsql.new_text_array_value(cell.value)! }
 		.is_boolean { vsql.new_boolean_value(cell.value == 'true') }
 		.is_smallint { vsql.new_smallint_value(i16(strconv.parse_int(cell.value, 10, 16)!)) }
 		.is_integer { vsql.new_integer_value(int(strconv.parse_int(cell.value, 10, 32)!)) }
@@ -637,6 +645,8 @@ fn pg_wire_oid(typ vsql.Type) int {
 fn pg_type_oid(typ vsql.SQLType) int {
 	return match typ {
 		.is_blob { 17 }
+		.is_jsonb { 3802 }
+		.is_text_array { 1009 }
 		.is_boolean { 16 }
 		.is_bigint { 20 }
 		.is_smallint { 21 }

@@ -106,11 +106,6 @@ pub fn serve_pg_authenticated(mut listener net.TcpListener, open_session PgAuthe
 
 fn pg_simple_query(statement string) string {
 	normalized := pg_browser_normalize(statement)
-	// V's db.pg opens pooled transactions with this spelling. PollyTree already
-	// pins the transaction to a single snapshot and checks the head at commit.
-	if normalized.trim_right(';').trim_space().to_lower_ascii() == 'begin transaction isolation level repeatable read' {
-		return 'BEGIN'
-	}
 	prefix := 'select c.reltuples::bigint from pg_catalog.pg_class c '
 	if normalized.to_lower_ascii().starts_with(prefix) {
 		return 'SELECT CAST(c.reltuples AS BIGINT) AS reltuples FROM pg_catalog.pg_class c ' + normalized[prefix.len..]

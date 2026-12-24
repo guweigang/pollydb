@@ -36,7 +36,7 @@ fn create_plan(stmt Stmt, params map[string]Value, mut conn Connection) !Plan {
 	}
 }
 
-fn create_basic_plan(body SimpleTable, offset ?ValueSpecification, params map[string]Value, mut conn Connection, allow_virtual bool, correlation Correlation) !(Plan, map[string]Table) {
+fn create_basic_plan(body SimpleTable, offset ?ValueExpression, params map[string]Value, mut conn Connection, allow_virtual bool, correlation Correlation) !(Plan, map[string]Table) {
 	match body {
 		QuerySpecification {
 			return create_select_plan(body, offset, params, mut conn, allow_virtual)
@@ -60,7 +60,7 @@ fn create_basic_plan(body SimpleTable, offset ?ValueSpecification, params map[st
 	}
 }
 
-fn create_select_plan(body QuerySpecification, offset ?ValueSpecification, params map[string]Value, mut conn Connection, allow_virtual bool) !(Plan, map[string]Table) {
+fn create_select_plan(body QuerySpecification, offset ?ValueExpression, params map[string]Value, mut conn Connection, allow_virtual bool) !(Plan, map[string]Table) {
 	mut plan := Plan{}
 	mut tables := map[string]Table{}
 	if from_ref := body.table_expression.from_clause {
@@ -425,12 +425,28 @@ fn create_query_expression_plan(stmt QueryExpression, params map[string]Value, m
 		scoped := *conn
 		mut local := &Connection{ ...scoped, common_tables: scoped.common_tables.clone() }
 		mut defined := map[string]bool{}
+		mut write_ctes := []&MaterializedCteState{}
 		for definition in stmt.common {
 			name := definition.name.sub_entity_name
 			if name in defined {
 				return sqlstate_42601('duplicate common table expression: ${name}')
 			}
-			plan := create_query_expression_plan(*definition.query, params, mut local, Correlation{})!
+			mut plan := Plan{}
+			if write_stmt := definition.write_stmt {
+				cols := describe_cte_write_columns(write_stmt, params, mut local)!
+				mut state := &MaterializedCteState{
+					stmt:    write_stmt
+					params:  params
+					columns: cols
+					conn:    conn
+				}
+				write_ctes << state
+				plan.operations << MaterializedCteOperation{ state: state }
+			} else if cte_query := definition.query {
+				plan = create_query_expression_plan(*cte_query, params, mut local, Correlation{})!
+			} else {
+				return sqlstate_42601('empty common table expression: ${name}')
+			}
 			if definition.aliases.len > 0 && definition.aliases.len != plan.columns().len {
 				return sqlstate_42601('common table expression ${name} has the wrong number of columns')
 			}
@@ -440,7 +456,9 @@ fn create_query_expression_plan(stmt QueryExpression, params map[string]Value, m
 				alias: Correlation{ name: definition.name, columns: definition.aliases }
 			}
 		}
-		return plan_query_body(stmt, params, mut local, correlation)
+		mut body_plan := plan_query_body(stmt, params, mut local, correlation)!
+		body_plan.pre_exec_ctes << write_ctes
+		return body_plan
 	}
 	return plan_query_body(stmt, params, mut conn, correlation)
 }
@@ -476,7 +494,9 @@ fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Conne
 		}
 		return plan
 	}
-	plan.push_scan_limit(stmt)
+	if stmt.lock.mode == .none {
+		plan.push_scan_limit(stmt)
+	}
 	if stmt.order.len == 0 && stmt.body is QuerySpecification {
 		plan.push_scan_columns(stmt.body.exprs, [])!
 	}
@@ -486,7 +506,7 @@ fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Conne
 			projection := new_expr_operation(mut conn, params, stmt.body.exprs, tables)!
 			order := bind_select_order(stmt.order, projection, conn.pg_sort_order)!
 			plan.push_scan_columns(stmt.body.exprs, order)!
-			if !plan.try_ordered_scan(order)! {
+			if stmt.lock.mode != .none || !plan.try_ordered_scan(order)! {
 				plan.operations << new_order_operation(order, params, conn, plan.columns(), tables)
 			}
 		} else {
@@ -494,9 +514,31 @@ fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Conne
 		}
 	}
 
+	if stmt.lock.mode != .none && stmt.lock.wait == .skip_locked {
+		if source := plan.backend_source() {
+			plan.operations << RowLockOperation{
+				table:   source.table
+				clause:  stmt.lock
+				columns: plan.columns()
+				conn:    conn
+			}
+		}
+	}
+
 	if stmt.fetch != none || stmt.offset != none {
 		plan.operations << new_limit_operation(stmt.fetch, stmt.offset, params, mut conn,
 			plan.columns())
+	}
+
+	if stmt.lock.mode != .none && stmt.lock.wait != .skip_locked {
+		if source := plan.backend_source() {
+			plan.operations << RowLockOperation{
+				table:   source.table
+				clause:  stmt.lock
+				columns: plan.columns()
+				conn:    conn
+			}
+		}
 	}
 
 	if stmt.body is QuerySpecification {
@@ -510,14 +552,18 @@ fn plan_query_body(stmt QueryExpression, params map[string]Value, mut conn Conne
 // nested later.
 struct Plan {
 mut:
-	operations []PlanOperation
-	params     map[string]Value
+	operations    []PlanOperation
+	params        map[string]Value
 	// subplans represent the subqueries. These are indexed by name and may be
 	// referenced by expressions.
-	subplans map[string]Plan
+	subplans      map[string]Plan
+	pre_exec_ctes []&MaterializedCteState
 }
 
 fn (mut o Plan) execute(_ []Row) ![]Row {
+	for mut cte in o.pre_exec_ctes {
+		cte.ensure_executed()!
+	}
 	mut rows := []Row{}
 	mut consumed := 0
 	if source := o.backend_source() {

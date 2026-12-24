@@ -94,6 +94,7 @@ fn pg_relation_index(relation_oid i64, name string, method string, columns []str
 const pg_access_methods = {
 	'heap':            i64(2)
 	'btree':           i64(403)
+	'gin':             i64(2742)
 	'polly_fts':       i64(8100)
 	'polly_embedding': i64(8101)
 	'polly_selector':  i64(8102)

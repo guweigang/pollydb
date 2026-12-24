@@ -73,6 +73,8 @@ type YYSym = AggregateFunction
 	| QueryExpression
 	| QuerySpecification
 	| RoutineInvocation
+	| RowLockClause
+	| RowLockWait
 	| ReturningClause
 	| RowValueConstructor
 	| RowValueConstructorPredicand
@@ -95,6 +97,8 @@ type YYSym = AggregateFunction
 	| TablePrimary
 	| TableReference
 	| Term
+	| TransactionIsolationLevel
+	| TransactionModes
 	| TrimFunction
 	| Type
 	| UniqueConstraintDefinition
@@ -156,6 +160,13 @@ fn cleanup_yacc_error(s string) string {
 	msg = msg.replace('OPERATOR_RIGHT_PAREN', '")"')
 	msg = msg.replace('OPERATOR_DOUBLE_PIPE', '"||"')
 	msg = msg.replace('OPERATOR_DOUBLE_COLON', '"::"')
+	msg = msg.replace('OPERATOR_DOUBLE_ARROW', '"->>"')
+	msg = msg.replace('OPERATOR_ARROW', '"->"')
+	msg = msg.replace('OPERATOR_HASH_ARROW', '"#>"')
+	msg = msg.replace('OPERATOR_HASH_MINUS', '"#-"')
+	msg = msg.replace('OPERATOR_QUESTION', '"?"')
+	msg = msg.replace('OPERATOR_LEFT_BRACKET', '"["')
+	msg = msg.replace('OPERATOR_RIGHT_BRACKET', '"]"')
 	msg = msg.replace('OPERATOR_NOT_REGEX', '"!~"')
 	msg = msg.replace('OPERATOR_REGEX', '"~"')
 	msg = msg.replace('OPERATOR_PLUS', '"+"')
@@ -196,11 +207,17 @@ const sql_multi_operators = {
 	'||': token_operator_double_pipe
 	'!~': token_operator_not_regex
 	'::': token_operator_double_colon
+	'->': token_operator_arrow
+	'#>': token_operator_hash_arrow
+	'#-': token_operator_hash_minus
 }
 
 const sql_single_operators = {
 	`(`: token_operator_left_paren
 	`)`: token_operator_right_paren
+	`[`: token_operator_left_bracket
+	`]`: token_operator_right_bracket
+	`?`: token_operator_question
 	`*`: token_operator_asterisk
 	`+`: token_operator_plus
 	`,`: token_operator_comma
@@ -322,6 +339,17 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 			continue
 		}
 
+		// 3-char operators (must precede 2-char operators like ->)
+		if i + 2 < cs.len && cs[i] == `-` && cs[i + 1] == `>` && cs[i + 2] == `>` {
+			tokens << Token{token_operator_double_arrow, YYSymType{
+				v: '->>'
+			}, i + 3}
+			i += 3
+			unsafe {
+				goto next
+			}
+		}
+
 		// Operators
 		for op, tk in sql_multi_operators {
 			if i < cs.len - 1 && cs[i] == op[0] && cs[i + 1] == op[1] {
@@ -362,19 +390,25 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 
 		upper_word := word.to_upper()
 		mut found := false
-		for tok_pos, tok_name in yy_toknames {
-			if tok_name == upper_word {
-				tok_number := tok_pos + 57343
-				token := if pg_identifiers && tok_number == token_returning {
-					token_pg_returning
-				} else {
-					tok_number
+		is_exponent_e := upper_word == 'E' && ((tokens.len >= 1
+			&& tokens[tokens.len - 1].token == token_literal_number) || (tokens.len >= 2
+			&& tokens[tokens.len - 1].token == token_operator_period
+			&& tokens[tokens.len - 2].token == token_literal_number))
+		if upper_word != 'E' || is_exponent_e {
+			for tok_pos, tok_name in yy_toknames {
+				if tok_name == upper_word {
+					tok_number := tok_pos + 57343
+					token := if pg_identifiers && tok_number == token_returning {
+						token_pg_returning
+					} else {
+						tok_number
+					}
+					tokens << Token{token, YYSymType{
+						v: upper_word
+					}, i}
+					found = true
+					break
 				}
-				tokens << Token{token, YYSymType{
-					v: upper_word
-				}, i}
-				found = true
-				break
 			}
 		}
 
@@ -519,6 +553,30 @@ fn tail_substitution(tokens []Token) (int, int) {
 	if len > 3 && tokens[len - 3].token == token_is && tokens[len - 2].token == token_not
 		&& tokens[len - 1].token == token_unknown {
 		return 3, token_is_not_unknown
+	}
+
+	if len >= 2 && tokens[len - 1].token == token_update && tokens[len - 2].token == token_for {
+		return 2, token_for_update
+	}
+	if len >= 4 && tokens[len - 1].token == token_update && tokens[len - 2].token == token_key
+		&& tokens[len - 3].token == token_no && tokens[len - 4].token == token_for {
+		return 4, token_for_no_key_update
+	}
+	if len >= 2 && database_keyword(tokens[len - 1], 'SHARE') {
+		if tokens[len - 2].token == token_for {
+			return 2, token_for_share
+		}
+		if len >= 3 && tokens[len - 2].token == token_key && tokens[len - 3].token == token_for {
+			return 3, token_for_key_share
+		}
+	}
+	if len >= 2 && database_keyword(tokens[len - 1], 'NOWAIT')
+		&& tokens[len - 2].token in [token_for_update, token_for_no_key_update, token_for_share, token_for_key_share] {
+		return 1, token_nowait_clause
+	}
+	if len >= 3 && database_keyword(tokens[len - 1], 'LOCKED') && tokens[len - 2].token == token_skip
+		&& tokens[len - 3].token in [token_for_update, token_for_no_key_update, token_for_share, token_for_key_share] {
+		return 2, token_skip_locked_clause
 	}
 
 	return 0, 0

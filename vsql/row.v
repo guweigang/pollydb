@@ -157,6 +157,8 @@ fn new_empty_value(typ Type) Value {
 			new_character_value('')
 		}
 		.is_blob { new_blob_value([]u8{}) }
+		.is_jsonb { Value{ typ: pg_jsonb_type, v: InternalValue{ string_value: '{}' } } }
+		.is_text_array { Value{ typ: pg_text_array_type, v: InternalValue{ string_value: '{}' } } }
 		.is_varchar {
 			new_varchar_value('')
 		}
@@ -195,7 +197,7 @@ fn (r Row) bytes(t Table) []u8 {
 		// separate NULL indicator because it's built into the value itself.
 		if !col.not_null {
 			match col.typ.typ {
-				.is_blob, .is_varchar, .is_character, .is_date, .is_time_with_time_zone,
+				.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character, .is_date, .is_time_with_time_zone,
 				.is_time_without_time_zone, .is_timestamp_with_time_zone,
 				.is_timestamp_without_time_zone, .is_bigint, .is_double_precision, .is_integer,
 				.is_real, .is_smallint, .is_numeric, .is_decimal {
@@ -228,7 +230,7 @@ fn (r Row) bytes(t Table) []u8 {
 				.is_smallint {
 					buf.write_i16(i16(v.int_value()))
 				}
-				.is_blob, .is_varchar, .is_character {
+				.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character {
 					buf.write_string4(v.string_value())
 				}
 				.is_date, .is_time_with_time_zone, .is_time_without_time_zone,
@@ -265,7 +267,7 @@ fn new_row_from_bytes(t Table, data []u8, tid int) Row {
 		// itself.
 		if !col.not_null {
 			match col.typ.typ {
-				.is_blob, .is_varchar, .is_character, .is_date, .is_time_with_time_zone,
+				.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character, .is_date, .is_time_with_time_zone,
 				.is_time_without_time_zone, .is_timestamp_with_time_zone,
 				.is_timestamp_without_time_zone, .is_bigint, .is_double_precision, .is_integer,
 				.is_real, .is_smallint, .is_numeric, .is_decimal {
@@ -306,7 +308,7 @@ fn new_row_from_bytes(t Table, data []u8, tid int) Row {
 				.is_smallint {
 					v.v.int_value = buf.read_i16()
 				}
-				.is_blob, .is_varchar, .is_character {
+				.is_blob, .is_jsonb, .is_text_array, .is_varchar, .is_character {
 					v.v.string_value = buf.read_string4()
 				}
 				.is_date {

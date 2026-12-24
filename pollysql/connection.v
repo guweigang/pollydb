@@ -28,6 +28,8 @@ mut:
 	blob_pins      storage.BlobPins
 	active         bool
 	read_only      bool
+	isolation      vsql.TransactionIsolationLevel
+	lock_owner_id  u64
 	read_head      string
 	branch_change  ?vsql.BranchChange
 	sequence_used  bool
@@ -203,7 +205,12 @@ fn (mut backend PollyBackend) open_session() ! {
 	}
 }
 
+fn (mut backend PollyBackend) set_isolation_level(level vsql.TransactionIsolationLevel) {
+	backend.isolation = level
+}
+
 fn (mut backend PollyBackend) rollback() {
+	backend.release_row_locks(false)
 	backend.blob_pins.release()
 	if backend.active {
 		if backend.local == none {
@@ -211,6 +218,7 @@ fn (mut backend PollyBackend) rollback() {
 		}
 		backend.active = false
 		backend.read_only = false
+		backend.isolation = .read_committed
 		backend.read_head = ''
 		backend.branch_change = none
 		backend.sequence_used = false
@@ -239,21 +247,25 @@ fn (mut backend PollyBackend) commit() ! {
 		if change.action == .rename && backend.branch == change.source {
 			backend.branch = change.target
 		}
+		backend.release_row_locks(true)
 		backend.rollback()
 		return
 	}
 	if !backend.tx.has_changes() {
+		backend.release_row_locks(false)
 		backend.rollback()
 		return
 	}
 	if mut database := backend.local {
 		database.commit(backend.tx)!
+		backend.release_row_locks(true)
 		backend.rollback()
 		return
 	}
 	checks := backend.tx.sql_sequence_counter_checks().clone()
 	backend.commit_repository()!
 	backend.publish_s3_checkout(checks)!
+	backend.release_row_locks(true)
 	backend.rollback()
 }
 
@@ -490,6 +502,22 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 	}
 	spec := backend.spec(table)!
 	name := spec.name()
+	mut mutate_keys := [][]u8{}
+	for change in changes {
+		if change.kind in [.update, .delete] && change.row.key.len > 0 {
+			mutate_keys << change.row.key
+		}
+	}
+	if mutate_keys.len > 0 {
+		lock_outcome := backend.acquire_row_locks(name, mutate_keys, vsql.RowLockClause{
+			mode: .update
+			wait: .wait
+		})!
+		if lock_outcome == .snapshot_stale {
+			return error_with_code('could not serialize access due to concurrent update',
+				vsql.sqlstate_to_int('40001'))
+		}
+	}
 	mut write_set := storage.TypedWriteSet.new()
 	mut keys := SqlWriteKeys{}
 	mut addresses_unchanged := true
@@ -501,9 +529,10 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 	mut returned := []vsql.BackendRow{}
 	for change in changes {
 		old_key := change.row.key
+		row_xmax := if change.kind in [.update, .keep] { i64(1) } else { i64(0) }
 		if change.kind in [.delete, .keep] {
 			if return_rows {
-				returned << change.row
+				returned << vsql.BackendRow{ ...change.row, system_xmax: row_xmax }
 			}
 			if change.kind == .delete {
 				write_set.delete(name, old_key)
@@ -520,7 +549,7 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 		if change.kind == .update && !changed.any(it in spec.table.primary_key) {
 			write_set.put_with_changed_columns(name, old_key, row, changed)
 			if return_rows {
-				returned << vsql.BackendRow{ key: old_key }
+				returned << vsql.BackendRow{ key: old_key, system_xmax: row_xmax }
 			}
 			continue
 		}
@@ -529,7 +558,7 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 			key := rand.bytes(16)!
 			write_set.put(name, key, row)
 			if return_rows {
-				returned << vsql.BackendRow{ key: key }
+				returned << vsql.BackendRow{ key: key, system_xmax: row_xmax }
 			}
 			continue
 		}
@@ -543,7 +572,7 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 			}
 			keys.reserved_keys[logical.bytestr()] = true
 			write_set.put(name, logical, row)
-			if return_rows { returned << vsql.BackendRow{ key: logical } }
+			if return_rows { returned << vsql.BackendRow{ key: logical, system_xmax: row_xmax } }
 			continue
 		}
 		if change.kind == .update {
@@ -566,7 +595,7 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 			write_set.put(name, key, row)
 		}
 		if return_rows {
-			returned << vsql.BackendRow{ key: key }
+			returned << vsql.BackendRow{ key: key, system_xmax: row_xmax }
 		}
 	}
 	if write_set.len() > 0 {
@@ -579,7 +608,9 @@ fn (mut backend PollyBackend) apply(table vsql.Table, changes []vsql.RowChange, 
 	}
 	for mut item in returned {
 		if item.values.len == 0 {
-			item = backend.backend_row(table, spec, backend.tx.get_row(name, item.key)!)!
+			xmax := item.system_xmax
+			loaded := backend.backend_row(table, spec, backend.tx.get_row(name, item.key)!)!
+			item = vsql.BackendRow{ ...loaded, system_xmax: xmax }
 		}
 	}
 	return returned
@@ -710,6 +741,7 @@ fn primary_key(table storage.TableDef, row storage.TypedRowData) ![]u8 {
 	return parts.join('/').bytes()
 }
 
+
 fn (mut backend PollyBackend) create_table(table vsql.Table) ! {
 	names := backend.tx.table_names()
 	mut native_name := table.name.entity_name
@@ -745,11 +777,12 @@ fn native_column_definition(col vsql.Column, primary bool) !storage.ColumnDef {
 	fixed_kind := fixed_storage_kind(col.typ.typ)
 	typ := match col.typ.typ {
 		.is_blob { storage.ColumnType.blob_ }
+		.is_jsonb { storage.ColumnType.json_ }
 		.is_boolean { storage.ColumnType.bool_ }
 		.is_bigint, .is_integer, .is_smallint { storage.ColumnType.i64_ }
 		.is_real { storage.ColumnType.f32_ }
 		.is_double_precision { storage.ColumnType.f64_ }
-		.is_character, .is_varchar, .is_date, .is_time_without_time_zone,
+		.is_character, .is_varchar, .is_text_array, .is_date, .is_time_without_time_zone,
 		.is_time_with_time_zone,
 		.is_timestamp_without_time_zone, .is_timestamp_with_time_zone, .is_decimal,
 		.is_numeric {
@@ -765,7 +798,7 @@ fn native_column_definition(col vsql.Column, primary bool) !storage.ColumnDef {
 	}
 	is_character := col.typ.typ in [.is_character, .is_varchar]
 	characters := if is_character { col.typ.size } else { 0 }
-	if is_character && characters <= 0 {
+	if col.typ.typ == .is_character && characters <= 0 {
 		return error('a character column requires a positive length: ${name}')
 	}
 	base := storage.ColumnDef.new(name, typ, !col.not_null && !primary)!

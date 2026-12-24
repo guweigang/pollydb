@@ -196,7 +196,9 @@ fn collect_view_query_references(query QueryExpression, conn &Connection, mut re
 fn collect_view_query_scope(query QueryExpression, conn &Connection, visible map[string]bool, mut references []Identifier) ! {
 	mut common := visible.clone()
 	for table in query.common {
-		collect_view_query_scope(*table.query, conn, common, mut references)!
+		if cte_query := table.query {
+			collect_view_query_scope(*cte_query, conn, common, mut references)!
+		}
 		common[table.name.sub_entity_name] = true
 	}
 	if query.body is QuerySpecification {
