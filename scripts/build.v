@@ -89,6 +89,9 @@ fn build_binary(target string, source string, output_dir string, flags []string)
 	if target in product_sources || os.user_os() == 'windows' {
 		args = native_compiler_flags(flags)
 	}
+	if target == 'pollyd' && '-prod' !in args && '-g' !in args && '-cg' !in args && '-debug' !in args {
+		args << '-prod'
+	}
 	args << ['-o', output, source]
 	run_v(args)!
 }

@@ -204,7 +204,8 @@ fn (mut o TableOperation) execute(_ []Row) ![]Row {
 	mut rows := []Row{}
 
 	if o.table_is_subplan {
-		for row in o.subplans[o.table_name.id()].execute([]Row{})! {
+		mut subplan := o.subplans[o.table_name.id()] or { return error('missing subplan: ${o.table_name}') }
+		for row in subplan.execute([]Row{})! {
 			mut data := map[string]Value{}
 			if o.view_source_columns.len > 0 {
 				for i, label in o.view_source_columns {

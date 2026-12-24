@@ -35,8 +35,10 @@ fn (o &JoinOperation) columns() Columns {
 }
 
 fn (mut o JoinOperation) execute(_ []Row) ![]Row {
-	left_rows := o.plan.subplans['\$1'].execute([]Row{})!
-	right_rows := o.plan.subplans['\$2'].execute([]Row{})!
+	mut left_plan := o.plan.subplans['\$1'] or { return error('missing join left subplan') }
+	mut right_plan := o.plan.subplans['\$2'] or { return error('missing join right subplan') }
+	left_rows := left_plan.execute([]Row{})!
+	right_rows := right_plan.execute([]Row{})!
 	mut compiler := Compiler{ conn: o.conn, params: o.params, tables: o.tables }
 	predicate := if expression := o.specification {
 		?CompileResult(expression.compile(mut compiler)!)
