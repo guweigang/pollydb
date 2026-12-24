@@ -18,7 +18,7 @@ fn parse_pg_database_options(statement CreateDatabaseStatement, tokens []Token) 
 		}
 		seen[option] = true
 		raw := if tokens[i].token == token_literal_string {
-			(tokens[i].sym.v as Value).string_value()
+			(tokens[i].sym.v as &Value).string_value()
 		} else {
 			pg_copy_identifier(tokens[i])!.trim('"')
 		}
@@ -62,7 +62,7 @@ fn parse_pg_instance_security(tokens []Token) !SecurityStatement {
 			&& security_keyword(tokens[4], 'DATABASE') && tokens[6].token == token_set
 			&& security_keyword(tokens[8], 'TO') && tokens[9].token == token_literal_string {
 			if security_identifier(tokens[7])! == 'pollydb.access' {
-				role := (tokens[9].sym.v as Value).string_value()
+				role := (tokens[9].sym.v as &Value).string_value()
 				if role !in ['reader', 'writer', 'admin'] {
 					return sqlstate_42601('unknown PollyHub database role')
 				}
@@ -89,7 +89,7 @@ fn parse_pg_instance_security(tokens []Token) !SecurityStatement {
 			command: SecurityCommand{
 				action:   .restore_owner
 				database: security_identifier(tokens[2])!
-				name:     (tokens[6].sym.v as Value).string_value()
+				name:     (tokens[6].sym.v as &Value).string_value()
 			}
 		}
 	}

@@ -60,7 +60,7 @@ fn parse_create_database(tokens []Token) !CreateDatabaseStatement {
 	}
 	engine := match tokens[i].token {
 		token_literal_identifier { (tokens[i].sym.v as IdentifierChain).identifier }
-		token_literal_string { (tokens[i].sym.v as Value).string_value() }
+		token_literal_string { (tokens[i].sym.v as &Value).string_value() }
 		else { return sqlstate_42601('expected an engine name') }
 	}
 	return CreateDatabaseStatement{ name: name, engine: engine.to_lower() }

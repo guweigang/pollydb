@@ -80,7 +80,7 @@ fn branch_name(token Token) !string {
 
 fn parse_branch_commit(tokens []Token, offset int) !(BranchCommit, int) {
 	if offset < tokens.len && tokens[offset].token == token_literal_string {
-		value := (tokens[offset].sym.v as Value).string_value()
+		value := (tokens[offset].sym.v as &Value).string_value()
 		return BranchCommit{ literal: value }, offset + 1
 	}
 	if offset + 1 < tokens.len && tokens[offset].token == token_operator_colon

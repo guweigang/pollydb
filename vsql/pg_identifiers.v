@@ -72,8 +72,8 @@ fn pg_identifier_tokens(input []Token) ![]Token {
 			raw := token.sym.v.identifier
 			tokens[i] = Token{
 				...token
-				sym: YYSymType{
-					...token.sym
+				has_sym: true
+				sym: TokenSym{
 					v: IdentifierChain{ identifier: pg_identifier_spelling(raw)! }
 				}
 			}
