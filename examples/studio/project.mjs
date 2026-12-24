@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import {mkdtempSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {runInNewContext} from "node:vm";
+import {readmeJS} from "../../pollydb-studio/sql-vendor.mjs";
+import {forkFor} from "../../pollydb-studio/access.mjs";
+import {recordFork,permissions,branchList,publicRefs,saveReadme} from "../../pollydb-studio/project.mjs";
+const renderer=runInNewContext(readmeJS+";PollyMarkdown");
+const html=renderer.render("# Hello\n\n<script>alert(1)</script>\n\n[bad](javascript:alert(1)) ![x](https://invalid.test/x) ![logo](docs/logo.png)");
+assert.match(html,/<h1>Hello/);
+assert.match(html,/data-media="docs\/logo.png"/);
+assert.doesNotMatch(html,/<script|href="javascript:|src="https:/);
+const reader={identity:"123",role:"reader"},admin={role:"admin",identity:"7"};
+const own=forkFor("123"),other=forkFor("48");
+assert.equal(permissions(null,other).read,false);
+assert.equal(permissions(reader,"main").write,false);
+assert.equal(permissions(reader,own).write,true);
+assert.equal(permissions(reader,other).read,false);
+assert.equal(permissions(admin,other).write,false);
+assert.equal(permissions(admin,"main").write,true);
+assert.equal(await saveReadme({json:(_,s)=>s,bodyText:()=>"",jsonBody:()=>({text:"x",etag:"",branch:"main"})},reader),403);
+const dir=mkdtempSync(join(tmpdir(),"hub-test-"));
+try{
+  process.env.STUDIO_STATE_DIR=dir;
+  const db={oid:"1234"};
+  const a="a".repeat(64),b="b".repeat(64),c="c".repeat(64);
+  const branches=[["main",b],[own,c],[other,b]].map(([BRANCH_NAME,HEAD_COMMIT])=>({BRANCH_NAME,HEAD_COMMIT}));
+  assert.deepEqual(publicRefs(branches,reader).map(x=>x.BRANCH_NAME),["main",own]);
+  const query=async sql=>({rows:sql.includes("pg_roles")?[{oid:"123",rolname:"alice"}]:
+    [a,b,c].filter(id=>sql.includes(id)).map(id=>({commit_cid:id,parent_cids:JSON.stringify(id===a?[]:[a]),commit_timestamp:1}))});
+  recordFork(db,own,"alice",a);
+  const list=await branchList(query,db,branches,null,true);
+  assert.equal(list.length,2);
+  assert.ok(list.every(x=>!("head" in x)&&!("branch" in x)));
+  const first=list.find(x=>x.user==="alice");
+  assert.ok(first.created>0);
+  assert.deepEqual([first.ahead,first.behind],[1,1]);
+  const member=await branchList(query,db,branches,reader,true);
+  assert.equal(member.filter(x=>x.branch).length,1);
+  assert.equal(member.find(x=>x.branch).branch,own);
+  console.log("Project visibility, fork history, Markdown safety and README write boundaries OK");
+}finally{rmSync(dir,{recursive:true,force:true})}

@@ -1,0 +1,62 @@
+import {pollyHub} from "../../pollydb-studio/pollyhub.mjs";
+import assert from "node:assert/strict";
+import {mkdtempSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {saveNamespace,editMember,roles,group} from "../../pollydb-studio/namespaces.mjs";
+import {assignNewProject,profileFor,transferProject} from "../../pollydb-studio/publication.mjs";
+import {saveRecord} from "../../pollydb-studio/access.mjs";
+
+const root=mkdtempSync(join(tmpdir(),"hub-org-"));
+process.env.STUDIO_PUBLICATION_DIR=join(root,"publications");
+process.env.STUDIO_STATE_DIR=join(root,"state");
+const rows=["Alice","Bob","Charlie","Disabled"].map((rolname,i)=>({rolname,oid:String(i+1),rolcanlogin:i<3}));
+const pool={query:async sql=>({ok:true,rows:sql.includes("pg_roles")?rows:[{datname:"mine",oid:"501"}]})};
+const name="team",owner={identity:"1"},admin={identity:"2"},member={identity:"3"},sys={...owner,systemAdmin:true};
+const change=(actor,op,user,role,version=group(name).version)=>editMember(pool,actor,{op,name,user,role,version});
+try{
+  assert.ok((await saveNamespace(pool,sys,{name},true)).ok);
+  assert.equal((await change(owner,"remove","Alice")).status,409);
+  assert.equal((await change(owner,"change","Alice","admin")).status,409);
+  assert.equal((await change(owner,"add","Disabled","owner")).status,422);
+  assert.ok((await change(owner,"add","Bob","admin")).ok);
+  assert.equal((await change(admin,"add","Charlie","admin")).status,403);
+  assert.ok((await change(admin,"add","Charlie","member")).ok);
+  assert.equal((await change(member,"change","Charlie","owner")).status,403);
+  assert.equal((await change(admin,"remove","Alice")).status,403);
+  assert.equal((await change(owner,"remove","Bob",null,1)).status,409);
+  assert.ok((await saveNamespace(pool,admin,{name,bio:"hello",version:group(name).version})).ok);
+  assert.equal(group(name).members.length,3);
+  assert.ok((await change(admin,"remove","Charlie")).ok);
+  await assignNewProject(pool,"mine","Alice");
+  const users=await roles(pool),db={name:"mine",oid:"501"};
+  const before=profileFor("mine","501");
+  saveRecord(process.env.STUDIO_PUBLICATION_DIR,before.key,{...before,visibility:"public",tables:["orders"],history:true});
+  const move=(actor,name,to,version,confirm=name+"/mine")=>transferProject(db,actor,users,{name,to,oid:"501",confirm,version});
+  assert.equal((await move(owner,"Alice","team",1,"mine")).status,422);
+  assert.equal((await move(owner,"Alice","Bob",1)).status,403);
+  assert.equal((await move(owner,"Alice","team",0)).status,409);
+  assert.equal((await move(owner,"Alice","team",1)).path,"/team/mine");
+  assert.equal((await move(admin,"team","Bob",2)).status,403);
+  assert.ok((await change(owner,"change","Bob","owner")).ok);
+  assert.ok((await move(admin,"team","Bob",2)).ok);
+  assert.ok((await move(sys,"Bob","Alice",3)).ok);
+  const after=profileFor("mine","501");
+  assert.equal(after.owner,"Alice");
+  assert.equal(after.visibility,"public");
+  assert.deepEqual(after.tables,["orders"]);
+  assert.equal(after.history,true);
+  assert.equal(after.transfers.length,3);
+  assert.equal(profileFor("mine","502").version,0);
+  let location;
+  const ctx={runtime:{db:pool},method:"GET",path:"/team/mine/pulls/1",query:{ref:"a/b"},
+    header:(k,v)=>{if(k==="location")location=v},text:(_,status)=>status,json:(_,status)=>status,
+    html:(page,status)=>{assert.match(page,/无法访问此页面/);return status}};
+  assert.equal(await pollyHub(ctx),302);
+  assert.equal(location,"/Alice/mine/pulls/1?ref=a%2Fb");
+  saveRecord(process.env.STUDIO_PUBLICATION_DIR,before.key,{...after,visibility:"private"});
+  location=null;
+  assert.equal(await pollyHub(ctx),404);
+  assert.equal(location,null);
+  console.log("Membership, role boundaries, owner protection, transfer and return OK");
+}finally{rmSync(root,{recursive:true,force:true})}

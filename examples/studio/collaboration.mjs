@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import {forkFor} from "../../pollydb-studio/access.mjs";
+import {createBranch,inBranch,metadata} from "../../pollydb-studio/repository.mjs";
+import {starState,setStar,syncUpstream} from "../../pollydb-studio/collaboration.mjs";
+
+export async function testCollaboration(db){
+  const id="37",fork=forkFor(id);
+  assert.equal(setStar(1,id,true).stars,1);
+  assert.equal(setStar(1,id,true).stars,1);
+  assert.equal(starState(2,id).starred,false);
+  assert.equal(starState(1,"38").starred,false);
+  assert.equal(setStar(1,"38",true).stars,2);
+  assert.equal(setStar(1,id,false).stars,1);
+  assert.equal(setStar(1,id,false).stars,1);
+  await inBranch(db,"main",q=>createBranch(q,fork,"main"));
+  const preview=()=>syncUpstream(db,id);
+  const exec=(branch,sql)=>inBranch(db,branch,q=>q(sql));
+  const prices=async branch=>metadata((await exec(branch,"SELECT price FROM item ORDER BY id")).rows).map(x=>Number(x.PRICE));
+  assert.ok((await preview()).current);
+  await exec(fork,"INSERT INTO item VALUES (2,200)");
+  await exec("main","UPDATE item SET price=101 WHERE id=1");
+  const initial=await preview();
+  assert.ok(!initial.current&&!initial.conflicts.length);
+  await exec("main","UPDATE item SET price=102 WHERE id=1");
+  await assert.rejects(syncUpstream(db,id,initial),/Sync changed/);
+  const next=await preview();
+  await syncUpstream(db,id,{...next,source:fork,target:"main"});
+  assert.deepEqual(await prices(fork),[102,200]);
+  assert.deepEqual(await prices("main"),[102]);
+  assert.equal((await preview()).main,next.main);
+  assert.equal((await preview()).current,true);
+  await exec(fork,"UPDATE item SET price=201 WHERE id=1");
+  await exec("main","UPDATE item SET price=103 WHERE id=1");
+  const plan=await preview();
+  assert.equal(plan.conflicts.length,1);
+  await assert.rejects(syncUpstream(db,id,{...plan,resolution:"SOURCE"}),/Unresolved/);
+  assert.equal((await preview()).head,plan.head);
+  await syncUpstream(db,id,{...plan,choices:{[plan.conflicts[0].key]:"TARGET"}});
+  assert.deepEqual(await prices(fork),[201,200]);
+  assert.deepEqual(await prices("main"),[103]);
+  assert.ok((await preview()).current);
+  console.log("Stars, isolated upstream merge, stale preview and explicit conflict resolution OK");
+}

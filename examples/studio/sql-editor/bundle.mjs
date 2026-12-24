@@ -4,8 +4,8 @@ import {resolve} from "node:path";
 import {bundleBrowser, studioFile, writeVendor} from "../esbuild-cli.mjs";
 const read=file=>readFileSync(studioFile(file),"utf8");
 let output="";
-for(const [entry,name] of [["editor","sqlJS"],["document","documentJS"]]){
-const result=bundleBrowser("examples/studio/sql-editor/"+entry+".mjs", {nodePaths:[resolve("build/sqlvendor/node_modules")],globalName:"StudioEditors"});
+for(const [entry,name] of [["editor","sqlJS"],["document","documentJS"],["readme","readmeJS"]]){
+const result=bundleBrowser("examples/studio/sql-editor/"+entry+".mjs", {nodePaths:[resolve("build/sqlvendor/node_modules")],globalName:entry==="readme"?"PollyMarkdown":"StudioEditors"});
 const libs=new Map();
 for(const file of Object.keys(result.inputs)){
   const match=file.match(/^(.*node_modules\/((?:@[^/]+\/)?[^/]+)\/)/);
@@ -15,9 +15,9 @@ let licenses="";
 for(const name of [...libs.keys()].sort()){
   const dir=libs.get(name);
   const version=JSON.parse(read(dir+"package.json")).version;
-  const license=["LICENSE","LICENSE.txt","LICENSE.md"].find(f=>existsSync(studioFile(dir+f)));
+  const license=["LICENSE","LICENSE.txt","LICENSE.md","LICENSE-MIT.txt"].find(f=>existsSync(studioFile(dir+f)));
   if(!license)throw Error("Missing license for "+name);
-  licenses+=name+" "+version+"\n"+read(dir+license)+"\n";
+  licenses+=name+" "+version+"\n"+read(dir+license).replaceAll("\r\n","\n")+"\n";
 }
 const script=result.script;
 if(/<\/script/i.test(script))throw Error("Unsafe inline script");

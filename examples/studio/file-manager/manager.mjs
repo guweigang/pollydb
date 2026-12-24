@@ -12,7 +12,7 @@ const words=()=>document.documentElement.lang==="en"?{...english,...en}:{...base
   multiple:"多项","Looks like nothing is here":"当前目录为空"
 }};
 let mode="table";
-export function mount(host,{folder,folders,files,navigate,open,select,download,refresh}){
+export function mount(host,{folder,folders,files,navigate,open,select,download,refresh,position={},ready=()=>{}}){
   const root=createRoot(host),data=[],byId=new Map();
   const path="/"+folder.replace(/\/$/,"");
   const dirs=new Map();
@@ -31,7 +31,10 @@ export function mount(host,{folder,folders,files,navigate,open,select,download,r
     byId.set(id,file);
     data.push({id,type:"file",size:file.size,date:new Date(file.modified)});
   }
-  function init(api){
+  const listing=()=>host.querySelector(".wx-grid .wx-scroll, .wx-cards");
+  let api,frame,restored=false,disposed=false;
+  function init(component){
+    api=component;
     // All mutations go through PollyDB's versioned file API.
     for(const event of ["create-file","delete-files","move-files","copy-files","rename-file"])
       api.intercept(event,()=>false);
@@ -41,7 +44,25 @@ export function mount(host,{folder,folders,files,navigate,open,select,download,r
       if(id!==path&&(id==="/"||dirs.has(id)))navigate(dirs.get(id)||"");
       return false;
     });
-    api.intercept("open-file",({id})=>{if(byId.has(id))open(byId.get(id));return false});
+    let clearPending=false,clearing=false;
+    api.intercept("filter-files",({text})=>{
+      if(text){clearPending=false;return true}
+      if(clearing||!api.getState().search)return true;
+      // SVAR clears its search immediately before opening a result. Leave
+      // that listing in place when the app opens a preview above it.
+      clearPending=true;
+      queueMicrotask(()=>{
+        if(!clearPending||disposed)return;
+        clearPending=false;clearing=true;
+        try{api.exec("filter-files",{text:""})}finally{clearing=false}
+      });
+      return false;
+    });
+    api.intercept("open-file",({id})=>{
+      clearPending=false;
+      if(byId.has(id))open(byId.get(id));
+      return false;
+    });
     api.intercept("download-file",({id})=>{if(byId.has(id))download(byId.get(id));return false});
     api.on("set-mode",ev=>{if(["table","cards"].includes(ev.mode))mode=ev.mode});
     const selection=()=>{
@@ -50,6 +71,14 @@ export function mount(host,{folder,folders,files,navigate,open,select,download,r
     };
     api.on("select-file",selection);api.on("filter-files",()=>select(null));
     api.on("set-active-panel",selection);
+    if(position.search)api.exec("filter-files",{text:position.search});
+    frame=requestAnimationFrame(()=>{
+      frame=requestAnimationFrame(()=>{
+        const area=listing();
+        if(area){area.scrollTop=position.top||0;area.scrollLeft=position.left||0}
+        restored=true;ready();
+      });
+    });
   }
   const manager=h(Filemanager,{
     data,mode,readonly:true,icons:"simple",init,panels:[{path,selected:[]},{path,selected:[]}],
@@ -58,5 +87,17 @@ export function mount(host,{folder,folders,files,navigate,open,select,download,r
   const render=()=>root.render(h(Willow,{fonts:false},h(Locale,{words:words()},manager)));
   render();
   window.addEventListener("studio-language-change",render);
-  return ()=>{window.removeEventListener("studio-language-change",render);root.unmount()};
+  return {
+    position(){
+      const area=restored?listing():null;
+      return {search:api?.getState().search??position.search??"",
+        top:area?.scrollTop??position.top??0,left:area?.scrollLeft??position.left??0};
+    },
+    destroy(){
+      disposed=true;
+      cancelAnimationFrame(frame);
+      window.removeEventListener("studio-language-change",render);
+      root.unmount();
+    }
+  };
 }

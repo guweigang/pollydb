@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import {overviewStats} from "../../pollydb-studio/project.mjs";
+import {communityPage} from "../../pollydb-studio/community.mjs";
+import {hubPages} from "../../pollydb-studio/hub-pages.mjs";
+
+const project={owner:"owner",database:"db",visibility:"public",description:"<b>Docs</b>",readme:"PRIVATE"};
+const html=communityPage(hubPages,"PollyHub","/",false,project);
+const initial=html.split('<main id="main">')[1].split('</main>')[0];
+assert.ok(initial.includes("<h1>db</h1>")&&initial.includes("&lt;b&gt;Docs&lt;/b&gt;"));
+assert.ok(!initial.includes("PRIVATE"));
+const cache=new Map();
+const tables=["a","b","c"].map(name=>({name,schema:"public",sqlName:'"public"."'+name+'"'}));
+const log=["a","b"].map((id,i)=>({COMMIT_CID:id.repeat(64),PARENT_CID:"c".repeat(64),MESSAGE:id,COMMITTED_AT:10-i}));
+let calls=0;
+const query=async sql=>{
+  calls++;
+  return {rows:sql.includes("count(*)")?[{pos:"2",n:"7"},{pos:"1",n:"0"},{pos:"0",n:"3"}]:[{pos:"5"},{pos:"4"},{pos:"1"}]};
+};
+const read=(head="a",member=false)=>overviewStats(query,tables,log,{oid:"1",name:"db"},"main",head,member,cache);
+const first=await read();
+assert.deepEqual(first.map(t=>t.count),["3","0","7"]);
+assert.deepEqual(first.map(t=>t.last?.[1]),["b",undefined,"a"]);
+assert.equal(calls,2);
+assert.deepEqual(await read(),first);
+assert.equal(calls,2);
+await read("b");assert.equal(calls,4);
+await read("b",true);assert.equal(calls,6);
+tables[0].columns=[{name:"new_field"}];
+await read("b",true);assert.equal(calls,8);
+console.log("Project initial HTML, batch stats, audience, version and schema invalidation OK");
