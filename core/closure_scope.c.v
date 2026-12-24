@@ -7,8 +7,8 @@ $if windows {
 	#include <windows.h>
 	fn C.GetCurrentThreadId() u32
 } $else {
-	#include <pthread.h>
-	fn C.pthread_self() voidptr
+	#include "@VMODROOT/core/closure_thread.h"
+	fn C.polly_closure_thread_id() u64
 }
 
 @[c: 'closure__closure_try_destroy']
@@ -27,7 +27,7 @@ fn current_closure_thread_id() u64 {
 	$if windows {
 		return u64(C.GetCurrentThreadId())
 	} $else {
-		return u64(C.pthread_self())
+		return C.polly_closure_thread_id()
 	}
 }
 
