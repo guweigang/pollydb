@@ -27,7 +27,7 @@
         <a href="#query">Query</a>
         <a href="#architecture">Architecture</a>
         <a href="#docs">Docs</a>
-        <a href="/studio">Studio</a>
+        <a href="https://hub.pollydb.com/">Hub</a>
       </nav>
       <div class="header-actions">
         <a class="language-link" href="index.html" hreflang="zh-CN" lang="zh-CN">中文</a>
@@ -75,6 +75,11 @@
         <div><p class="eyebrow">POLLYTREE</p><h2 id="branch-title">Review data changes<br>before merging.</h2></div>
         <p>PollyTree is the versioned storage engine in PollyDB. A branch starts from an existing commit. Its prolly tree shares unchanged nodes across snapshots. Queries can pin a historical commit, and writes advance the branch head only when they commit.</p>
       </div>
+      <article class="storage-summary" aria-labelledby="storage-core-title">
+        <h3 id="storage-core-title">Core storage and version control</h3>
+        <p>PollyTree stores data in a <strong>Prolly-tree</strong>. <strong>Content-defined chunking (CDC)</strong> sets chunk boundaries, and content IDs (CIDs) identify tree nodes. Snapshots reuse identical nodes for deduplication. Incremental sync transfers only missing nodes and commits, and three-way merges compare branch changes against a common ancestor.</p>
+        <p>ID-to-CID mappings also live directly in the Prolly-tree. PollyTree core storage runs independently of SQLite. Full-text search uses a separate SQLite FTS5 index.</p>
+      </article>
       <div class="branch-workbench" data-tabset>
         <div class="branch-sidebar">
           <p class="workbench-label">Repository <code>handbook</code></p>
@@ -201,6 +206,12 @@ FROM POLLY_HYBRID('docs', 'body_fts', 'roadmap release',
       </div>
 
       <div class="topology-grid">
+        <article class="topology-card sync-protocol-card" id="sync-protocol" aria-labelledby="sync-protocol-title">
+          <h3 id="sync-protocol-title">Synchronization protocol</h3>
+          <p>PollySync uses a <strong>Block Exchange Protocol (BEP)</strong> model over Polly-Link to sync Prolly-trees incrementally. Peer-to-peer (P2P) pushes and pulls operate on branches. The receiver fetches missing tree nodes and commits by CID and reuses content it already has.</p>
+          <p>Diverged branches can be reconciled through a three-way merge from their common ancestor. Conflicts can be reviewed and resolved. Branch synchronization requires no Raft consensus.</p>
+        </article>
+
         <article class="topology-card" id="pollysync-nodes">
           <h3>PollySync across nodes</h3>
           <p>Each node owns its PollyTree repository and branch heads. Start a branch push or pull over Polly-Link. The receiver uses content IDs (CIDs) to fetch missing nodes and commits.</p>

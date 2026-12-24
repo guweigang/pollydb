@@ -27,7 +27,7 @@
         <a href="#query">查询</a>
         <a href="#architecture">架构</a>
         <a href="#docs">文档</a>
-        <a href="/studio">Studio</a>
+        <a href="https://hub.pollydb.com/">广场</a>
       </nav>
       <div class="header-actions">
         <a class="language-link" href="en.html" hreflang="en" lang="en">English</a>
@@ -75,6 +75,11 @@
         <div><p class="eyebrow">POLLYTREE</p><h2 id="branch-title">把一次写入，<br>变成一次可审阅的变更。</h2></div>
         <p>PollyTree 是 PollyDB 的版本化存储引擎。分支从已有提交出发，Prolly Tree 让快照复用未变的数据节点。读操作可以固定到历史提交，写入提交后才推进分支头。</p>
       </div>
+      <article class="storage-summary" aria-labelledby="storage-core-title">
+        <h3 id="storage-core-title">核心存储与版本控制</h3>
+        <p>PollyTree 以 <strong>Prolly-tree</strong> 为核心，通过<strong>内容定义分块（CDC，content-defined chunking）</strong>确定分块边界，并用内容标识符（CID）引用树节点。不同快照复用内容相同的节点，实现数据去重。同步只传输对端缺失的节点和提交，三方合并则从共同祖先出发比较两个分支的变更。</p>
+        <p>ID 到 CID 的映射也直接存储在 Prolly-tree 中。PollyTree 的底层存储不依赖 SQLite，全文检索使用独立的 SQLite FTS5 索引。</p>
+      </article>
       <div class="branch-workbench" data-tabset>
         <div class="branch-sidebar">
           <p class="workbench-label">仓库 <code>handbook</code></p>
@@ -201,6 +206,12 @@ FROM POLLY_HYBRID('docs', 'body_fts', 'roadmap release',
       </div>
 
       <div class="topology-grid">
+        <article class="topology-card sync-protocol-card" id="sync-protocol" aria-labelledby="sync-protocol-title">
+          <h3 id="sync-protocol-title">同步协议</h3>
+          <p>PollySync 通过 Polly-Link 采用 <strong>块交换协议（Block Exchange Protocol，BEP）</strong> 的方式同步 Prolly-tree。节点之间按分支进行点对点（P2P）推拉，接收端按 CID 获取缺失的树节点和提交，复用已有内容。</p>
+          <p>分支已经分叉时，可从共同祖先进行三方合并，冲突可审阅和处理。分支同步无需 Raft 共识。</p>
+        </article>
+
         <article class="topology-card" id="pollysync-nodes">
           <h3>多节点 PollySync</h3>
           <p>每个节点拥有自己的 PollyTree 仓库和分支头。通过 Polly-Link 发起分支推送或拉取，接收方按 CID 补齐缺失的节点和提交。</p>

@@ -126,6 +126,8 @@ h3 { font-size: 1.25rem; font-weight: 700; line-height: 1.4; letter-spacing: -.0
 .cell-token { border-radius: .2rem; background: #e0efcf; color: #234e33; padding: .13rem .36rem; }
 .draft-token { color: #1d554d; background: #d4eee8; }
 .branch-panel p:last-child { margin-top: .8rem; color: var(--muted); }
+.storage-summary { padding: clamp(1rem, 3vw, 1.75rem); margin-bottom: 1.25rem; border: 1px solid var(--rule); border-radius: .7rem; background: #fbfcf8; }
+.storage-summary p { max-width: 80ch; margin-top: .5rem; color: var(--muted); }
 .branch-notes { display: grid; grid-template-columns: 1fr 1fr auto; gap: clamp(1.2rem, 4vw, 3.3rem); margin-top: 1.35rem; align-items: start; }
 .branch-notes h3 { font-size: 1rem; }
 .branch-notes p { margin-top: .32rem; color: var(--muted); }
@@ -164,6 +166,8 @@ h3 { font-size: 1.25rem; font-weight: 700; line-height: 1.4; letter-spacing: -.0
 .topology-card h3 { font-size: clamp(1.25rem, 2.25vw, 1.68rem); }
 .topology-card p { color: var(--muted); }
 .topology-card > .text-link { margin-top: auto; }
+.sync-protocol-card { grid-column: 1 / -1; }
+.sync-protocol-card p { max-width: 80ch; }
 .topology-diagram { margin-block: .2rem .3rem; padding: clamp(.65rem, 2vw, 1.15rem); border: 1px solid #d5e2d7; border-radius: .48rem; background: radial-gradient(#ccdbcf 1px, transparent 1px) 5px 5px / 14px 14px, #edf4eb; }
 .topology-diagram figcaption { color: var(--muted); font-size: .88rem; }
 .topology-peers { display: flex; flex-direction: column; justify-content: center; flex: 1; min-height: 9rem; }
