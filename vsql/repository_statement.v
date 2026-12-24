@@ -135,7 +135,7 @@ fn parse_repository_definition(tokens []Token) !BranchStatement {
 
 fn parse_repository_transfer(tokens []Token) !BranchStatement {
 	push := database_keyword(tokens[0], 'PUSH')
-	syntax := 'expected PUSH BRANCH branch TO remote or PULL BRANCH branch FROM remote, with optional BRANCH peer and WITH TOKEN value'
+	syntax := 'expected PUSH BRANCH branch TO remote or PULL BRANCH branch FROM remote, with optional BRANCH peer and WITH TOKEN value or WITH CATALOG review'
 	direction := if push { token_to } else { token_from }
 	if tokens.len < 5 || !database_keyword(tokens[1], 'BRANCH') || tokens[3].token != direction {
 		return sqlstate_42601(syntax)
@@ -149,8 +149,9 @@ fn parse_repository_transfer(tokens []Token) !BranchStatement {
 		index += 2
 	}
 	mut token := BranchCommit{}
+	mut catalog_review := false
 	if index != tokens.len {
-		if index + 2 >= tokens.len || tokens[index].token != token_with || !database_keyword(tokens[index + 1], 'TOKEN') {
+		if index + 2 >= tokens.len || tokens[index].token != token_with || (!database_keyword(tokens[index + 1], 'TOKEN') && tokens[index + 1].token != token_catalog) {
 			return sqlstate_42601(syntax)
 		}
 		value, end := parse_branch_commit(tokens, index + 2)!
@@ -158,12 +159,14 @@ fn parse_repository_transfer(tokens []Token) !BranchStatement {
 			return sqlstate_42601(syntax)
 		}
 		token = value
+		catalog_review = tokens[index + 1].token == token_catalog
 	}
 	return BranchStatement{
 		change:   BranchChange{
 			source: local
 			target: remote
 			peer:   peer
+			catalog_review: catalog_review
 			action: if push { .push_branch } else { .pull_branch }
 		}
 		argument: token

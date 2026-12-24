@@ -6,7 +6,7 @@ import storage
 import vsql
 
 const repository_functions = ['POLLY_REPOSITORY_STATUS', 'POLLY_TAGS', 'POLLY_REMOTES', 'POLLY_COMMIT',
-	'POLLY_REPOSITORY_CATALOG']
+	'POLLY_REPOSITORY_CATALOG', 'POLLY_CROSS_MERGE_PREVIEW']
 
 fn (backend PollyBackend) describe_repository_function(name string) !vsql.TableFunctionPlan {
 	if backend.local != none {
@@ -23,6 +23,9 @@ fn (backend PollyBackend) describe_repository_function(name string) !vsql.TableF
 				fts_column('INDEX_SNAPSHOTS_FRESH', .is_boolean),
 				fts_column('CHECKPOINT_PENDING', .is_boolean),
 			]
+		}
+		'POLLY_CROSS_MERGE_PREVIEW' {
+			[fts_column('PREVIEW_JSON', .is_varchar)]
 		}
 		'POLLY_REPOSITORY_CATALOG' {
 			[fts_column('CATALOG_BASE64', .is_varchar)]
@@ -69,6 +72,32 @@ fn (mut backend PollyBackend) open_repository_function(request vsql.TableFunctio
 					}
 				}]
 			}
+		}
+		'POLLY_CROSS_MERGE_PREVIEW' {
+			if request.args.len != 2 || request.args.any(it.is_null || !it.typ.uses_string()) {
+				return error_with_code('cross merge preview requires a database and review request', 22023)
+			}
+			if !backend.managed_authorization || backend.s3_repository != none {
+				return error_with_code('cross merge preview requires managed local databases', 42501)
+			}
+			peer := lookup_repository_database(request.args[0].string_value())!
+			if peer.is_s3() || peer.location == backend.root_dir {
+				return error_with_code('cross merge preview requires distinct local databases', 22023)
+			}
+			backend.connection.authorize_peer_access(peer.connection_name, vsql.SqlAccess{
+				level: .reader
+				head: .observe
+				branch: 'main'
+				operation: 'cross_merge_preview'
+			})!
+			mut source := storage.PersistentRepository.open_default(peer.location, peer.default_branch)!
+			defer { source.close_without_checkpoint() }
+			mut target := storage.PersistentRepository.open_default(backend.root_dir, backend.default_branch)!
+			defer { target.close_without_checkpoint() }
+			preview := storage.preview_cross_merge(mut source, mut target, request.args[1].string_value())!
+			return &SearchResultCursor{rows: [vsql.BackendRow{
+				values: {'PREVIEW_JSON': vsql.new_varchar_value(preview)}
+			}]}
 		}
 		'POLLY_REPOSITORY_CATALOG' {
 			return &SearchResultCursor{

@@ -823,24 +823,7 @@ fn duplicate_sql_primary_key(table_name string) IError {
 }
 
 fn primary_key(table storage.TableDef, row storage.TypedRowData) ![]u8 {
-	mut parts := []string{}
-	for column in table.primary_key_columns()! {
-		value := row.get(column.name)!
-		if value is storage.NullValue {
-			return error('23502: primary key column ${column.name} is NULL')
-		}
-		if table.primary_key.len == 1 {
-			match value {
-				string { return value.bytes() }
-				i64 { return value.str().bytes() }
-				bool { return value.str().bytes() }
-				[]u8 { return value.clone() }
-				else {}
-			}
-		}
-		parts << hex.encode(storage.TypedValueEncoder.encode_value(value, column.typ)!)
-	}
-	return parts.join('/').bytes()
+	return storage.sql_primary_key(table,row)
 }
 
 

@@ -46,6 +46,7 @@ pub:
 	argument      string
 	peer          string
 	local_remote  bool
+	catalog_review bool
 }
 
 pub type BranchChangeHandler = fn (BranchChange) !

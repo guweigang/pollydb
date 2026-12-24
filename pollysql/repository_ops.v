@@ -99,7 +99,7 @@ fn (backend PollyBackend) transfer_branch(change vsql.BranchChange) ! {
 	}
 	push := change.action == .push_branch
 	if remote.local {
-		if change.argument != '' {
+		if change.argument != '' && !change.catalog_review {
 			return error_with_code('database remotes do not take an HTTP token', 22023)
 		}
 		peer := lookup_repository_database(remote.location)!
@@ -128,12 +128,21 @@ fn (backend PollyBackend) transfer_branch(change vsql.BranchChange) ! {
 		defer { local.close_without_checkpoint() }
 		mut other := storage.PersistentRepository.open_default(peer.location, peer.default_branch)!
 		defer { other.close_without_checkpoint() }
-		if push {
+		if change.catalog_review {
+			if push {
+				storage.sync_reviewed_catalog(mut local, change.source, mut other, change.peer, change.argument)!
+			} else {
+				storage.sync_reviewed_catalog(mut other, change.peer, mut local, change.source, change.argument)!
+			}
+		} else if push {
 			storage.sync_branch_fast_forward(mut local, change.source, mut other, change.peer)!
 		} else {
 			storage.sync_branch_fast_forward(mut other, change.peer, mut local, change.source)!
 		}
 		return
+	}
+	if change.catalog_review {
+		return error_with_code('catalog review requires a local database remote', 55000)
 	}
 	mut local := pollylink.open_local_repo(backend.root_dir, backend.default_branch)!
 	defer { local.close_without_checkpoint() }

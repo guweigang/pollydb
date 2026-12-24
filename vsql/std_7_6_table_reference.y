@@ -68,6 +68,9 @@ polly_table_invocation:
 | POLLY_BRANCHES left_paren right_paren {
     $$.v = RoutineInvocation{'POLLY_BRANCHES', []ValueExpression{}}
   }
+| POLLY_CROSS_MERGE_PREVIEW left_paren value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_CROSS_MERGE_PREVIEW', [$3.v as ValueExpression, $5.v as ValueExpression]}
+  }
 | POLLY_MERGE_PREVIEW left_paren value_expression comma value_expression right_paren {
     $$.v = RoutineInvocation{'POLLY_MERGE_PREVIEW', [$3.v as ValueExpression, $5.v as ValueExpression]}
   }

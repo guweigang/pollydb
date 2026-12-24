@@ -26,7 +26,7 @@ fn new_table_function_operation(call RoutineInvocation, alias Correlation, param
 	mut compiler := Compiler{ conn: conn, params: params }
 	mut args := []Value{cap: call.args.len}
 	for i, argument in call.args {
-		if call.function_name in ['POLLY_MERGE_PREVIEW', 'POLLY_MERGE_CONFLICTS', 'POLLY_COMMIT']
+		if call.function_name in ['POLLY_CROSS_MERGE_PREVIEW', 'POLLY_MERGE_PREVIEW', 'POLLY_MERGE_CONFLICTS', 'POLLY_COMMIT']
 			|| security_query_plan(call.function_name) != none {
 			primary := scan_value_primary(argument) or {
 				return sqlstate_42601('repository function arguments must be literals or parameters')
