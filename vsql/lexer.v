@@ -142,11 +142,12 @@ fn (mut l Lexer) lex(mut lval YYSymType) int {
 		return 0
 	}
 
+	tok := l.tokens[l.pos]
 	l.pos++
 	unsafe {
-		*lval = l.tokens[l.pos - 1].sym
+		*lval = tok.to_yy_sym()
 	}
-	return l.tokens[l.pos - 1].token
+	return tok.token
 }
 
 fn (mut l Lexer) error(s string) ! {
@@ -193,10 +194,46 @@ fn cleanup_yacc_error(s string) string {
 	return msg['syntax error: '.len..]
 }
 
+type TokenValue = IdentifierChain | &Value | string
+
+struct TokenSym {
+	v TokenValue
+}
+
 struct Token {
-	token int
-	sym   YYSymType
-	end   int
+	token   int
+	has_sym bool
+	sym     TokenSym
+	end     int
+}
+
+fn (tok Token) to_yy_sym() YYSymType {
+	if !tok.has_sym {
+		return YYSymType{}
+	}
+	v := tok.sym.v
+	return match v {
+		IdentifierChain { YYSymType{ v: v } }
+		&Value { YYSymType{ v: *v } }
+		string { YYSymType{ v: v } }
+	}
+}
+
+fn token_empty(token int, end int) Token {
+	return Token{ token: token, end: end }
+}
+
+fn token_str(token int, s string, end int) Token {
+	return Token{ token: token, has_sym: true, sym: TokenSym{ v: s }, end: end }
+}
+
+fn token_ident(token int, identifier string, end int) Token {
+	return Token{ token: token, has_sym: true, sym: TokenSym{ v: IdentifierChain{ identifier: identifier } }, end: end }
+}
+
+fn token_val(token int, val Value, end int) Token {
+	boxed := &Value{ ...val }
+	return Token{ token: token, has_sym: true, sym: TokenSym{ v: boxed }, end: end }
 }
 
 const sql_multi_operators = {
@@ -268,16 +305,14 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 				word += '${cs[i]}'
 				i++
 			}
-			tokens << Token{token_literal_number, YYSymType{
-				v: word
-			}, i}
+			tokens << token_str(token_literal_number, word, i)
 
 			// There is a special case for approximate numbers where 'E' is considered
 			// a separate token in the SQL BNF. However, "e2" should not be treated as
 			// two tokens, but rather we need to catch this case only when with a
 			// number token.
 			if i < cs.len && (cs[i] == `e` || cs[i] == `E`) {
-				tokens << Token{token_e, YYSymType{}, i + 1}
+				tokens << token_empty(token_e, i + 1)
 				i++
 			}
 
@@ -290,33 +325,27 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 		if i + 1 < cs.len && cs[i] in [`x`, `X`] && cs[i + 1] == `'` {
 			digits, next := read_delimited_sql(cs, i + 1, `'`)!
 			i = next
-			tokens << Token{token_literal_string, YYSymType{ v: blob_from_hex(digits)! }, i}
+			tokens << token_val(token_literal_string, blob_from_hex(digits)!, i)
 			continue
 		}
 		// Strings and delimited identifiers use doubled delimiters to escape.
 		if i + 1 < cs.len && cs[i] in [`e`, `E`] && cs[i + 1] == `'` {
 			word, next := read_sql_escape_string(cs, i + 1)!
 			i = next
-			tokens << Token{token_literal_string, YYSymType{
-				v: Value{ ...new_character_value(word), pg_unknown_literal: pg_identifiers }
-			}, i}
+			tokens << token_val(token_literal_string, Value{ ...new_character_value(word), pg_unknown_literal: pg_identifiers }, i)
 			continue
 		}
 		if cs[i] == `'` {
 			word, next := read_delimited_sql(cs, i, `'`)!
 			i = next
-			tokens << Token{token_literal_string, YYSymType{
-				v: Value{ ...new_character_value(word), pg_unknown_literal: pg_identifiers }
-			}, i}
+			tokens << token_val(token_literal_string, Value{ ...new_character_value(word), pg_unknown_literal: pg_identifiers }, i)
 			continue
 		}
 		if cs[i] == `"` {
 			word, next := read_delimited_sql(cs, i, `"`)!
 			i = next
 			identifier := word.replace('"', '""')
-			tokens << Token{token_literal_identifier, YYSymType{
-				v: IdentifierChain{ identifier: '"${identifier}"' }
-			}, i}
+			tokens << token_ident(token_literal_identifier, '"${identifier}"', i)
 			continue
 		}
 
@@ -334,16 +363,14 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 			if position > parameter_count {
 				parameter_count = position
 			}
-			tokens << Token{token_operator_colon, YYSymType{}, start}
-			tokens << Token{token_literal_identifier, YYSymType{ v: IdentifierChain{ identifier: pg_parameter_name(position) } }, i}
+			tokens << token_empty(token_operator_colon, start)
+			tokens << token_ident(token_literal_identifier, pg_parameter_name(position), i)
 			continue
 		}
 
 		// 3-char operators (must precede 2-char operators like ->)
 		if i + 2 < cs.len && cs[i] == `-` && cs[i + 1] == `>` && cs[i + 2] == `>` {
-			tokens << Token{token_operator_double_arrow, YYSymType{
-				v: '->>'
-			}, i + 3}
+			tokens << token_str(token_operator_double_arrow, '->>', i + 3)
 			i += 3
 			unsafe {
 				goto next
@@ -353,9 +380,7 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 		// Operators
 		for op, tk in sql_multi_operators {
 			if i < cs.len - 1 && cs[i] == op[0] && cs[i + 1] == op[1] {
-				tokens << Token{tk, YYSymType{
-					v: if op == '!=' { '<>' } else { op }
-				}, i + 2}
+				tokens << token_str(tk, if op == '!=' { '<>' } else { op }, i + 2)
 				i += 2
 				unsafe {
 					goto next
@@ -364,9 +389,7 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 		}
 
 		if tk := sql_single_operators[cs[i]] {
-			tokens << Token{tk, YYSymType{
-				v: cs[i].str()
-			}, i + 1}
+			tokens << token_str(tk, cs[i].str(), i + 1)
 			i++
 			unsafe {
 				goto next
@@ -403,9 +426,7 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 					} else {
 						tok_number
 					}
-					tokens << Token{token, YYSymType{
-						v: upper_word
-					}, i}
+					tokens << token_str(token, upper_word, i)
 					found = true
 					break
 				}
@@ -413,18 +434,14 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 		}
 
 		if !found {
-			tokens << Token{token_literal_identifier, YYSymType{
-				v: IdentifierChain{
-					identifier: word
-				}
-			}, i}
+			tokens << token_ident(token_literal_identifier, word, i)
 		}
 
 		next:
 		length, new_token := tail_substitution(tokens)
 		if length > 0 {
-			tokens = tokens[..tokens.len - length].clone()
-			tokens << Token{new_token, YYSymType{}, i}
+			tokens.trim(tokens.len - length)
+			tokens << token_empty(new_token, i)
 		}
 	}
 
@@ -433,7 +450,7 @@ fn tokenize_sql(sql_stmt string, pg_parameters bool, pg_identifiers bool) !([]To
 	for n, tok in tokens {
 		if tok.token == token_check && n + 1 < tokens.len
 			&& tokens[n + 1].token == token_operator_left_paren {
-			tokens[n] = Token{ ...tok, sym: YYSymType{ ...tok.sym, v: check_source(tokens, cs, n + 1) } }
+			tokens[n] = token_str(tok.token, check_source(tokens, cs, n + 1), tok.end)
 		}
 	}
 	return pg_builtin_aggregate_tokens(tokens), parameter_count

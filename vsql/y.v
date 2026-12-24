@@ -5889,9 +5889,8 @@ mut:
 
 struct YYParserImpl {
 mut:
-	lval  YYSymType
-	stack [yy_initial_stack_size]YYSymType
-	char  int
+	lval YYSymType
+	char int
 }
 
 fn (mut p YYParserImpl) lookahead() int {
@@ -6023,14 +6022,15 @@ out:
 }
 
 fn yy_parse(mut yylex YYLexer) !int {
-	mut parser := yy_new_parser()
+	mut parser := YYParserImpl{}
 	return parser.parse(mut yylex)
 }
 
 fn (mut yyrcvr YYParserImpl) parse(mut yylex YYLexer) !int {
 	mut yyn := 0
 	mut yy_val := YYSymType{}
-	mut yy_s := yyrcvr.stack[..]
+	mut yy_s := acquire_yy_stack()
+	mut yy_max_p := 0
 
 	mut n_errs := 0   // number of errors
 	mut err_flag := 0 // error recovery flag
@@ -6042,6 +6042,7 @@ fn (mut yyrcvr YYParserImpl) parse(mut yylex YYLexer) !int {
 		yystate = -1
 		yyrcvr.char = -1
 		yytoken = -1
+		release_yy_stack(mut yy_s, yy_max_p)
 	}
 	mut yyp := -1
 	unsafe { goto yystack }
@@ -6059,10 +6060,11 @@ yystack:
 	}
 
 	yyp++
+	if yyp > yy_max_p {
+		yy_max_p = yyp
+	}
 	if yyp >= yy_s.len {
-		mut nyys := []YYSymType{len: yy_s.len*2}
-		gocopy(mut nyys, yy_s)
-		yy_s = nyys.clone()
+		yy_s = grow_yy_stack(yy_s)
 	}
 	yy_s[yyp] = yy_val
 	yy_s[yyp].yys = yystate
@@ -6213,9 +6215,10 @@ yydefault:
 	// yyp is now the index of $0. Perform the default action. Iff the
 	// reduced production is ε, $1 is possibly out of range.
 	if yyp+1 >= yy_s.len {
-		mut nyys := []YYSymType{len: yy_s.len*2}
-		gocopy(mut nyys, yy_s)
-		yy_s = nyys.clone()
+		yy_s = grow_yy_stack(yy_s)
+	}
+	if yyp + 1 > yy_max_p {
+		yy_max_p = yyp + 1
 	}
 	yy_val = yy_s[yyp+1]
 

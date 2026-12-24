@@ -3341,9 +3341,8 @@ mut:
 
 struct YYParserImpl {
 mut:
-	lval  YYSymType
-	stack [$\$_initial_stack_size]YYSymType
-	char  int
+	lval YYSymType
+	char int
 }
 
 fn (mut p YYParserImpl) lookahead() int {
@@ -3475,14 +3474,15 @@ out:
 }
 
 fn $\$_parse(mut $\$lex YYLexer) !int {
-	mut parser := $\$_new_parser()
+	mut parser := YYParserImpl{}
 	return parser.parse(mut $\$lex)
 }
 
 fn (mut $\$rcvr YYParserImpl) parse(mut $\$lex YYLexer) !int {
 	mut $\$n := 0
 	mut $\$_val := YYSymType{}
-	mut $\$_s := $\$rcvr.stack[..]
+	mut $\$_s := acquire_yy_stack()
+	mut $\$_max_p := 0
 
 	mut n_errs := 0   // number of errors
 	mut err_flag := 0 // error recovery flag
@@ -3494,6 +3494,7 @@ fn (mut $\$rcvr YYParserImpl) parse(mut $\$lex YYLexer) !int {
 		$\$state = -1
 		$\$rcvr.char = -1
 		$\$token = -1
+		release_yy_stack(mut $\$_s, $\$_max_p)
 	}
 	mut $\$p := -1
 	unsafe { goto $\$stack }
@@ -3511,10 +3512,11 @@ $\$stack:
 	}
 
 	$\$p++
+	if $\$p > $\$_max_p {
+		$\$_max_p = $\$p
+	}
 	if $\$p >= $\$_s.len {
-		mut nyys := []YYSymType{len: $\$_s.len*2}
-		gocopy(mut nyys, $\$_s)
-		$\$_s = nyys.clone()
+		$\$_s = grow_yy_stack($\$_s)
 	}
 	$\$_s[$\$p] = $\$_val
 	$\$_s[$\$p].yys = $\$state
@@ -3665,9 +3667,10 @@ $\$default:
 	// $\$p is now the index of \$0. Perform the default action. Iff the
 	// reduced production is ε, \$1 is possibly out of range.
 	if $\$p+1 >= $\$_s.len {
-		mut nyys := []YYSymType{len: $\$_s.len*2}
-		gocopy(mut nyys, $\$_s)
-		$\$_s = nyys.clone()
+		$\$_s = grow_yy_stack($\$_s)
+	}
+	if $\$p + 1 > $\$_max_p {
+		$\$_max_p = $\$p + 1
 	}
 	$\$_val = $\$_s[$\$p+1]
 

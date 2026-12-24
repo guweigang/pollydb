@@ -75,7 +75,7 @@ pub fn (mut conn Connection) pg_prepare_restore_sequence_value(statement string)
 		|| tokens[i].token != token_literal_string || tokens[i + 1].token != token_operator_comma {
 		return sqlstate_42601('expected setval(sequence, value, is_called)')
 	}
-	raw_name := (tokens[i].sym.v as Value).str()
+	raw_name := (tokens[i].sym.v as &Value).str()
 	i += 2
 	mut raw := ''
 	if i < tokens.len && tokens[i].token == token_operator_minus {
