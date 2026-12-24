@@ -142,7 +142,7 @@ fn (mut backend PollyBackend) describe_scan(table vsql.Table, request vsql.ScanR
 			} else {
 				backend.tx.transaction().current_tree().root.cid
 			}
-			if backend.primary_proof.matches(root, spec.table) { return 'PRIMARY KEY LOOKUP' }
+			if backend.has_primary_proof(root, spec.table) { return 'PRIMARY KEY LOOKUP' }
 		}
 	}
 	return ''

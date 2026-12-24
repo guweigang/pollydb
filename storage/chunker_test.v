@@ -392,3 +392,46 @@ fn test_chunk_store_falls_back_when_index_snapshot_checksum_mismatches() {
 	assert reopened.has(chunks[0].cid)
 	assert !os.exists(index_path)
 }
+
+fn test_chunk_store_reuses_snapshot_and_preserves_append_order() {
+	root := os.join_path(os.vtmp_dir(), 'polly-chunk-index-sharing-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or {} }
+	path := os.join_path(root, 'nodes')
+	first := 'sameprefix-first'.bytes()
+	second := 'sameprefix-test2'.bytes()
+	third := 'sameprefix-test3'.bytes()
+	mut writer := ChunkStore.open(path) or { panic(err) }
+	writer.put(second, 'second'.bytes()) or { panic(err) }
+	writer.put(first, 'first'.bytes()) or { panic(err) }
+	writer.close()
+
+	mut reader := ChunkStore.open(path) or { panic(err) }
+	defer { reader.close_without_checkpoint() }
+	writer = ChunkStore.open(path) or { panic(err) }
+	$if linux || darwin {
+		assert reader.index_base.data == writer.index_base.data
+	}
+	writer.put(first, 'duplicate'.bytes()) or { panic(err) }
+	writer.put(third, 'third'.bytes()) or { panic(err) }
+	assert reader.checkpoint_info().index_entries == 2
+	assert writer.checkpoint_info().index_entries == 4
+	assert !reader.has(third)
+	assert writer.get(first) or { panic(err) } == 'first'.bytes()
+	writer.close()
+	mut reopened := ChunkStore.open(path) or { panic(err) }
+	assert reopened.get(third) or { panic(err) } == 'third'.bytes()
+	assert reopened.get(second) or { panic(err) } == 'second'.bytes()
+	assert reopened.get(first) or { panic(err) } == 'first'.bytes()
+	reopened.close_without_checkpoint()
+
+	// Even an in-place change to a same-sized snapshot must miss the cache.
+	index_path := chunk_store_index_path(path)
+	mut corrupt := os.read_bytes(index_path) or { panic(err) }
+	corrupt[24] ^= u8(1)
+	os.write_bytes(index_path, corrupt) or { panic(err) }
+	reopened = ChunkStore.open(path) or { panic(err) }
+	assert reopened.index_dirty
+	assert reopened.get(third) or { panic(err) } == 'third'.bytes()
+	reopened.close()
+}

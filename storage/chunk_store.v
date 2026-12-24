@@ -28,6 +28,14 @@ struct ChunkStoreIndexEntry {
 	entry  ChunkStoreEntry
 }
 
+// Snapshot entries are immutable. Only records appended by this open store
+// need buckets for incremental updates.
+struct ChunkIndexRecord {
+	prefix u64
+	suffix u64
+	entry  ChunkStoreEntry
+}
+
 pub struct ChunkStore {
 pub:
 	path string
@@ -35,6 +43,8 @@ mut:
 	file         os.File
 	published_read_lock ?&sync.Mutex
 	index        map[u64][]ChunkStoreIndexEntry
+	index_base   []ChunkIndexRecord
+	index_base_payload []u8
 	write_offset u64
 	maintain_index bool
 	defer_index_build bool
@@ -97,14 +107,6 @@ pub fn ChunkStore.open_deferred_index(path string) !ChunkStore {
 
 fn chunk_store_index_path(path string) string {
 	return '${path}.idx'
-}
-
-fn chunk_store_bucket_entry_count(index map[u64][]ChunkStoreIndexEntry) int {
-	mut count := 0
-	for _, bucket in index {
-		count += bucket.len
-	}
-	return count
 }
 
 fn ChunkStore.open_with_index(path string, maintain_index bool) !ChunkStore {
@@ -249,7 +251,7 @@ pub fn (store ChunkStore) checkpoint_info() ChunkStoreCheckpointInfo {
 		data_path: store.path
 		index_path: index_path
 		write_offset: store.write_offset
-		index_entries: chunk_store_bucket_entry_count(store.index)
+		index_entries: store.index_base.len + store.index_snapshot_entries
 		index_snapshot_exists: os.exists(index_path)
 	}
 }
@@ -357,16 +359,8 @@ pub fn (store ChunkStore) has(cid []u8) bool {
 	if !store.maintain_index {
 		return false
 	}
-	prefix, suffix := chunk_store_index_parts(cid)
-	bucket := store.index[prefix] or {
-		return false
-	}
-	for item in bucket {
-		if item.suffix == suffix {
-			return true
-		}
-	}
-	return false
+	_ := store.index_lookup(cid) or { return false }
+	return true
 }
 
 pub fn (mut store ChunkStore) put(cid []u8, data []u8) !ChunkStoreEntry {
@@ -510,8 +504,8 @@ pub fn (mut store ChunkStore) get(cid []u8) ![]u8 {
 	} else {
 		_ = store.file.read_bytes_into(entry.offset, mut record)!
 	}
-	cid_len := int(chunk_store_read_u32_le(record[..4]))
-	data_len := int(chunk_store_read_u32_le(record[4..8]))
+	cid_len := int(chunk_store_read_u32_le_at(record, 0))
+	data_len := int(chunk_store_read_u32_le_at(record, 4))
 	if cid_len != cid.len || data_len != entry.length {
 		return error('chunk header mismatch at offset ${entry.offset}')
 	}
@@ -519,14 +513,22 @@ pub fn (mut store ChunkStore) get(cid []u8) ![]u8 {
 	if cid_buf != cid {
 		return error('chunk cid mismatch at offset ${entry.offset}')
 	}
-	return record[8 + cid_len..].clone()
+	header_len := 8 + cid_len
+	if data_len == 0 {
+		return []u8{}
+	}
+	unsafe {
+		vmemmove(record.data, &u8(record.data) + header_len, data_len)
+	}
+	record.trim(data_len)
+	return record
 }
 
 pub fn (mut store ChunkStore) finalize_deferred_index_build() ! {
 	if !store.should_defer_index_build() {
 		return
 	}
-	if store.index.len > 0 {
+	if store.index_base.len > 0 || store.index.len > 0 {
 		return
 	}
 	store.rebuild_index_from_file()!
@@ -539,17 +541,15 @@ fn (store ChunkStore) persist_index_snapshot(sync_snapshot bool) ! {
 	}
 	index_path := chunk_store_index_path(store.path)
 	tmp_path := atomic_stage_path(index_path)
-	mut out := []u8{}
+	mut out := []u8{cap: 24 + store.index_base_payload.len + store.index_snapshot_payload.len}
 	out << chunk_store_index_magic.bytes()
 	chunk_store_append_u32_le(mut out, chunk_store_index_version)
 	chunk_store_append_u64_le(mut out, store.write_offset)
-	chunk_store_append_u32_le(mut out, u32(0))
-	mut payload := []u8{cap: 4 + store.index_snapshot_payload.len}
-	chunk_store_append_u32_le(mut payload, u32(store.index_snapshot_entries))
-	payload << store.index_snapshot_payload
-	checksum := crc32.sum(payload)
-	chunk_store_write_u32_le(mut out, 16, checksum)
-	out << payload
+	chunk_store_append_u32_le(mut out, 0)
+	chunk_store_append_u32_le(mut out, u32(store.index_base.len + store.index_snapshot_entries))
+	out << store.index_base_payload
+	out << store.index_snapshot_payload
+	chunk_store_write_u32_le(mut out, 16, crc32.sum(out[20..]))
 	write_atomic_stage(tmp_path, out)!
 	atomic_replace_file(tmp_path, index_path) or {
 		os.rm(tmp_path) or {}
@@ -569,66 +569,45 @@ fn (store ChunkStore) sync_index_snapshot_file() ! {
 	}
 }
 
-fn (mut store ChunkStore) load_index_snapshot() !bool {
-	path := chunk_store_index_path(store.path)
-	if !os.exists(path) {
-		os.rm(path) or {}
-		return false
-	}
-	data := os.read_bytes(path)!
+// Decode the existing sidecar format for an immutable, sorted lookup table.
+fn (mut store ChunkStore) decode_index_snapshot(data []u8) bool {
 	if data.len < 20 || data[..4].bytestr() != chunk_store_index_magic {
-		os.rm(path) or {}
 		return false
 	}
 	version := chunk_store_read_u32_le(data[4..8])
 	if version != chunk_store_index_version {
-		os.rm(path) or {}
 		return false
 	}
 	snapshot_offset := chunk_store_read_u64_le(data, 8)
 	if snapshot_offset != store.write_offset {
-		os.rm(path) or {}
 		return false
 	}
 	expected_checksum := chunk_store_read_u32_le(data[16..20])
 	payload := data[20..]
 	if crc32.sum(payload) != expected_checksum {
-		os.rm(path) or {}
 		return false
 	}
-	mut cursor := 20
-	entry_count := int(chunk_store_read_u32_le(data[cursor..cursor + 4]))
-	cursor += 4
-	store.index = map[u64][]ChunkStoreIndexEntry{}
-	for _ in 0 .. entry_count {
-		if cursor + 28 > data.len {
-			os.rm(path) or {}
-			return false
-		}
-		prefix := chunk_store_read_u64_le(data, cursor)
-		cursor += 8
-		suffix := chunk_store_read_u64_le(data, cursor)
-		cursor += 8
-		offset := chunk_store_read_u64_le(data, cursor)
-		cursor += 8
-		length := int(chunk_store_read_u32_le(data[cursor..cursor + 4]))
-		cursor += 4
-		mut bucket := store.index[prefix] or { []ChunkStoreIndexEntry{} }
-		bucket << ChunkStoreIndexEntry{
-			suffix: suffix
+	if data.len < 24 {
+		return false
+	}
+	entry_count := int(chunk_store_read_u32_le(data[20..24]))
+	if entry_count < 0 || (data.len - 24) % 28 != 0 || entry_count != (data.len - 24) / 28 {
+		return false
+	}
+	mut records := []ChunkIndexRecord{cap: entry_count}
+	for pos := 24; pos < data.len; pos += 28 {
+		records << ChunkIndexRecord{
+			prefix: chunk_store_read_u64_le(data, pos)
+			suffix: chunk_store_read_u64_le(data, pos + 8)
 			entry: ChunkStoreEntry{
-				offset: offset
-				length: length
+				offset: chunk_store_read_u64_le(data, pos + 16)
+				length: int(chunk_store_read_u32_le_at(data, pos + 24))
 			}
 		}
-		store.index[prefix] = bucket
 	}
-	if cursor != data.len {
-		os.rm(path) or {}
-		return false
-	}
-	store.index_snapshot_payload = data[24..].clone()
-	store.index_snapshot_entries = entry_count
+	records.sort_with_compare(compare_chunk_index_records)
+	store.index_base = records
+	store.index_base_payload = data[24..]
 	return true
 }
 
@@ -667,6 +646,8 @@ fn (mut store ChunkStore) rebuild_index_from_file() ! {
 		return
 	}
 	store.index = map[u64][]ChunkStoreIndexEntry{}
+	store.index_base = []ChunkIndexRecord{}
+	store.index_base_payload = []u8{}
 	store.index_snapshot_payload = []u8{}
 	store.index_snapshot_entries = 0
 	$if darwin || linux {
@@ -700,17 +681,51 @@ fn (mut store ChunkStore) rebuild_index_from_file_reads() ! {
 	}
 }
 
-fn (store ChunkStore) index_get(cid []u8) !ChunkStoreEntry {
-	prefix, suffix := chunk_store_index_parts(cid)
-	bucket := store.index[prefix] or {
-		return error('chunk not found')
+fn compare_chunk_index_records(left &ChunkIndexRecord, right &ChunkIndexRecord) int {
+	if left.prefix != right.prefix {
+		return if left.prefix < right.prefix { -1 } else { 1 }
 	}
-	for item in bucket {
-		if item.suffix == suffix {
-			return item.entry
+	if left.suffix != right.suffix {
+		return if left.suffix < right.suffix { -1 } else { 1 }
+	}
+	// Keep the first physical record on duplicate writes, as the buckets do.
+	if left.entry.offset != right.entry.offset {
+		return if left.entry.offset < right.entry.offset { -1 } else { 1 }
+	}
+	return 0
+}
+
+fn (store ChunkStore) index_get(cid []u8) !ChunkStoreEntry {
+	return store.index_lookup(cid) or { return error('chunk not found') }
+}
+
+fn (store ChunkStore) index_lookup(cid []u8) ?ChunkStoreEntry {
+	prefix, suffix := chunk_store_index_parts(cid)
+	mut low := 0
+	mut high := store.index_base.len
+	for low < high {
+		middle := low + (high - low) / 2
+		record := store.index_base[middle]
+		if record.prefix < prefix || (record.prefix == prefix && record.suffix < suffix) {
+			low = middle + 1
+		} else {
+			high = middle
 		}
 	}
-	return error('chunk not found')
+	if low < store.index_base.len {
+		record := store.index_base[low]
+		if record.prefix == prefix && record.suffix == suffix {
+			return record.entry
+		}
+	}
+	if bucket := store.index[prefix] {
+		for item in bucket {
+			if item.suffix == suffix {
+				return item.entry
+			}
+		}
+	}
+	return none
 }
 
 fn chunk_store_record_header(cid_len int, data_len int) []u8 {
@@ -751,6 +766,10 @@ fn chunk_store_fill_header(mut out [8]u8, cid_len int, data_len int) {
 
 fn chunk_store_read_u32_le(data []u8) u32 {
 	return u32(data[0]) | (u32(data[1]) << 8) | (u32(data[2]) << 16) | (u32(data[3]) << 24)
+}
+
+fn chunk_store_read_u32_le_at(data []u8, offset int) u32 {
+	return u32(data[offset]) | (u32(data[offset + 1]) << 8) | (u32(data[offset + 2]) << 16) | (u32(data[offset + 3]) << 24)
 }
 
 fn chunk_store_append_u32_le(mut out []u8, value u32) {

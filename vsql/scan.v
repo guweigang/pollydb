@@ -37,10 +37,10 @@ fn scan_test_comparison(test BooleanTest, table Table, params map[string]Value, 
 	}
 	comparison := predicate as ComparisonPredicate
 	if comparison.op !in ['=', '>', '<', '>=', '<='] { return none }
-	if pair := integer_scan_equality(comparison.left, comparison.right, table, params, conn) {
+	if pair := scan_equality(comparison.left, comparison.right, comparison.op, table, params, conn) {
 		return ScanRange{pair.column, comparison.op, pair.value}
 	}
-	pair := integer_scan_equality(comparison.right, comparison.left, table, params, conn) or { return none }
+	pair := scan_equality(comparison.right, comparison.left, comparison.op, table, params, conn) or { return none }
 	op := match comparison.op {
 		'>' { '<' }
 		'<' { '>' }
@@ -51,7 +51,7 @@ fn scan_test_comparison(test BooleanTest, table Table, params map[string]Value, 
 	return ScanRange{pair.column, op, pair.value}
 }
 
-fn integer_scan_equality(left RowValueConstructorPredicand, right RowValueConstructorPredicand, table Table, params map[string]Value, conn &Connection) ?ScanEquality {
+fn scan_equality(left RowValueConstructorPredicand, right RowValueConstructorPredicand, op string, table Table, params map[string]Value, conn &Connection) ?ScanEquality {
 	column_primary := scan_primary(left) or { return none }
 	if column_primary !is Identifier {
 		return none
@@ -77,11 +77,18 @@ fn integer_scan_equality(left RowValueConstructorPredicand, right RowValueConstr
 			params[specification.name] or { return none }
 		}
 	}
-	if column.typ.typ !in [.is_smallint, .is_integer, .is_bigint]
-		|| value.typ.typ !in [.is_smallint, .is_integer, .is_bigint] || value.is_null || value.untyped_parameter {
+	if value.is_null || value.untyped_parameter {
 		return none
 	}
-	return ScanEquality{column.name.sub_entity_name, value}
+	if column.typ.typ in [.is_smallint, .is_integer, .is_bigint]
+		&& value.typ.typ in [.is_smallint, .is_integer, .is_bigint] {
+		return ScanEquality{column.name.sub_entity_name, value}
+	}
+	if op == '=' && column.typ.typ == .is_varchar
+		&& value.typ.typ in [.is_varchar, .is_character] {
+		return ScanEquality{column.name.sub_entity_name, value}
+	}
+	return none
 }
 
 fn scan_primary(expr RowValueConstructorPredicand) ?NonparenthesizedValueExpressionPrimary {
@@ -101,6 +108,16 @@ fn scan_primary(expr RowValueConstructorPredicand) ?NonparenthesizedValueExpress
 					primary := factor as ValueExpressionPrimary
 					if primary is NonparenthesizedValueExpressionPrimary {
 						return primary as NonparenthesizedValueExpressionPrimary
+					}
+				}
+			}
+			if expr is CharacterValueExpression {
+				if expr is CharacterPrimary {
+					if expr is ValueExpressionPrimary {
+						primary := expr as ValueExpressionPrimary
+						if primary is NonparenthesizedValueExpressionPrimary {
+							return primary as NonparenthesizedValueExpressionPrimary
+						}
 					}
 				}
 			}

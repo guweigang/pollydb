@@ -13,11 +13,22 @@ fn primary_scan_key(spec storage.TypedTableSpec, request vsql.ScanRequest) ?[]u8
 	mut row := storage.TypedRowData.new()
 	for name in keys {
 		pos := names.index(name)
-		if pos < 0 || pos >= labels.len || spec.table.columns[pos].typ != .i64_ { return none }
+		if pos < 0 || pos >= labels.len { return none }
+		col := spec.table.columns[pos]
+		is_int := col.typ == .i64_
+		is_plain_str := col.typ == .string_ && !col.fixed_characters
+			&& col.sql_fixed_kind == .none && col.sql_temporal_kind == .none
+		if !is_int && !is_plain_str { return none }
 		for eq in request.equalities {
 			if eq.column == labels[pos] {
-				row.set(name, eq.value.int_value())
-				break
+				if is_int && eq.value.typ.uses_int() {
+					row.set(name, eq.value.int_value())
+					break
+				}
+				if is_plain_str && eq.value.typ.typ in [.is_varchar, .is_character] {
+					row.set(name, eq.value.string_value())
+					break
+				}
 			}
 		}
 		if !row.has(name) { return none }
@@ -42,16 +53,16 @@ fn (mut scan CheckingPrimaryScan) next_row() !(storage.TypedSchemaRow, bool) {
 	}
 	if !scan.mismatch {
 		if !found {
-			scan.backend.primary_proof = scan.proof
+			scan.backend.remember_primary_proof(scan.proof.root, scan.proof.table)
 		} else if scan.proof.table.primary_key.len == 1 {
 			value := row.data.get(scan.proof.table.primary_key[0]) or {
 				scan.mismatch = true
 				return row, true
 			}
-			scan.mismatch = if value is i64 {
-				value.str() != row.primary_key.bytestr()
-			} else {
-				true
+			scan.mismatch = match value {
+				i64 { value.str() != row.primary_key.bytestr() }
+				string { value != row.primary_key.bytestr() }
+				else { true }
 			}
 		} else {
 			key := primary_key(scan.proof.table, row.data) or {
@@ -68,25 +79,42 @@ fn primary_result(row storage.TypedSchemaRow, found bool) PollyRowScan {
 	return &MaterializedRowScan{ rows: if found { [row] } else { []storage.TypedSchemaRow{} } }
 }
 
+fn primary_check_projection(native []string, keys []string) []string {
+	if native.len == 0 {
+		return native
+	}
+	mut merged := native.clone()
+	for key in keys {
+		if key !in merged {
+			merged << key
+		}
+	}
+	return merged
+}
+
 fn (mut backend PollyBackend) primary_read(spec storage.TypedTableSpec, key []u8, native []string) !PollyRowScan {
 	if backend.read_only {
 		mut reader := backend.db.snapshot_table_reader_for_commit(backend.read_head, spec.name())!
-		if backend.primary_proof.matches(reader.root_cid, spec.table) {
+		if backend.has_primary_proof(reader.root_cid, spec.table) {
+			backend.primary_proof = PrimaryLookup{reader.root_cid, spec.table}
 			row, found := reader.find_row(key, native)!
 			return primary_result(row, found)
 		}
 		mut cursor := reader.scan_cursor(0)!
-		if native.len > 0 { cursor.project(native)! }
+		check_native := primary_check_projection(native, spec.table.primary_key)
+		if check_native.len > 0 { cursor.project(check_native)! }
 		return &CheckingPrimaryScan{ backend: backend, rows: cursor, proof: PrimaryLookup{reader.root_cid, spec.table} }
 	}
 	tx := backend.tx.transaction()
 	root := tx.current_tree().root.cid
-	if backend.primary_proof.matches(root, spec.table) {
+	if backend.has_primary_proof(root, spec.table) {
+		backend.primary_proof = PrimaryLookup{root, spec.table}
 		view := tx.indexed_view(spec.name())!
 		row, found := view.schema.find_row(key, native)!
 		return primary_result(row, found)
 	}
 	mut cursor := backend.tx.table_cursor(spec.name(), [], 0)!
-	if native.len > 0 { cursor.project(native)! }
+	check_native := primary_check_projection(native, spec.table.primary_key)
+	if check_native.len > 0 { cursor.project(check_native)! }
 	return &CheckingPrimaryScan{ backend: backend, rows: cursor, proof: PrimaryLookup{root, spec.table} }
 }

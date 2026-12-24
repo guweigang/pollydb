@@ -1,9 +1,12 @@
 module pollysql
 
+import core
+import crypto.rand
+import crypto.sha256
 import encoding.hex
 import os
-import crypto.rand
 import storage
+import sync
 import time
 import vsql
 
@@ -101,7 +104,7 @@ fn open_repository_backend(root_dir string, default_branch string, branch string
 	defer {
 		guard.release()
 	}
-	mut db := storage.open_database(backend.root_dir, default_branch)!
+	mut db := storage.PersistentDatabase.open_with_journal(backend.root_dir, default_branch)!
 	defer {
 		db.close_without_checkpoint()
 	}
@@ -118,6 +121,17 @@ fn (mut backend PollyBackend) begin() ! {
 }
 
 fn (mut backend PollyBackend) begin_read() ! {
+	if backend.local == none && backend.s3_repository == none {
+		backend.db = storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir,
+			backend.default_branch)!
+		backend.active = true
+		backend.read_only = true
+		backend.open_session() or {
+			backend.rollback()
+			return err
+		}
+		return
+	}
 	backend.begin_access(true)!
 }
 
@@ -168,7 +182,11 @@ fn (mut backend PollyBackend) begin_repository_access(read_only bool) ! {
 	defer {
 		guard.release()
 	}
-	backend.db = storage.open_database(backend.root_dir, backend.default_branch)!
+	backend.db = if backend.s3_repository == none {
+		storage.PersistentDatabase.open_with_journal(backend.root_dir, backend.default_branch)!
+	} else {
+		storage.open_database(backend.root_dir, backend.default_branch)!
+	}
 	backend.active = true
 	backend.read_only = read_only
 	backend.open_session()!
@@ -289,23 +307,99 @@ fn (mut backend PollyBackend) commit_repository() ! {
 	defer {
 		guard.release()
 	}
-	mut current := storage.open_database(backend.root_dir, backend.default_branch)!
+	mut current := if backend.s3_repository == none {
+		storage.PersistentDatabase.open_with_journal(backend.root_dir, backend.default_branch)!
+	} else {
+		storage.open_database(backend.root_dir, backend.default_branch)!
+	}
 	defer {
 		current.close_without_checkpoint()
 	}
-	backend.tx.commit(mut current, storage.CommitMeta{
+	pre_root := backend.tx.transaction().current_tree().root.cid
+	had_proof := backend.primary_proof.matches(pre_root, backend.primary_proof.table)
+	proved_table := backend.primary_proof.table
+	committed := backend.tx.commit(mut current, storage.CommitMeta{
 		author:    if backend.actor == '' { 'sql' } else { backend.actor }
 		message:   backend.commit_message or { 'SQL transaction' }
 		timestamp: time.now().unix()
 	})!
+	if had_proof {
+		committed_root := committed.update.snapshot.tree.root.cid
+		if committed_root != '' {
+			backend.remember_primary_proof(committed_root, proved_table)
+		}
+	}
+}
+
+@[heap]
+struct CachedSqlTables {
+	revision []u8
+	tables   []vsql.Table
+}
+
+@[heap]
+struct SqlTablesCache {
+	mutex &sync.Mutex = sync.new_mutex()
+mut:
+	entries core.FifoCache[&CachedSqlTables] = core.FifoCache[&CachedSqlTables]{
+		capacity: 16
+	}
+}
+
+const sql_tables_cache = &SqlTablesCache{}
+
+fn cached_sql_tables(revision []u8, catalog TypedCatalog) ![]vsql.Table {
+	if revision.len == 0 {
+		return sql_tables(catalog)
+	}
+	key := sha256.sum(revision).hex()
+	{
+		mut cache := sql_tables_cache
+		mut mutex := cache.mutex
+		mutex.@lock()
+		if entry := cache.entries.get(key) {
+			if entry.revision == revision {
+				tables := entry.tables.clone()
+				mutex.unlock()
+				return tables
+			}
+		}
+		mutex.unlock()
+	}
+	tables := sql_tables(catalog)!
+	entry := &CachedSqlTables{
+		revision: revision.clone()
+		tables:   tables
+	}
+	mut cache := sql_tables_cache
+	mut mutex := cache.mutex
+	mutex.@lock()
+	cache.entries.put(key, entry)
+	mutex.unlock()
+	return tables.clone()
 }
 
 fn (backend PollyBackend) tables() ![]vsql.Table {
 	if backend.active {
-		return if backend.read_only { sql_tables(backend.db)! } else { sql_tables(backend.tx)! }
+		if backend.local != none {
+			return sql_tables(backend.tx)!
+		}
+		return if backend.read_only {
+			cached_sql_tables(backend.db.catalog_revision_bytes(), backend.db)!
+		} else {
+			cached_sql_tables(backend.tx.unchanged_catalog_revision_bytes(), backend.tx)!
+		}
 	}
 	if mut database := backend.local {
 		return sql_tables(database.begin(backend.branch)!)
+	}
+	if backend.s3_repository == none {
+		mut db := storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir,
+			backend.default_branch)!
+		defer {
+			db.close_without_checkpoint()
+		}
+		return cached_sql_tables(db.catalog_revision_bytes(), db)
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
@@ -315,7 +409,7 @@ fn (backend PollyBackend) tables() ![]vsql.Table {
 	defer {
 		db.close_without_checkpoint()
 	}
-	return sql_tables(db)
+	return cached_sql_tables(db.catalog_revision_bytes(), db)
 }
 
 fn (backend PollyBackend) schema_names() ![]string {
@@ -328,6 +422,14 @@ fn (backend PollyBackend) schema_names() ![]string {
 	}
 	if mut database := backend.local {
 		return database.begin(backend.branch)!.sql_schema_names()
+	}
+	if backend.s3_repository == none {
+		mut db := storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir,
+			backend.default_branch)!
+		defer {
+			db.close_without_checkpoint()
+		}
+		return db.sql_schema_names()
 	}
 	mut guard := backend.acquire_storage()!
 	defer {
