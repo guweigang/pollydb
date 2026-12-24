@@ -98,3 +98,49 @@ fn test_published_security_read_ignores_registry_writer_lock() ! {
 	worker.wait()
 	assert completed
 }
+
+fn test_audit_pins_current_permissions_and_moves_cache_to_audit_head() ! {
+	root := os.join_path(os.vtmp_dir(), 'polly-audit-cache-${os.getpid()}-${time.utc().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	registry := Registry{ root: root, security_cache: &SecurityCache{} }
+	old := registry.security_snapshot()!
+	registry.update_security(fn (mut state pollyhub.SecurityState) ! {
+		state.users['reader'] = pollyhub.User{
+			id: '9d540c6a-7a18-460e-8fd2-6c513e3e71f8'
+			name: 'reader'
+			login: true
+			sysadmin: true
+			verifier: 'fixture-verifier'
+		}
+	})!
+	{
+		mut guard := registry.acquire()!
+		defer { release(mut guard) }
+		registry.pin_audit_security()!
+		defer { registry.unpin_audit_security() }
+		cache := registry.security_cache or { return error('missing security cache') }
+		current, pinned := cache.get()
+		assert pinned
+		assert current.head != old.head
+		assert current.state.active_user('reader')!.login
+		// A pinned security read can proceed even if the repository lock file
+		// is unavailable during an audit publication.
+		lock_path := os.join_path(root, '.pollydb', 'repository.lock')
+		os.rm(lock_path)!
+		os.mkdir(lock_path)!
+		defer { os.rmdir(lock_path) or {} }
+		assert registry.read_security()!.active_user('reader')!.login
+	}
+	record_audit_fixture(registry, QueuedAudit{'cached-audit', pollyhub.SecurityAudit{
+		timestamp: 75
+		user: 'reader'
+		operation: 'query'
+		allowed: true
+	}})!
+	cache := registry.security_cache or { return error('missing security cache') }
+	current, pinned := cache.get()
+	repo := storage.Repository.open_published(storage.local_backend_paths(root).repository_meta)!
+	assert !pinned
+	assert current.head == repo.branch(registry_branch)!.commit_cid
+	assert registry.security_audit('', 10)!.map(it.timestamp) == [i64(75)]
+}

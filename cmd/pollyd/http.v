@@ -136,5 +136,11 @@ fn start_http(handler RepositoryHttpHandler, addr string) ! {
 		worker_num: http_worker_count()
 	}
 	start_studio_hook(handler)!
+	if handler.studio.state_dir != '' {
+		if registry := handler.security {
+			storage.enable_main_events(registry.root)
+			spawn handler.studio.review_events()
+		}
+	}
 	spawn server.listen_and_serve()
 }

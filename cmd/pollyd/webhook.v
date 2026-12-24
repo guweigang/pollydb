@@ -73,6 +73,52 @@ fn (h StudioHook) enqueue(mut s HookState, e HookEvent) {
 	s.queue << HookDelivery{ database: h.db, payload: e, delivery: sha256.hexhash(h.db + ':' + s.seq.str() + ':' + json2.encode(e)) }
 }
 
+struct HubStorageActivation {
+	version  int
+	database string
+	oid      string
+}
+
+fn hook_row_string(row storage.TypedSchemaRow, column string) !string {
+	value := row.data.get(column)!
+	return match value {
+		string { value }
+		else { error('invalid PollyHub record') }
+	}
+}
+
+fn (h StudioHook) review_journals() !map[string]HookJournal {
+	marker := os.join_path(os.dir(h.reviews), 'hub-storage.json')
+	mut journals := map[string]HookJournal{}
+	if !os.exists(marker) {
+		if !os.is_dir(h.reviews) { return journals }
+		for file in os.ls(h.reviews)! {
+			id := file.all_before('.')
+			if !file.ends_with('.json') || !hub_commit_id(id) { continue }
+			journals[id] = json2.decode[HookJournal](os.read_file(os.join_path(h.reviews, file))!)!
+		}
+		return journals
+	}
+	active := json2.decode[HubStorageActivation](os.read_file(marker)!)!
+	if active.version != 1 || active.database != 'pollyhub_internal' {
+		return error('invalid PollyHub storage activation')
+	}
+	entries := h.registry.connectable_databases()!
+	entry := entries[active.database] or { return error('PollyHub storage unavailable') }
+	if entry.pg_oid.str() != active.oid || entry.is_s3() {
+		return error('PollyHub storage identity changed')
+	}
+	mut db := storage.PersistentDatabase.open_published(entry.location, 'main')!
+	defer { db.close() or {} }
+	session := db.begin_session(storage.SessionOptions.for_branch('main'))!
+	for row in session.scan_table(mut db, 'HUB_RECORDS', 0)! {
+		if hook_row_string(row, 'BUCKET')! != os.base(h.reviews) { continue }
+		id := hook_row_string(row, 'RECORD_KEY')!
+		journals[id] = json2.decode[HookJournal](hook_row_string(row, 'PAYLOAD')!)!
+	}
+	return journals
+}
+
 // Snapshot published heads and consume each append-only review history.
 // Persist the cursor and pending deliveries in a single atomic replacement.
 fn (h StudioHook) scan(mut s HookState, initial bool) !bool {
@@ -95,24 +141,19 @@ fn (h StudioHook) scan(mut s HookState, initial bool) !bool {
 		}
 	}
 	s.heads = heads.move()
-	if os.is_dir(h.reviews) {
-		for file in os.ls(h.reviews)! {
-			if !file.ends_with('.json') || !hub_commit_id(file.all_before('.')) { continue }
-			id := file.all_before('.')
-			journal := json2.decode[HookJournal](os.read_file(os.join_path(h.reviews, file))!)!
-			if !initial {
-				for i in s.reviews[id] .. journal.events.len {
-					entry := journal.events[i]
-					kind := match entry.action {
-						'comment', 'reply', 'resolve', 'reopen' { 'pull_request_review_comment' }
-						'approved', 'rejected', 'changes' { 'pull_request_review' }
-						else { 'pull_request' }
-					}
-					h.enqueue(mut s, HookEvent{ event: kind, action: entry.action, branch: journal.branch, after: journal.head, pull_id: id, version: i + 1, sender: entry.user, thread: entry.thread, at: entry.at })
+	for id, journal in h.review_journals()! {
+		if !initial {
+			for i in s.reviews[id] .. journal.events.len {
+				entry := journal.events[i]
+				kind := match entry.action {
+					'comment', 'reply', 'resolve', 'reopen' { 'pull_request_review_comment' }
+					'approved', 'rejected', 'changes' { 'pull_request_review' }
+					else { 'pull_request' }
 				}
+				h.enqueue(mut s, HookEvent{ event: kind, action: entry.action, branch: journal.branch, after: journal.head, pull_id: id, version: i + 1, sender: entry.user, thread: entry.thread, at: entry.at })
 			}
-			s.reviews[id] = journal.events.len
 		}
+		s.reviews[id] = journal.events.len
 	}
 	return initial || s.seq != old_seq
 }

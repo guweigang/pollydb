@@ -21,6 +21,9 @@ struct SecuritySnapshot {
 @[heap]
 struct SecurityCache {
 	mutex &sync.Mutex = sync.new_mutex()
+	// Coordinate head validation with the start and end of audit writes.
+	// The background worker releases this gate before opening the writer.
+	publication &sync.RwMutex = sync.new_rwmutex()
 mut:
 	snapshot SecuritySnapshot
 	audit_snapshot ?SecuritySnapshot
@@ -52,13 +55,11 @@ fn (mut cache SecurityCache) advance_audit(base string, head string) {
 	}
 }
 
-fn (mut cache SecurityCache) pin_audit_snapshot(head string) {
+fn (mut cache SecurityCache) pin_audit_snapshot(snapshot SecuritySnapshot) {
 	mut mutex := cache.mutex
 	mutex.@lock()
 	defer { mutex.unlock() }
-	if head != '' && cache.snapshot.head == head {
-		cache.audit_snapshot = cache.snapshot
-	}
+	cache.audit_snapshot = snapshot
 }
 
 fn (mut cache SecurityCache) unpin_audit_snapshot() {
@@ -171,34 +172,95 @@ pub fn (registry Registry) read_security() !pollyhub.SecurityState {
 	return copy_security_state(registry.security_snapshot()!.state)
 }
 
+// Resolve the live name and grants at one published Meta head. A managed
+// database may have been archived or replaced since the connection opened.
+pub fn (registry Registry) connection_security(database ?Database) !pollyhub.SecurityState {
+	snapshot := registry.security_snapshot()!
+	if entry := database {
+		if registry.is_managed_bucket(entry) || registry.is_managed_database(entry) {
+			entries := registry.with_connection_names(snapshot.databases[1..].map(it.registered))!
+			for current in entries {
+				if current.connection_name != '' && current.connection_name == entry.connection_name
+					&& current.id == entry.id && registry.is_durable(current) {
+					return copy_security_state(snapshot.state)
+				}
+			}
+			return error('bucket is archived')
+		}
+	}
+	return copy_security_state(snapshot.state)
+}
+
 fn (registry Registry) security_snapshot() !SecuritySnapshot {
+	snapshot, found := registry.read_guarded_security()!
+	if found {
+		return snapshot
+	}
+	// Initialization and legacy migration are writers. Never acquire the
+	// registry writer lock while holding the cache publication gate.
+	mut guard := registry.acquire()!
+	defer { release(mut guard) }
+	mut db := registry.open_store()!
+	defer { db.close_without_checkpoint() }
+	return registry.read_security_snapshot(mut db)
+}
+
+fn (registry Registry) read_guarded_security() !(SecuritySnapshot, bool) {
+	if cache := registry.security_cache {
+		mut gate := cache.publication
+		gate.rlock()
+		defer { gate.runlock() }
+		return registry.read_published_security()
+	}
+	return registry.read_published_security()
+}
+
+fn (registry Registry) read_published_security() !(SecuritySnapshot, bool) {
+	if cache := registry.security_cache {
+		snapshot, pinned := cache.get()
+		if pinned {
+			return snapshot, true
+		}
+	}
 	paths := storage.local_backend_paths(registry.root)
 	if os.exists(paths.repository_meta) && os.exists(paths.catalog_meta) {
 		if cache := registry.security_cache {
-			snapshot, pinned := cache.get()
-			if pinned {
-				return snapshot
-			}
+			snapshot, _ := cache.get()
 			if snapshot.head != '' {
 				repository := storage.Repository.open_published(paths.repository_meta)!
 				if repository.branch(registry_branch)!.commit_cid == snapshot.head {
-					return snapshot
+					return snapshot, true
 				}
 			}
 		}
 		mut db := storage.PersistentDatabase.open_published(registry.root, registry_branch)!
 		defer { db.close_without_checkpoint() }
 		if db.has_table(database_table) && db.table_spec(database_table)!.table.has_column('pg_oid') {
-			return registry.read_security_snapshot(mut db)
+			return registry.read_security_snapshot(mut db)!, true
 		}
 	}
-	// Initialization and legacy migration are writers. Normal authorization
-	// reads only published data and never takes the Meta registry write lock.
-	mut guard := registry.acquire()!
-	defer { release(mut guard) }
-	mut db := registry.open_store()!
-	defer { db.close_without_checkpoint() }
-	return registry.read_security_snapshot(mut db)
+	return SecuritySnapshot{}, false
+}
+
+fn (registry Registry) pin_audit_security() ! {
+	if mut cache := registry.security_cache {
+		mut gate := cache.publication
+		gate.@lock()
+		defer { gate.unlock() }
+		snapshot, found := registry.read_published_security()!
+		if found {
+			cache.pin_audit_snapshot(snapshot)
+		}
+	}
+}
+
+fn (registry Registry) unpin_audit_security() {
+	if mut cache := registry.security_cache {
+		mut gate := cache.publication
+		gate.@lock()
+		defer { gate.unlock() }
+		cache.unpin_audit_snapshot()
+	}
 }
 
 fn (registry Registry) read_security_snapshot(mut db storage.PersistentDatabase) !SecuritySnapshot {
@@ -381,22 +443,17 @@ fn audit_row(id string, event pollyhub.SecurityAudit, user_id string, database_i
 
 fn (registry Registry) commit_audit_locked(entries []QueuedAudit) ! {
 	// The registry's writer lock excludes permission changes while the audit
-	// publishes. A matching, already-published snapshot remains authoritative.
-	if mut cache := registry.security_cache {
-		path := storage.local_backend_paths(registry.root).repository_meta
-		if repository := storage.Repository.open_published(path) {
-			if head := repository.branch(registry_branch) {
-				cache.pin_audit_snapshot(head.commit_cid)
-			}
-		}
-	}
-	defer {
-		if mut cache := registry.security_cache {
-			cache.unpin_audit_snapshot()
-		}
-	}
+	// publishes. Pin permissions before opening the Meta writer, including
+	// when the cache is cold or a permission change advanced the head.
+	registry.pin_audit_security()!
+	defer { registry.unpin_audit_security() }
 	mut db := registry.open_store()!
 	defer { db.close_without_checkpoint() }
+	// Bound journal replay on every authorization check. Checkpoint under
+	// the registry writer lock while readers can use the pinned snapshot.
+	if storage.branch_head_journal_size(registry.root) >= 64 * 1024 {
+		db.checkpoint()!
+	}
 	session := read_session(mut db)!
 	mut user_ids := map[string]string{}
 	for user in session.scan_table(mut db, users_table, 0)! {

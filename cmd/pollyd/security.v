@@ -78,15 +78,19 @@ fn hub_permission_error(err IError) IError {
 }
 
 fn (session HubSession) authorize_pg(request vsql.SqlAccess) ! {
-	state := session.registry.read_security()!
 	database_id := if database := session.database { database.id } else { '' }
-	session.check_pg(state, request, database_id) or {
+	session.check_pg(request, database_id) or {
 		audit_hub(session.registry, session.user.name, database_id, request.branch, request.operation, 'pg', false)!
 		return hub_permission_error(err)
 	}
 }
 
-fn (session HubSession) check_pg(state pollyhub.SecurityState, request vsql.SqlAccess, database_id string) ! {
+fn (session HubSession) check_pg(request vsql.SqlAccess, database_id string) ! {
+	state := if request.level == .sysadmin {
+		session.registry.read_security()!
+	} else {
+		session.registry.connection_security(session.database)!
+	}
 	caller := state.active_user(session.user.name)!
 	if caller.id != session.user.id {
 		return error('invalid session identity')
@@ -99,15 +103,6 @@ fn (session HubSession) check_pg(state pollyhub.SecurityState, request vsql.SqlA
 	}
 	if database_id == '' {
 		return
-	}
-	if entry := session.database {
-		if session.registry.is_managed_bucket(entry) || session.registry.is_managed_database(entry) {
-			entries := session.registry.connectable_databases()!
-			current := entries[entry.connection_name] or { return error('bucket is archived') }
-			if current.id != entry.id {
-				return error('bucket is archived')
-			}
-		}
 	}
 	role := match request.level {
 		.reader { pollyhub.RepoRole.reader }
@@ -135,8 +130,7 @@ fn authorize_branch_head(state pollyhub.SecurityState, actor string, database_id
 fn configure_hub_session(mut connection vsql.Connection, session HubSession) {
 	database_id := if entry := session.database { entry.id } else { '' }
 	connection.set_access_handler(fn [session, database_id] (request vsql.SqlAccess) ! {
-		state := session.registry.read_security()!
-		session.check_pg(state, request, database_id) or { return hub_permission_error(err) }
+		session.check_pg(request, database_id) or { return hub_permission_error(err) }
 	})
 	connection.set_access_batch_result_handler(fn [session, database_id] (outcomes []vsql.SqlAccessOutcome) ! {
 		events := outcomes.map(pollyhub.SecurityAudit{
