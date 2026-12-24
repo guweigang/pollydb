@@ -205,12 +205,12 @@ fn (mut repository PersistentRepository) validate_sql_layout_publication(branch 
 	if !catalog.bytestr().contains(sql_layout_extension) {
 		return
 	}
-	specs, _, _, _ := catalog_from_data(catalog)!
+	specs := cached_catalog_from_data_readonly(catalog)!.catalog
 	mut changed := []TableDef{}
 	mut evolved := []TableDef{}
 	mut previous := map[string]TypedTableSpec{}
 	if updated_catalog.len > 0 {
-		previous, _, _, _ = catalog_from_data(old_catalog)!
+		previous = cached_catalog_from_data_readonly(old_catalog)!.catalog
 	}
 	for _, spec in specs {
 		table := spec.table

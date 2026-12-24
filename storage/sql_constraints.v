@@ -365,8 +365,9 @@ fn (mut repository PersistentRepository) validate_sql_constraint_publication(bra
 	if !catalog.bytestr().contains(sql_constraints_extension) {
 		return
 	}
-	specs, _, _, metadata := catalog_from_data(catalog)!
-	constraints := metadata.sql_table_constraints
+	parsed := cached_catalog_from_data_readonly(catalog)!
+	specs := parsed.catalog
+	constraints := parsed.metadata.sql_table_constraints
 	if constraints.len == 0 {
 		return
 	}
@@ -381,7 +382,7 @@ fn (mut repository PersistentRepository) validate_sql_constraint_publication(bra
 	if updated_catalog.len == 0 {
 		return
 	}
-	_, _, _, previous := catalog_from_data(old_catalog)!
+	previous := cached_catalog_from_data_readonly(old_catalog)!.metadata
 	if !sql_constraints_added(previous.sql_table_constraints, constraints) {
 		return
 	}

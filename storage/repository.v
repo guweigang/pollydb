@@ -832,7 +832,15 @@ fn read_repository_journal_overlay(dir string) !RepositoryJournalOverlay {
 	if !os.exists(path) {
 		return RepositoryJournalOverlay{}
 	}
+	cached, ok := load_cached_journal_overlay(path)!
+	if ok {
+		return cached
+	}
 	data := os.read_bytes(path)!
+	return parse_repository_journal_overlay(data)
+}
+
+fn parse_repository_journal_overlay(data []u8) !RepositoryJournalOverlay {
 	mut nodes := map[string][]u8{}
 	mut commits := map[string][]u8{}
 	mut heads := []JournalHeadUpdate{}
@@ -858,8 +866,8 @@ fn open_repository_overlay_locked(dir string, default_branch string, overlay Rep
 	for head in overlay.heads {
 		repo.repo.apply_branch_head(head.name, head.new_commit_cid)
 	}
-	repo.node_store.pending = overlay.nodes
-	repo.commit_store.pending = overlay.commits
+	repo.node_store.pending = overlay.nodes.clone()
+	repo.commit_store.pending = overlay.commits.clone()
 	return PersistentRepositoryOpenResult{ repository: repo, timings: result.timings }
 }
 

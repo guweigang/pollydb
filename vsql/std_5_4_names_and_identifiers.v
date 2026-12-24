@@ -324,20 +324,25 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 	mut catalog := c.conn.catalogs[ident.catalog_name] or {
 		return sqlstate_3d000(ident.catalog_name)
 	}
-	catalog_tables := catalog.catalog_tables()!
-	for table in catalog_tables {
-		if table.name.schema_name == ident.schema_name
-			&& table.name.entity_name == ident.entity_name {
-			if column := c.conn.pg_resolve_column(table, ident.sub_entity_name) {
-				ident = Identifier{ ...ident, sub_entity_name: column.name.sub_entity_name }
-				return CompileResult{
-					run:          fn [ident] (mut conn Connection, data Row, params map[string]Value) !Value {
-						return data.data[ident.id()] or {
-							return sqlstate_42601('unknown column: ${ident}')
+	mut catalog_tables := []Table{}
+	mut catalog_tables_loaded := false
+	if ident.entity_name != '' {
+		catalog_tables = catalog.catalog_tables()!
+		catalog_tables_loaded = true
+		for table in catalog_tables {
+			if table.name.schema_name == ident.schema_name
+				&& table.name.entity_name == ident.entity_name {
+				if column := c.conn.pg_resolve_column(table, ident.sub_entity_name) {
+					ident = Identifier{ ...ident, sub_entity_name: column.name.sub_entity_name }
+					return CompileResult{
+						run:          fn [ident] (mut conn Connection, data Row, params map[string]Value) !Value {
+							return data.data[ident.id()] or {
+								return sqlstate_42601('unknown column: ${ident}')
+							}
 						}
+						typ:          column.typ
+						contains_agg: false
 					}
-					typ:          column.typ
-					contains_agg: false
 				}
 			}
 		}
@@ -359,6 +364,10 @@ fn (e Identifier) compile(mut c Compiler) !CompileResult {
 				contains_agg: false
 			}
 		}
+	}
+
+	if !catalog_tables_loaded {
+		catalog_tables = catalog.catalog_tables()!
 	}
 
 	// 4. A qualified table field.

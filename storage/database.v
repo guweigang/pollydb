@@ -2234,6 +2234,10 @@ fn catalog_data(catalog map[string]TypedTableSpec, projectors map[string]Aggrega
 }
 
 fn catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]AggregateProjectionDef, map[string]MemoryCapabilityDef, CatalogMetadata) {
+	return cached_catalog_from_data(data)
+}
+
+fn decode_catalog_from_data(data []u8) !(map[string]TypedTableSpec, map[string]AggregateProjectionDef, map[string]MemoryCapabilityDef, CatalogMetadata) {
 	if data.len == 0 {
 		return map[string]TypedTableSpec{}, map[string]AggregateProjectionDef{}, map[string]MemoryCapabilityDef{}, CatalogMetadata{}
 	}
@@ -2928,6 +2932,13 @@ pub fn open_database(root_dir string, default_branch string) !PersistentDatabase
 pub fn init_database(root_dir string, default_branch string) !PersistentDatabase {
 	return PersistentDatabase.init_with_provider(LocalDatabaseBackendProvider.new(root_dir,
 		default_branch))
+}
+
+pub fn (database PersistentDatabase) catalog_revision_bytes() []u8 {
+	if database.catalog_dirty {
+		return []u8{}
+	}
+	return database.catalog_revision
 }
 
 pub fn (mut database PersistentDatabase) persist_catalog() ! {
@@ -5769,6 +5780,13 @@ pub fn (session DatabaseSession) delete_rows(mut db PersistentDatabase, table_na
 
 pub fn (session TransactionSession) has_changes() bool {
 	return session.has_catalog_changes() || session.working_set.has_changes()
+}
+
+pub fn (session TransactionSession) unchanged_catalog_revision_bytes() []u8 {
+	if session.has_catalog_changes() {
+		return []u8{}
+	}
+	return session.catalog_revision
 }
 
 fn (session TransactionSession) has_catalog_changes() bool {
