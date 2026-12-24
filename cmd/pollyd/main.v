@@ -256,6 +256,8 @@ fn sql_connections(options DaemonOptions, default_branch string) !pollypg.PgConn
 }
 
 fn run_daemon(options DaemonOptions) ! {
+	init_gc_tuning()
+	start_idle_gc_reclaimer()
 	mut registry := pollymeta.open_default()!
 	mut lease := ?filelock.FileLock(none)
 	if options.trust_local {

@@ -2,8 +2,11 @@ module pollypg
 
 import json2
 import net
+import os
+import runtime
 import strconv
 import sync
+import time
 import core
 import vsql
 
@@ -143,10 +146,87 @@ fn serve_pgwire_authenticated(mut listener net.TcpListener, open_session PgAuthe
 	run_pgwire_workers(listener.sock.handle, mut state, false)!
 }
 
+pub struct PgwireRuntimeStats {
+pub:
+	active_sessions       int
+	total_requests        u64
+	worker_count          int
+	last_activity_unix_ms i64
+}
+
+@[heap]
+struct PgwireRuntimeMetrics {
+	mutex &sync.Mutex = sync.new_mutex()
+mut:
+	active_sessions       int
+	total_requests        u64
+	worker_count          int
+	last_activity_unix_ms i64
+}
+
+const pgwire_metrics = &PgwireRuntimeMetrics{}
+
+pub fn runtime_stats() PgwireRuntimeStats {
+	mut m := pgwire_metrics
+	mut mu := m.mutex
+	mu.@lock()
+	defer { mu.unlock() }
+	return PgwireRuntimeStats{
+		active_sessions:       m.active_sessions
+		total_requests:        m.total_requests
+		worker_count:          m.worker_count
+		last_activity_unix_ms: m.last_activity_unix_ms
+	}
+}
+
+fn pgwire_worker_count() int {
+	raw := os.getenv('POLLYD_PG_WORKERS').trim_space()
+	if raw != '' {
+		parsed := strconv.atoi(raw) or { 0 }
+		if parsed >= 1 && parsed <= 32 {
+			return parsed
+		}
+	}
+	cpus := runtime.nr_cpus()
+	if cpus <= 2 {
+		return 2
+	}
+	if cpus >= 4 {
+		return 4
+	}
+	return cpus
+}
+
+fn pgwire_record_activity() {
+	now := time.now().unix_milli()
+	mut m := pgwire_metrics
+	mut mu := m.mutex
+	mu.@lock()
+	m.total_requests++
+	m.last_activity_unix_ms = now
+	mu.unlock()
+}
+
+fn pgwire_set_active_sessions(count int) {
+	mut m := pgwire_metrics
+	mut mu := m.mutex
+	mu.@lock()
+	m.active_sessions = count
+	mu.unlock()
+}
+
 fn run_pgwire_workers(listener int, mut state PgwireServer, verbose bool) ! {
+	worker_count := pgwire_worker_count()
+	{
+		mut m := pgwire_metrics
+		mut mu := m.mutex
+		mu.@lock()
+		m.worker_count = worker_count
+		mu.unlock()
+	}
 	pool := C.polly_pgwire_workers_create()
-	mut workers := []thread{cap: 8}
-	for _ in 0 .. 8 {
+	mut workers := []thread{cap: worker_count}
+	for _ in 0 .. worker_count {
 		workers << spawn run_pgwire_worker(pool, state)
 	}
 	result := C.polly_pgwire_serve(listener, pool, verbose)
@@ -160,6 +240,7 @@ fn run_pgwire_workers(listener int, mut state PgwireServer, verbose bool) ! {
 		session.abort_copy(mut connection)
 		connection.close()
 	}
+	pgwire_set_active_sessions(0)
 	if result != 0 {
 		return error('pgwire listener failed')
 	}
@@ -172,8 +253,10 @@ fn run_pgwire_worker(pool voidptr, state &PgwireServer) {
 fn (mut server PgwireServer) add_session(id i64, session &PgwireSession) {
 	mut mutex := server.mutex
 	mutex.@lock()
-	defer { mutex.unlock() }
 	server.sessions[id] = session
+	count := server.sessions.len
+	mutex.unlock()
+	pgwire_set_active_sessions(count)
 }
 
 fn (server &PgwireServer) get_session(id i64) ?&PgwireSession {
@@ -197,8 +280,10 @@ fn (mut server PgwireServer) restore_mutex(database string) &sync.Mutex {
 fn (mut server PgwireServer) remove_session(id i64) {
 	mut mutex := server.mutex
 	mutex.@lock()
-	defer { mutex.unlock() }
 	server.sessions.delete(id)
+	count := server.sessions.len
+	mutex.unlock()
+	pgwire_set_active_sessions(count)
 }
 
 fn pgwire_dispatch(context voidptr, bytes voidptr, size u64, output voidptr, emit PgwireEmit) {
@@ -242,6 +327,7 @@ mut:
 }
 
 fn (mut server PgwireServer) dispatch(message string) !PgwireReply {
+	pgwire_record_activity()
 	request := json2.decode[PgwireRequest](message)!
 	if request.operation in ['open', 'close', 'auth_mode', 'auth_failure', 'auth_verifier', 'forget', 'abort'] {
 		return server.dispatch_request(request)

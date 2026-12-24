@@ -24,6 +24,14 @@ mut:
 
 const sql_row_locks = &SqlRowLockRegistry{}
 
+pub fn row_lock_bucket_count() int {
+	mut reg := sql_row_locks
+	mut mu := reg.mutex
+	mu.@lock()
+	defer { mu.unlock() }
+	return reg.buckets.len
+}
+
 const row_lock_wait_timeout = 30 * time.second
 
 fn (mut reg SqlRowLockRegistry) alloc_owner() u64 {

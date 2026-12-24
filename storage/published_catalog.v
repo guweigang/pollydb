@@ -41,6 +41,14 @@ mut:
 const published_catalog_capacity = 32
 const published_catalog_cache = &PublishedCatalogCache{}
 
+pub fn published_catalog_cache_len() int {
+	mut cache := published_catalog_cache
+	mut mutex := cache.mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	return cache.current.len
+}
+
 fn catalog_source_version(path string) !CatalogSourceVersion {
 	info := os.stat(path) or {
 		if os.is_not_exist(err) {
