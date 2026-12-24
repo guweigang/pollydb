@@ -491,8 +491,10 @@ mut:
 	rebuilt_sql_indexes map[string]bool
 	sql_views map[string]SQLView
 	sql_views_dirty bool
-	sql_table_constraints map[string][]SQLConstraint
-	sql_constraints_dirty bool
+	sql_table_constraints         map[string][]SQLConstraint
+	sql_constraints_dirty         bool
+	staged_row_writes             []TypedWriteOp
+	staged_row_writes_invalidated bool
 }
 
 // snapshot_for_savepoint copies staged catalog state while sharing immutable tree roots.
@@ -515,6 +517,7 @@ pub fn (session TransactionSession) snapshot_for_savepoint() TransactionSession 
 		rebuilt_sql_indexes: session.rebuilt_sql_indexes.clone()
 		sql_views: session.sql_views.clone()
 		sql_table_constraints: session.sql_table_constraints.clone()
+		staged_row_writes: session.staged_row_writes.clone()
 	}
 }
 
@@ -5786,18 +5789,55 @@ pub fn (session TransactionSession) staged_diff() TreeDiff {
 	return session.working_set.staged_diff()
 }
 
+const max_staged_row_writes_for_incremental_commit = 4096
+
+fn (mut session TransactionSession) invalidate_staged_row_writes() {
+	session.staged_row_writes_invalidated = true
+	if session.staged_row_writes.len > 0 {
+		session.staged_row_writes = []TypedWriteOp{}
+	}
+}
+
+fn (mut session TransactionSession) record_staged_row_writes(ops []TypedWriteOp) {
+	if session.staged_row_writes_invalidated || ops.len == 0 {
+		return
+	}
+	if session.staged_row_writes.len + ops.len > max_staged_row_writes_for_incremental_commit {
+		session.invalidate_staged_row_writes()
+		return
+	}
+	for op in ops {
+		// Commit-time constraint validation only needs table/key/op metadata;
+		// omit full row payloads so multi-statement transactions stay light.
+		session.staged_row_writes << TypedWriteOp{
+			table_name:  op.table_name
+			primary_key: op.primary_key
+			delete:      op.delete
+		}
+	}
+}
+
 pub fn (mut session TransactionSession) apply_write_set(write_set TypedWriteSet, cfg ChunkConfig) !TypedTransactionResult {
 	normalized_write_set := normalize_temporal_write_set(session.working_set.transaction(),
 		write_set)!
 	if session.sql_table_constraints.len == 0 {
-		return session.working_set.apply_write_set(normalized_write_set, cfg)
+		result := session.working_set.apply_write_set(normalized_write_set, cfg)!
+		session.record_staged_row_writes(normalized_write_set.ops)
+		return result
 	}
 	initial := session.working_set.tx
 	direct := initial.apply_write_set(normalized_write_set, cfg)!
 	result := apply_sql_referential_actions(initial, direct, write_set,
 		session.sql_table_constraints, cfg)!
-	validate_sql_constraint_tree(result.tx.current_tree(), result.tx.specs,
-		session.sql_table_constraints)!
+	if result.tx.current_tree().root.cid != direct.tx.current_tree().root.cid {
+		validate_sql_constraint_tree(result.tx.current_tree(), result.tx.specs,
+			session.sql_table_constraints)!
+		session.invalidate_staged_row_writes()
+	} else {
+		validate_sql_constraint_writes(result.tx.current_tree(), result.tx.specs,
+			session.sql_table_constraints, normalized_write_set.ops)!
+		session.record_staged_row_writes(normalized_write_set.ops)
+	}
 	session.working_set.tx = result.tx
 	return result
 }
@@ -7151,10 +7191,19 @@ fn (mut session TransactionSession) commit_with_multipart_receipt(mut database P
 		return error_with_code('40001: catalog changed during the transaction', 40001)
 	}
 	if !session.has_catalog_changes() {
-		return database.commit_database_working_set(mut session.working_set, meta, CatalogPublication{
+		row_writes := if session.staged_row_writes_invalidated {
+			[]TypedWriteOp{}
+		} else {
+			session.staged_row_writes
+		}
+		result := database.commit_database_working_set(mut session.working_set, meta, CatalogPublication{
 			expected:          session.catalog_revision
 			multipart_receipt: receipt
-		}, !session.index_proofs_invalidated, session.rebuilt_sql_indexes.keys())
+			row_writes:        row_writes
+		}, !session.index_proofs_invalidated, session.rebuilt_sql_indexes.keys())!
+		session.staged_row_writes.clear()
+		session.staged_row_writes_invalidated = false
+		return result
 	}
 	mut next := database.catalog.clone()
 	mut metadata := CatalogMetadata{
@@ -7217,11 +7266,14 @@ fn (mut session TransactionSession) commit_with_multipart_receipt(mut database P
 	session.sql_sequences_dirty = false
 	session.staged_sql_sequences.clear()
 	session.sequence_counter_checks.clear()
+	session.staged_row_writes.clear()
+	session.staged_row_writes_invalidated = false
 	return result
 }
 
 pub fn (mut session TransactionSession) merge_from(mut database PersistentDatabase, theirs_branch string, resolutions []ConflictResolution, cfg ChunkConfig) !WorkingSetMergeResult {
 	session.index_proofs_invalidated = true
+	session.invalidate_staged_row_writes()
 	return database.merge_into_working_set(mut session.working_set, theirs_branch, resolutions, cfg)
 }
 
