@@ -87,6 +87,8 @@ struct PgwireReply {
 	verifier       string
 	copy_mode      string
 	lock_wait_ms   int
+	lock_wait_key  string
+	released_locks []string
 }
 
 struct PgwirePrepared {
@@ -398,9 +400,11 @@ fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireRepl
 			session.abort_copy(mut db)
 			writes := db.committed_write_count()
 			db.close()
+			released := db.pg_take_released_row_lock_keys()
 			if done := session.handle.on_session_closed {
 				done(session.database, writes)
 			}
+			return PgwireReply{ released_locks: released }
 		}
 		'forget' {
 			session.statements.delete(request.statement)
@@ -410,9 +414,14 @@ fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireRepl
 			session.load_phase = .inactive
 			session.abort_copy(mut db)
 			db.abort_pg_transaction()
+			return PgwireReply{ released_locks: db.pg_take_released_row_lock_keys() }
 		}
 		'sync' {
-			return session.sync(mut db)
+			reply := session.sync(mut db)!
+			return PgwireReply{
+				...reply
+				released_locks: db.pg_take_released_row_lock_keys()
+			}
 		}
 		'copy_data' {
 			session.copy_data(request.values)!
@@ -584,7 +593,11 @@ fn (mut session PgwireSession) execute(mut db vsql.Connection, mut query vsql.Pr
 			}
 			if command == .commit && status == `E` {
 				db.query('ROLLBACK')!
-				return PgwireReply{ tag: 'ROLLBACK', transaction: db.pg_transaction_status().ascii_str() }
+				return PgwireReply{
+					tag:            'ROLLBACK'
+					transaction:    db.pg_transaction_status().ascii_str()
+					released_locks: db.pg_take_released_row_lock_keys()
+				}
 			}
 		}
 		.ordinary {
@@ -606,13 +619,16 @@ fn (mut session PgwireSession) execute(mut db vsql.Connection, mut query vsql.Pr
 	}
 	mut result := query.query(params) or {
 		if err.code() == vsql.row_lock_yield_code {
+			lock_key := db.pg_last_yielded_row_lock_key()
 			if started_implicit {
 				session.implicit_transaction = false
 				db.query('ROLLBACK') or {}
 			}
 			return PgwireReply{
-				lock_wait_ms: 2
-				transaction:  db.pg_transaction_status().ascii_str()
+				lock_wait_ms:   2
+				lock_wait_key:  lock_key
+				transaction:    db.pg_transaction_status().ascii_str()
+				released_locks: db.pg_take_released_row_lock_keys()
 			}
 		}
 		return err
@@ -620,7 +636,8 @@ fn (mut session PgwireSession) execute(mut db vsql.Connection, mut query vsql.Pr
 	reply := pgwire_result(mut result, query)!
 	return PgwireReply{
 		...reply
-		transaction: db.pg_transaction_status().ascii_str()
+		transaction:    db.pg_transaction_status().ascii_str()
+		released_locks: db.pg_take_released_row_lock_keys()
 	}
 }
 
@@ -635,7 +652,10 @@ fn (mut session PgwireSession) sync(mut db vsql.Connection) !PgwireReply {
 			}
 		}
 	}
-	return PgwireReply{ transaction: db.pg_transaction_status().ascii_str() }
+	return PgwireReply{
+		transaction:    db.pg_transaction_status().ascii_str()
+		released_locks: db.pg_take_released_row_lock_keys()
+	}
 }
 
 fn pgwire_finish_implicit_transaction(mut db vsql.Connection, status u8) ! {

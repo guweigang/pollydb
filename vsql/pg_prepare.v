@@ -169,6 +169,26 @@ pub fn (mut conn Connection) set_pg_row_lock_wait(enabled bool, elapsed_ms i64) 
 	}
 }
 
+pub fn (mut conn Connection) pg_last_yielded_row_lock_key() string {
+	mut catalog := conn.catalog()
+	if mut backend := catalog.backend {
+		if mut backend is NonBlockingRowLockBackend {
+			return backend.last_yielded_row_lock_key()
+		}
+	}
+	return ''
+}
+
+pub fn (mut conn Connection) pg_take_released_row_lock_keys() []string {
+	mut catalog := conn.catalog()
+	if mut backend := catalog.backend {
+		if mut backend is NonBlockingRowLockBackend {
+			return backend.take_released_row_lock_keys()
+		}
+	}
+	return []string{}
+}
+
 pub fn (mut conn Connection) abort_pg_transaction() {
 	conn.transaction_aborted()
 }

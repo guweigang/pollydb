@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fmt::Debug;
 use std::io;
@@ -6,8 +7,8 @@ use std::os::fd::BorrowedFd;
 #[cfg(windows)]
 use std::os::windows::io::{BorrowedSocket, RawSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{Sink, SinkExt, stream};
@@ -100,6 +101,69 @@ struct Reply {
     verifier: String,
     copy_mode: String,
     lock_wait_ms: u64,
+    lock_wait_key: String,
+    released_locks: Vec<String>,
+}
+
+#[derive(Default)]
+struct LockQueueState {
+    last_release_seq: u64,
+    waiters: VecDeque<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct LockNotifier {
+    release_seq: AtomicU64,
+    queues: std::sync::Mutex<HashMap<String, LockQueueState>>,
+}
+
+impl LockNotifier {
+    fn current_seq(&self) -> u64 {
+        self.release_seq.load(Ordering::Acquire)
+    }
+
+    // Returns None if a release happened since `seq_before` (so the caller should
+    // retry immediately without sleeping), otherwise registers in FIFO order.
+    fn register(&self, key: &str, seq_before: u64) -> Option<oneshot::Receiver<()>> {
+        let mut map = self.queues.lock().unwrap();
+        let state = map.entry(key.to_owned()).or_default();
+        if state.last_release_seq > seq_before {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        state.waiters.push_back(tx);
+        Some(rx)
+    }
+
+    fn notify_released(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let seq = self.release_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut map = self.queues.lock().unwrap();
+        for key in keys {
+            if let Some(state) = map.get_mut(key) {
+                state.last_release_seq = seq;
+                while let Some(tx) = state.waiters.pop_front() {
+                    if tx.send(()).is_ok() {
+                        break;
+                    }
+                }
+            } else {
+                map.insert(
+                    key.clone(),
+                    LockQueueState {
+                        last_release_seq: seq,
+                        waiters: VecDeque::new(),
+                    },
+                );
+            }
+        }
+        // Keep bounded memory for idle lock keys with no waiters.
+        if map.len() > 4096 {
+            map.retain(|_, state| !state.waiters.is_empty());
+        }
+    }
 }
 
 fn error(severity: &str, state: &str, message: impl Into<String>) -> PgWireError {
@@ -128,6 +192,7 @@ struct Session {
     exchange: Arc<Mutex<Option<password::Exchange>>>,
     copy_input: Arc<Mutex<Option<copy::CopyInput>>>,
     tx_idle: Arc<AtomicBool>,
+    locks: Arc<LockNotifier>,
 }
 
 impl Session {
@@ -148,10 +213,15 @@ impl Session {
             before.push(serde_json::to_vec(&command).map_err(api_error)?);
         }
         request.session = self.id;
-        let mut waited_ms: i64 = 0;
-        let mut backoff_ms: u64 = 0;
+        let wait_started = Instant::now();
+        let mut waited_once = false;
         loop {
-            request.lock_wait_ms = waited_ms;
+            request.lock_wait_ms = if !waited_once {
+                0
+            } else {
+                wait_started.elapsed().as_millis() as i64
+            };
+            let seq_before = self.locks.current_seq();
             let input = serde_json::to_vec(&request).map_err(api_error)?;
             let (reply, result) = oneshot::channel();
             self.worker
@@ -172,17 +242,21 @@ impl Session {
                     format!("invalid PollyDB bridge reply: {err}"),
                 )
             })?;
+            if !reply.released_locks.is_empty() {
+                self.locks.notify_released(&reply.released_locks);
+            }
             if reply.lock_wait_ms > 0 && reply.sqlstate.is_empty() {
-                // Yield outside the V worker pool with bounded exponential backoff
-                // so waiting sessions do not flood the worker queue ahead of the
-                // lock holder's UPDATE/COMMIT.
-                backoff_ms = if backoff_ms == 0 {
-                    reply.lock_wait_ms.max(2)
+                // Park outside the V worker pool in a FIFO per-lock queue so the
+                // lock holder's UPDATE/COMMIT gets immediate worker access and
+                // waiters wake one-by-one in arrival order without thundering herd.
+                waited_once = true;
+                if !reply.lock_wait_key.is_empty() {
+                    if let Some(rx) = self.locks.register(&reply.lock_wait_key, seq_before) {
+                        let _ = tokio::time::timeout(Duration::from_millis(100), rx).await;
+                    }
                 } else {
-                    (backoff_ms * 2).min(20)
-                };
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                waited_ms = waited_ms.saturating_add(backoff_ms as i64);
+                    tokio::time::sleep(Duration::from_millis(reply.lock_wait_ms.min(20))).await;
+                }
                 continue;
             }
             if !reply.sqlstate.is_empty() {
@@ -770,6 +844,7 @@ fn serve(fd: i32, worker: mpsc::Sender<Work>, verbose: bool) -> io::Result<()> {
         .build()?
         .block_on(async move {
             let listener = TcpListener::from_std(listener)?;
+            let locks = Arc::new(LockNotifier::default());
             let mut id = 0;
             loop {
                 let (socket, _) = listener.accept().await?;
@@ -781,6 +856,7 @@ fn serve(fd: i32, worker: mpsc::Sender<Work>, verbose: bool) -> io::Result<()> {
                     exchange: Arc::new(Mutex::new(None)),
                     copy_input: Arc::new(Mutex::new(None)),
                     tx_idle: Arc::new(AtomicBool::new(true)),
+                    locks: locks.clone(),
                 });
                 tokio::spawn(async move {
                     if let Err(err) = pgwire::tokio::process_socket(

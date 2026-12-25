@@ -35,6 +35,8 @@ mut:
 pub interface NonBlockingRowLockBackend {
 mut:
 	set_nonblocking_row_lock_wait(enabled bool, elapsed_ms i64)
+	last_yielded_row_lock_key() string
+	take_released_row_lock_keys() []string
 }
 
 const row_lock_retry_code = -40001
