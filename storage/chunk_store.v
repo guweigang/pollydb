@@ -42,10 +42,12 @@ pub:
 mut:
 	file         os.File
 	published_read_lock ?&sync.Mutex
-	index        map[u64][]ChunkStoreIndexEntry
-	index_base   []ChunkIndexRecord
-	index_base_payload []u8
-	write_offset u64
+	index                     map[u64][]ChunkStoreIndexEntry
+	index_base                []ChunkIndexRecord
+	index_delta               []ChunkIndexRecord
+	index_base_write_offset   u64
+	index_delta_write_offset  u64
+	write_offset              u64
 	maintain_index bool
 	defer_index_build bool
 	data_dirty   bool
@@ -88,6 +90,8 @@ pub enum CheckpointMode {
 
 const chunk_store_index_magic = 'pdx1'
 const chunk_store_index_version = u32(2)
+const chunk_store_delta_magic = 'pdd1'
+const chunk_store_delta_merge_limit = 16384
 
 pub fn ChunkStore.open(path string) !ChunkStore {
 	return ChunkStore.open_with_index(path, true)
@@ -107,6 +111,10 @@ pub fn ChunkStore.open_deferred_index(path string) !ChunkStore {
 
 fn chunk_store_index_path(path string) string {
 	return '${path}.idx'
+}
+
+fn chunk_store_delta_path(path string) string {
+	return '${path}.idx.delta'
 }
 
 fn ChunkStore.open_with_index(path string, maintain_index bool) !ChunkStore {
@@ -251,7 +259,7 @@ pub fn (store ChunkStore) checkpoint_info() ChunkStoreCheckpointInfo {
 		data_path: store.path
 		index_path: index_path
 		write_offset: store.write_offset
-		index_entries: store.index_base.len + store.index_snapshot_entries
+		index_entries: store.index_base.len + store.index_delta.len + store.index_snapshot_entries
 		index_snapshot_exists: os.exists(index_path)
 	}
 }
@@ -283,7 +291,7 @@ pub fn ChunkStore.recovery_status(path string) !ChunkStoreRecoveryStatus {
 	data := os.read_bytes(index_path) or {
 		return status
 	}
-	if data.len < 20 || data[..4].bytestr() != chunk_store_index_magic {
+	if data.len < 24 || data[..4].bytestr() != chunk_store_index_magic {
 		return status
 	}
 	version := chunk_store_read_u32_le(data[4..8])
@@ -291,7 +299,7 @@ pub fn ChunkStore.recovery_status(path string) !ChunkStoreRecoveryStatus {
 		return status
 	}
 	snapshot_offset := chunk_store_read_u64_le(data, 8)
-	if snapshot_offset != write_offset {
+	if snapshot_offset > write_offset {
 		return status
 	}
 	expected_checksum := chunk_store_read_u32_le(data[16..20])
@@ -299,20 +307,22 @@ pub fn ChunkStore.recovery_status(path string) !ChunkStoreRecoveryStatus {
 	if crc32.sum(payload) != expected_checksum {
 		return status
 	}
-	mut cursor := 20
-	if cursor + 4 > data.len {
+	entry_count := int(chunk_store_read_u32_le(data[20..24]))
+	if entry_count < 0 || (data.len - 24) % 28 != 0 || entry_count != (data.len - 24) / 28 {
 		return status
 	}
-	entry_count := int(chunk_store_read_u32_le(data[cursor..cursor + 4]))
-	cursor += 4
-	for _ in 0 .. entry_count {
-		if cursor + 28 > data.len {
+	mut total_entries := entry_count
+	if snapshot_offset < write_offset {
+		delta_path := chunk_store_delta_path(path)
+		if !os.exists(delta_path) {
 			return status
 		}
-		cursor += 28
-	}
-	if cursor != data.len {
-		return status
+		delta_data := os.read_bytes(delta_path) or { return status }
+		delta_records, end_offset, ok := decode_chunk_index_delta_frames(delta_data, snapshot_offset)
+		if !ok || end_offset != write_offset {
+			return status
+		}
+		total_entries += delta_records.len
 	}
 	return ChunkStoreRecoveryStatus{
 		data_path: status.data_path
@@ -320,7 +330,7 @@ pub fn ChunkStore.recovery_status(path string) !ChunkStoreRecoveryStatus {
 		write_offset: status.write_offset
 		index_snapshot_exists: status.index_snapshot_exists
 		index_snapshot_valid: true
-		index_entries: entry_count
+		index_entries: total_entries
 	}
 }
 
@@ -534,32 +544,208 @@ pub fn (mut store ChunkStore) finalize_deferred_index_build() ! {
 	store.rebuild_index_from_file()!
 }
 
-fn (store ChunkStore) persist_index_snapshot(sync_snapshot bool) ! {
-	_ = sync_snapshot
+fn decode_chunk_index_records_from_payload(payload []u8) []ChunkIndexRecord {
+	if payload.len == 0 || payload.len % 28 != 0 {
+		return []ChunkIndexRecord{}
+	}
+	count := payload.len / 28
+	mut records := []ChunkIndexRecord{cap: count}
+	for pos := 0; pos < payload.len; pos += 28 {
+		records << ChunkIndexRecord{
+			prefix: chunk_store_read_u64_le(payload, pos)
+			suffix: chunk_store_read_u64_le(payload, pos + 8)
+			entry:  ChunkStoreEntry{
+				offset: chunk_store_read_u64_le(payload, pos + 16)
+				length: int(chunk_store_read_u32_le_at(payload, pos + 24))
+			}
+		}
+	}
+	return records
+}
+
+fn chunk_index_records_sorted(records []ChunkIndexRecord) bool {
+	for i := 1; i < records.len; i++ {
+		if compare_chunk_index_records(&records[i - 1], &records[i]) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn merge_sorted_chunk_index_records(left []ChunkIndexRecord, right []ChunkIndexRecord) []ChunkIndexRecord {
+	if left.len == 0 {
+		return right
+	}
+	if right.len == 0 {
+		return left
+	}
+	mut out := []ChunkIndexRecord{cap: left.len + right.len}
+	mut i := 0
+	mut j := 0
+	for i < left.len && j < right.len {
+		if compare_chunk_index_records(&left[i], &right[j]) <= 0 {
+			out << left[i]
+			i++
+		} else {
+			out << right[j]
+			j++
+		}
+	}
+	for i < left.len {
+		out << left[i]
+		i++
+	}
+	for j < right.len {
+		out << right[j]
+		j++
+	}
+	return out
+}
+
+fn encode_chunk_index_delta_frame(prev_offset u64, next_offset u64, entry_count int, payload []u8) []u8 {
+	mut frame := []u8{cap: 28 + payload.len}
+	frame << chunk_store_delta_magic.bytes()
+	chunk_store_append_u64_le(mut frame, prev_offset)
+	chunk_store_append_u64_le(mut frame, next_offset)
+	chunk_store_append_u32_le(mut frame, u32(entry_count))
+	chunk_store_append_u32_le(mut frame, 0)
+	frame << payload
+	// Checksum covers prev_offset, next_offset, entry_count, and payload.
+	mut sum_input := []u8{cap: 20 + payload.len}
+	sum_input << frame[4..24]
+	sum_input << payload
+	chunk_store_write_u32_le(mut frame, 24, crc32.sum(sum_input))
+	return frame
+}
+
+fn decode_chunk_index_delta_frames(data []u8, start_offset u64) ([]ChunkIndexRecord, u64, bool) {
+	mut records := []ChunkIndexRecord{}
+	mut cursor := 0
+	mut cur_offset := start_offset
+	for cursor < data.len {
+		if data.len - cursor < 28 {
+			return []ChunkIndexRecord{}, cur_offset, false
+		}
+		if data[cursor..cursor + 4].bytestr() != chunk_store_delta_magic {
+			return []ChunkIndexRecord{}, cur_offset, false
+		}
+		prev_offset := chunk_store_read_u64_le(data, cursor + 4)
+		next_offset := chunk_store_read_u64_le(data, cursor + 12)
+		entry_count := int(chunk_store_read_u32_le_at(data, cursor + 20))
+		expected_crc := chunk_store_read_u32_le_at(data, cursor + 24)
+		if prev_offset != cur_offset || next_offset < prev_offset || entry_count < 0 {
+			return []ChunkIndexRecord{}, cur_offset, false
+		}
+		payload_bytes := entry_count * 28
+		payload_start := cursor + 28
+		payload_end := payload_start + payload_bytes
+		if payload_end > data.len {
+			return []ChunkIndexRecord{}, cur_offset, false
+		}
+		mut sum_input := []u8{cap: 20 + payload_bytes}
+		sum_input << data[cursor + 4..cursor + 24]
+		sum_input << data[payload_start..payload_end]
+		if crc32.sum(sum_input) != expected_crc {
+			return []ChunkIndexRecord{}, cur_offset, false
+		}
+		if payload_bytes > 0 {
+			records << decode_chunk_index_records_from_payload(data[payload_start..payload_end])
+		}
+		cur_offset = next_offset
+		cursor = payload_end
+	}
+	if !chunk_index_records_sorted(records) {
+		records.sort_with_compare(compare_chunk_index_records)
+	}
+	return records, cur_offset, true
+}
+
+fn (mut store ChunkStore) persist_index_snapshot(sync_snapshot bool) ! {
 	if store.path.len == 0 {
 		return
 	}
 	index_path := chunk_store_index_path(store.path)
+	delta_path := chunk_store_delta_path(store.path)
+	can_append_delta := store.index_base.len > 0
+		&& store.index_base_write_offset > 0
+		&& store.index_delta_write_offset <= store.write_offset
+		&& store.index_snapshot_entries > 0
+		&& store.index_delta.len + store.index_snapshot_entries <= chunk_store_delta_merge_limit
+		&& os.exists(index_path)
+	if can_append_delta {
+		prev_offset := if store.index_delta_write_offset > 0 {
+			store.index_delta_write_offset
+		} else {
+			store.index_base_write_offset
+		}
+		frame := encode_chunk_index_delta_frame(prev_offset, store.write_offset,
+			store.index_snapshot_entries, store.index_snapshot_payload)
+		mut delta_file := os.open_file(delta_path, 'ab', 0o666)!
+		defer {
+			delta_file.close()
+		}
+		_ = storage_file_write(mut delta_file, frame)!
+		delta_file.flush()
+		if sync_snapshot {
+			$if darwin || linux || windows {
+				chunk_store_fsync_fd(delta_file.fd)!
+			}
+		}
+		mut added := decode_chunk_index_records_from_payload(store.index_snapshot_payload)
+		if !chunk_index_records_sorted(added) {
+			added.sort_with_compare(compare_chunk_index_records)
+		}
+		store.index_delta = merge_sorted_chunk_index_records(store.index_delta, added)
+		store.index_delta_write_offset = store.write_offset
+		store.index = map[u64][]ChunkStoreIndexEntry{}
+		store.index_snapshot_payload = []u8{}
+		store.index_snapshot_entries = 0
+		store.publish_index_cache_after_persist(index_path, delta_path, true)
+		return
+	}
+
+	mut added := decode_chunk_index_records_from_payload(store.index_snapshot_payload)
+	if !chunk_index_records_sorted(added) {
+		added.sort_with_compare(compare_chunk_index_records)
+	}
+	merged_delta := merge_sorted_chunk_index_records(store.index_delta, added)
+	merged_base := merge_sorted_chunk_index_records(store.index_base, merged_delta)
 	tmp_path := atomic_stage_path(index_path)
-	mut out := []u8{cap: 24 + store.index_base_payload.len + store.index_snapshot_payload.len}
+	mut out := []u8{cap: 24 + merged_base.len * 28}
 	out << chunk_store_index_magic.bytes()
 	chunk_store_append_u32_le(mut out, chunk_store_index_version)
 	chunk_store_append_u64_le(mut out, store.write_offset)
 	chunk_store_append_u32_le(mut out, 0)
-	chunk_store_append_u32_le(mut out, u32(store.index_base.len + store.index_snapshot_entries))
-	out << store.index_base_payload
-	out << store.index_snapshot_payload
+	chunk_store_append_u32_le(mut out, u32(merged_base.len))
+	for record in merged_base {
+		chunk_store_append_u64_le(mut out, record.prefix)
+		chunk_store_append_u64_le(mut out, record.suffix)
+		chunk_store_append_u64_le(mut out, record.entry.offset)
+		chunk_store_append_u32_le(mut out, u32(record.entry.length))
+	}
 	chunk_store_write_u32_le(mut out, 16, crc32.sum(out[20..]))
 	write_atomic_stage(tmp_path, out)!
 	atomic_replace_file(tmp_path, index_path) or {
 		os.rm(tmp_path) or {}
 		return err
 	}
+	if os.exists(delta_path) {
+		os.rm(delta_path) or {}
+	}
+	store.index_base = merged_base
+	store.index_delta = []ChunkIndexRecord{}
+	store.index_base_write_offset = store.write_offset
+	store.index_delta_write_offset = store.write_offset
+	store.index = map[u64][]ChunkStoreIndexEntry{}
+	store.index_snapshot_payload = []u8{}
+	store.index_snapshot_entries = 0
+	store.publish_index_cache_after_persist(index_path, delta_path, false)
 }
 
 fn (store ChunkStore) sync_index_snapshot_file() ! {
-	index_path := chunk_store_index_path(store.path)
-	mut index_file := os.open_file(index_path, 'rb', 0o666)!
+	delta_path := chunk_store_delta_path(store.path)
+	target := if os.exists(delta_path) { delta_path } else { chunk_store_index_path(store.path) }
+	mut index_file := os.open_file(target, 'rb', 0o666)!
 	defer {
 		index_file.close()
 	}
@@ -570,8 +756,8 @@ fn (store ChunkStore) sync_index_snapshot_file() ! {
 }
 
 // Decode the existing sidecar format for an immutable, sorted lookup table.
-fn (mut store ChunkStore) decode_index_snapshot(data []u8) bool {
-	if data.len < 20 || data[..4].bytestr() != chunk_store_index_magic {
+fn (mut store ChunkStore) decode_index_snapshot(data []u8, delta_data []u8) bool {
+	if data.len < 24 || data[..4].bytestr() != chunk_store_index_magic {
 		return false
 	}
 	version := chunk_store_read_u32_le(data[4..8])
@@ -579,7 +765,7 @@ fn (mut store ChunkStore) decode_index_snapshot(data []u8) bool {
 		return false
 	}
 	snapshot_offset := chunk_store_read_u64_le(data, 8)
-	if snapshot_offset != store.write_offset {
+	if snapshot_offset > store.write_offset {
 		return false
 	}
 	expected_checksum := chunk_store_read_u32_le(data[16..20])
@@ -587,27 +773,31 @@ fn (mut store ChunkStore) decode_index_snapshot(data []u8) bool {
 	if crc32.sum(payload) != expected_checksum {
 		return false
 	}
-	if data.len < 24 {
-		return false
-	}
 	entry_count := int(chunk_store_read_u32_le(data[20..24]))
 	if entry_count < 0 || (data.len - 24) % 28 != 0 || entry_count != (data.len - 24) / 28 {
 		return false
 	}
-	mut records := []ChunkIndexRecord{cap: entry_count}
-	for pos := 24; pos < data.len; pos += 28 {
-		records << ChunkIndexRecord{
-			prefix: chunk_store_read_u64_le(data, pos)
-			suffix: chunk_store_read_u64_le(data, pos + 8)
-			entry: ChunkStoreEntry{
-				offset: chunk_store_read_u64_le(data, pos + 16)
-				length: int(chunk_store_read_u32_le_at(data, pos + 24))
-			}
+	mut delta_records := []ChunkIndexRecord{}
+	mut end_offset := snapshot_offset
+	if snapshot_offset < store.write_offset {
+		if delta_data.len == 0 {
+			return false
 		}
+		decoded_delta, delta_end, ok := decode_chunk_index_delta_frames(delta_data, snapshot_offset)
+		if !ok || delta_end != store.write_offset {
+			return false
+		}
+		delta_records = decoded_delta.clone()
+		end_offset = delta_end
 	}
-	records.sort_with_compare(compare_chunk_index_records)
+	mut records := decode_chunk_index_records_from_payload(data[24..])
+	if !chunk_index_records_sorted(records) {
+		records.sort_with_compare(compare_chunk_index_records)
+	}
 	store.index_base = records
-	store.index_base_payload = data[24..]
+	store.index_delta = delta_records
+	store.index_base_write_offset = snapshot_offset
+	store.index_delta_write_offset = end_offset
 	return true
 }
 
@@ -647,7 +837,9 @@ fn (mut store ChunkStore) rebuild_index_from_file() ! {
 	}
 	store.index = map[u64][]ChunkStoreIndexEntry{}
 	store.index_base = []ChunkIndexRecord{}
-	store.index_base_payload = []u8{}
+	store.index_delta = []ChunkIndexRecord{}
+	store.index_base_write_offset = 0
+	store.index_delta_write_offset = 0
 	store.index_snapshot_payload = []u8{}
 	store.index_snapshot_entries = 0
 	$if darwin || linux {
@@ -699,23 +891,35 @@ fn (store ChunkStore) index_get(cid []u8) !ChunkStoreEntry {
 	return store.index_lookup(cid) or { return error('chunk not found') }
 }
 
-fn (store ChunkStore) index_lookup(cid []u8) ?ChunkStoreEntry {
-	prefix, suffix := chunk_store_index_parts(cid)
+fn lookup_sorted_chunk_index_records(records []ChunkIndexRecord, prefix u64, suffix u64) ?ChunkStoreEntry {
 	mut low := 0
-	mut high := store.index_base.len
+	mut high := records.len
 	for low < high {
 		middle := low + (high - low) / 2
-		record := store.index_base[middle]
+		record := records[middle]
 		if record.prefix < prefix || (record.prefix == prefix && record.suffix < suffix) {
 			low = middle + 1
 		} else {
 			high = middle
 		}
 	}
-	if low < store.index_base.len {
-		record := store.index_base[low]
+	if low < records.len {
+		record := records[low]
 		if record.prefix == prefix && record.suffix == suffix {
 			return record.entry
+		}
+	}
+	return none
+}
+
+fn (store ChunkStore) index_lookup(cid []u8) ?ChunkStoreEntry {
+	prefix, suffix := chunk_store_index_parts(cid)
+	if entry := lookup_sorted_chunk_index_records(store.index_base, prefix, suffix) {
+		return entry
+	}
+	if store.index_delta.len > 0 {
+		if entry := lookup_sorted_chunk_index_records(store.index_delta, prefix, suffix) {
+			return entry
 		}
 	}
 	if bucket := store.index[prefix] {

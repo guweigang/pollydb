@@ -435,3 +435,61 @@ fn test_chunk_store_reuses_snapshot_and_preserves_append_order() {
 	assert reopened.get(third) or { panic(err) } == 'third'.bytes()
 	reopened.close()
 }
+
+fn test_chunk_store_delta_index_append_cache_and_recovery() {
+	root := os.join_path(os.vtmp_dir(), 'polly-chunk-delta-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or {} }
+	path := os.join_path(root, 'nodes')
+
+	mut writer := ChunkStore.open(path) or { panic(err) }
+	for i in 0 .. 10 {
+		writer.put('base-${i:04d}-chunk'.bytes(), 'v-base-${i}'.bytes()) or { panic(err) }
+	}
+	writer.close()
+
+	base_idx_path := chunk_store_index_path(path)
+	delta_path := chunk_store_delta_path(path)
+	assert os.exists(base_idx_path)
+	assert !os.exists(delta_path)
+	base_size_before := os.file_size(base_idx_path)
+
+	// Appending new records uses the delta file without rewriting the base .idx.
+	mut first_reader := ChunkStore.open(path) or { panic(err) }
+	base_ptr := first_reader.index_base.data
+	first_reader.close_without_checkpoint()
+
+	mut appender := ChunkStore.open(path) or { panic(err) }
+	for i in 0 .. 6 {
+		appender.put('delta-${i:04d}-chunk'.bytes(), 'v-delta-${i}'.bytes()) or { panic(err) }
+	}
+	appender.checkpoint() or { panic(err) }
+	assert os.file_size(base_idx_path) == base_size_before
+	assert os.exists(delta_path)
+	assert os.file_size(delta_path) > 0
+	appender.close_without_checkpoint()
+
+	status := ChunkStore.recovery_status(path) or { panic(err) }
+	assert status.index_snapshot_valid
+	assert status.index_entries == 16
+
+	mut reader := ChunkStore.open(path) or { panic(err) }
+	$if linux || darwin {
+		assert reader.index_base.data == base_ptr
+	}
+	assert !reader.index_dirty
+	assert reader.get('base-0005-chunk'.bytes()) or { panic(err) } == 'v-base-5'.bytes()
+	assert reader.get('delta-0004-chunk'.bytes()) or { panic(err) } == 'v-delta-4'.bytes()
+	reader.close_without_checkpoint()
+
+	// Corrupting the delta file triggers safe recovery and full rebuild.
+	mut bad_delta := os.read_bytes(delta_path) or { panic(err) }
+	bad_delta[bad_delta.len - 1] ^= u8(0xff)
+	os.write_bytes(delta_path, bad_delta) or { panic(err) }
+	mut recovered := ChunkStore.open(path) or { panic(err) }
+	assert recovered.index_dirty
+	assert recovered.get('base-0005-chunk'.bytes()) or { panic(err) } == 'v-base-5'.bytes()
+	assert recovered.get('delta-0004-chunk'.bytes()) or { panic(err) } == 'v-delta-4'.bytes()
+	recovered.close()
+	assert !os.exists(delta_path)
+}
