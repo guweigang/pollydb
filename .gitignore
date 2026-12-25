@@ -5,6 +5,7 @@
 .ci-deps/
 .ci-vmodules/
 thirdparty/native/
+thirdparty/pgwire_bridge/target/
 
 # Local build outputs and copied binaries.
 /build/
