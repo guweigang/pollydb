@@ -144,8 +144,9 @@ fn run_idle_gc_reclaimer(idle_ms i64) {
 		}
 		if idle_elapsed < idle_ms {
 			if gc_stats.heap_bytes >= 48 * 1024 * 1024
-				&& (gc_stats.free_bytes * 3 >= gc_stats.heap_bytes
-				|| gc_stats.bytes_since_gc >= 12 * 1024 * 1024) {
+				&& (gc_stats.free_bytes >= 12 * 1024 * 1024
+				|| gc_stats.bytes_since_gc >= 8 * 1024 * 1024
+				|| gc_stats.heap_bytes >= 72 * 1024 * 1024) {
 				gc_collect_and_unmap()
 			}
 			continue
