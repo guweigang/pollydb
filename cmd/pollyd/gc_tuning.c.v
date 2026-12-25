@@ -133,7 +133,7 @@ fn run_idle_gc_reclaimer(idle_ms i64) {
 	mut last_reclaimed_requests := u64(0)
 	mut initial_reclaimed := false
 	for {
-		time.sleep(500 * time.millisecond)
+		time.sleep(200 * time.millisecond)
 		pg := pollypg.runtime_stats()
 		now := time.now().unix_milli()
 		gc_stats := gc_memory_snapshot()
@@ -143,9 +143,9 @@ fn run_idle_gc_reclaimer(idle_ms i64) {
 			idle_ms
 		}
 		if idle_elapsed < idle_ms {
-			if gc_stats.heap_bytes >= 64 * 1024 * 1024
-				&& (gc_stats.free_bytes * 2 >= gc_stats.heap_bytes
-				|| gc_stats.bytes_since_gc >= 20 * 1024 * 1024) {
+			if gc_stats.heap_bytes >= 48 * 1024 * 1024
+				&& (gc_stats.free_bytes * 3 >= gc_stats.heap_bytes
+				|| gc_stats.bytes_since_gc >= 12 * 1024 * 1024) {
 				gc_collect_and_unmap()
 			}
 			continue
