@@ -31,9 +31,11 @@ mut:
 	blob_pins      storage.BlobPins
 	active         bool
 	read_only      bool
-	isolation      vsql.TransactionIsolationLevel
-	lock_owner_id  u64
-	read_head      string
+	isolation             vsql.TransactionIsolationLevel
+	lock_owner_id         u64
+	nonblocking_lock_wait bool
+	lock_wait_elapsed_ms  i64
+	read_head             string
 	branch_change  ?vsql.BranchChange
 	sequence_used  bool
 	commit_message ?string

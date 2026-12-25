@@ -32,7 +32,13 @@ mut:
 	refresh_read_committed_snapshot() !bool
 }
 
+pub interface NonBlockingRowLockBackend {
+mut:
+	set_nonblocking_row_lock_wait(enabled bool, elapsed_ms i64)
+}
+
 const row_lock_retry_code = -40001
+pub const row_lock_yield_code = -40002
 
 fn row_lock_retry_error() IError {
 	return error_with_code('row lock snapshot refresh required', row_lock_retry_code)

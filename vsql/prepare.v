@@ -69,7 +69,9 @@ pub fn (mut p PreparedStmt) query(params map[string]Value) !Result {
 	core.run_in_closure_scope(fn [stmt_ptr, params, mut box] () {
 		mut ps := unsafe { stmt_ptr }
 		box.result = ps.query_backend(params) or {
-			ps.c.transaction_aborted()
+			if err.code() != row_lock_yield_code {
+				ps.c.transaction_aborted()
+			}
 			box.err = err
 			return
 		}

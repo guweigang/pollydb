@@ -6,6 +6,8 @@ use std::os::fd::BorrowedFd;
 #[cfg(windows)]
 use std::os::windows::io::{BorrowedSocket, RawSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{Sink, SinkExt, stream};
@@ -57,6 +59,7 @@ struct Request<'a> {
     statement: i32,
     parameter_oids: Vec<u32>,
     values: Vec<Cell>,
+    lock_wait_ms: i64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -96,6 +99,7 @@ struct Reply {
     transaction: String,
     verifier: String,
     copy_mode: String,
+    lock_wait_ms: u64,
 }
 
 fn error(severity: &str, state: &str, message: impl Into<String>) -> PgWireError {
@@ -123,12 +127,16 @@ struct Session {
     pending: Arc<std::sync::Mutex<Vec<Request<'static>>>>,
     exchange: Arc<Mutex<Option<password::Exchange>>>,
     copy_input: Arc<Mutex<Option<copy::CopyInput>>>,
+    tx_idle: Arc<AtomicBool>,
 }
 
 impl Session {
     // pgwire's synchronous callbacks defer actions until before the next
     // request, including Sync or connection close.
     fn defer(&self, request: Request<'static>) {
+        if request.operation == "abort" {
+            self.tx_idle.store(false, Ordering::Release);
+        }
         self.pending.lock().unwrap().push(request);
     }
 
@@ -140,35 +148,58 @@ impl Session {
             before.push(serde_json::to_vec(&command).map_err(api_error)?);
         }
         request.session = self.id;
-        let input = serde_json::to_vec(&request).map_err(api_error)?;
-        let (reply, result) = oneshot::channel();
-        self.worker
-            .send(Work {
-                before,
-                request: input,
-                reply,
-            })
-            .await
-            .map_err(|_| error("FATAL", "08006", "PollyDB SQL workers stopped"))?;
-        let reply = result
-            .await
-            .map_err(|_| error("FATAL", "08006", "PollyDB SQL worker did not respond"))?;
-        let reply: Reply = serde_json::from_slice(&reply).map_err(|err| {
-            error(
-                "ERROR",
-                "XX000",
-                format!("invalid PollyDB bridge reply: {err}"),
-            )
-        })?;
-        if !reply.sqlstate.is_empty() {
-            let severity = if request.operation == "open" {
-                "FATAL"
-            } else {
-                "ERROR"
-            };
-            return Err(error(severity, &reply.sqlstate, reply.message));
+        let mut waited_ms: i64 = 0;
+        let mut backoff_ms: u64 = 0;
+        loop {
+            request.lock_wait_ms = waited_ms;
+            let input = serde_json::to_vec(&request).map_err(api_error)?;
+            let (reply, result) = oneshot::channel();
+            self.worker
+                .send(Work {
+                    before: std::mem::take(&mut before),
+                    request: input,
+                    reply,
+                })
+                .await
+                .map_err(|_| error("FATAL", "08006", "PollyDB SQL workers stopped"))?;
+            let reply = result
+                .await
+                .map_err(|_| error("FATAL", "08006", "PollyDB SQL worker did not respond"))?;
+            let reply: Reply = serde_json::from_slice(&reply).map_err(|err| {
+                error(
+                    "ERROR",
+                    "XX000",
+                    format!("invalid PollyDB bridge reply: {err}"),
+                )
+            })?;
+            if reply.lock_wait_ms > 0 && reply.sqlstate.is_empty() {
+                // Yield outside the V worker pool with bounded exponential backoff
+                // so waiting sessions do not flood the worker queue ahead of the
+                // lock holder's UPDATE/COMMIT.
+                backoff_ms = if backoff_ms == 0 {
+                    reply.lock_wait_ms.max(2)
+                } else {
+                    (backoff_ms * 2).min(20)
+                };
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                waited_ms = waited_ms.saturating_add(backoff_ms as i64);
+                continue;
+            }
+            if !reply.sqlstate.is_empty() {
+                self.tx_idle.store(false, Ordering::Release);
+                let severity = if request.operation == "open" {
+                    "FATAL"
+                } else {
+                    "ERROR"
+                };
+                return Err(error(severity, &reply.sqlstate, reply.message));
+            }
+            if !reply.transaction.is_empty() {
+                self.tx_idle
+                    .store(reply.transaction == "I", Ordering::Release);
+            }
+            return Ok(reply);
         }
-        Ok(reply)
     }
 }
 
@@ -644,6 +675,13 @@ impl ExtendedQueryHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        if self.tx_idle.load(Ordering::Acquire) && self.pending.lock().unwrap().is_empty() {
+            if client.transaction_status() != TransactionStatus::Idle {
+                client.portal_store().clear_portals();
+            }
+            client.set_transaction_status(TransactionStatus::Idle);
+            return send_ready_for_query(client, TransactionStatus::Idle).await;
+        }
         let status = match self
             .request(Request {
                 operation: "sync",
@@ -742,6 +780,7 @@ fn serve(fd: i32, worker: mpsc::Sender<Work>, verbose: bool) -> io::Result<()> {
                     pending: Arc::new(std::sync::Mutex::new(Vec::new())),
                     exchange: Arc::new(Mutex::new(None)),
                     copy_input: Arc::new(Mutex::new(None)),
+                    tx_idle: Arc::new(AtomicBool::new(true)),
                 });
                 tokio::spawn(async move {
                     if let Err(err) = pgwire::tokio::process_socket(

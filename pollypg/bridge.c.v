@@ -64,6 +64,7 @@ struct PgwireRequest {
 	parameter_oids []int
 	statement      int
 	values         []PgwireCell
+	lock_wait_ms   i64
 }
 
 struct PgwireField {
@@ -74,7 +75,7 @@ struct PgwireField {
 }
 
 struct PgwireReply {
-	results []PgwireReply
+	results        []PgwireReply
 	sqlstate       string
 	message        string
 	statement      int
@@ -85,6 +86,7 @@ struct PgwireReply {
 	transaction    string
 	verifier       string
 	copy_mode      string
+	lock_wait_ms   int
 }
 
 struct PgwirePrepared {
@@ -494,6 +496,10 @@ fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireRepl
 			if committing_load {
 				db.pg_mark_table_load(session.load_table)!
 			}
+			db.set_pg_row_lock_wait(true, request.lock_wait_ms)
+			defer {
+				db.set_pg_row_lock_wait(false, 0)
+			}
 			reply := if session.dump_catalog && status == `I` && query.is_pg_restore_post_data_ddl() {
 				session.execute_restore_ddl(mut db, mut query)!
 			} else if session.dump_catalog && committing_load {
@@ -503,6 +509,9 @@ fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireRepl
 				session.execute(mut db, mut query, {}, false)!
 			} else {
 				session.execute(mut db, mut query, {}, false)!
+			}
+			if reply.lock_wait_ms > 0 {
+				return reply
 			}
 			if command == .begin && status == `I` {
 				session.load_phase = .begun
@@ -535,7 +544,14 @@ fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireRepl
 			for i, oid in prepared.oids {
 				values << pgwire_value(oid, request.values[i])!
 			}
+			db.set_pg_row_lock_wait(true, request.lock_wait_ms)
+			defer {
+				db.set_pg_row_lock_wait(false, 0)
+			}
 			reply := session.execute(mut db, mut prepared.query, vsql.pg_parameters(values), true)!
+			if reply.lock_wait_ms > 0 {
+				return reply
+			}
 			if db.pg_transaction_status() == `I` {
 				server.clear_snapshot(mut session)
 			}
@@ -553,27 +569,32 @@ fn (mut server PgwireServer) dispatch_request(request PgwireRequest) !PgwireRepl
 fn (mut session PgwireSession) execute(mut db vsql.Connection, mut query vsql.PreparedStmt, params map[string]vsql.Value, extended bool) !PgwireReply {
 	command := query.pg_transaction_command()
 	status := db.pg_transaction_status()
+	mut started_implicit := false
 	match command {
 		.begin {
 			if status == `T` {
 				session.implicit_transaction = false
-				return PgwireReply{ tag: query.pg_begin_tag() }
+				return PgwireReply{ tag: query.pg_begin_tag(), transaction: 'T' }
 			}
 		}
 		.commit, .rollback {
 			session.implicit_transaction = false
 			if status == `I` && !query.has_commit_message() {
-				return PgwireReply{ tag: if command == .commit { 'COMMIT' } else { 'ROLLBACK' } }
+				return PgwireReply{ tag: if command == .commit { 'COMMIT' } else { 'ROLLBACK' }, transaction: 'I' }
 			}
 			if command == .commit && status == `E` {
 				db.query('ROLLBACK')!
-				return PgwireReply{ tag: 'ROLLBACK' }
+				return PgwireReply{ tag: 'ROLLBACK', transaction: db.pg_transaction_status().ascii_str() }
 			}
 		}
 		.ordinary {
-			if extended && status == `I` {
+			// Skip opening an implicit write transaction for side-effect-free
+			// read-only SELECTs so extended queries use the fast read-only
+			// snapshot path and avoid an extra Sync FFI round trip.
+			if extended && status == `I` && !query.pg_is_read_only_query() {
 				db.query('BEGIN')!
 				session.implicit_transaction = true
+				started_implicit = true
 			}
 		}
 		.savepoint {
@@ -583,8 +604,24 @@ fn (mut session PgwireSession) execute(mut db vsql.Connection, mut query vsql.Pr
 		}
 		.standalone {}
 	}
-	mut result := query.query(params)!
-	return pgwire_result(mut result, query)
+	mut result := query.query(params) or {
+		if err.code() == vsql.row_lock_yield_code {
+			if started_implicit {
+				session.implicit_transaction = false
+				db.query('ROLLBACK') or {}
+			}
+			return PgwireReply{
+				lock_wait_ms: 2
+				transaction:  db.pg_transaction_status().ascii_str()
+			}
+		}
+		return err
+	}
+	reply := pgwire_result(mut result, query)!
+	return PgwireReply{
+		...reply
+		transaction: db.pg_transaction_status().ascii_str()
+	}
 }
 
 fn (mut session PgwireSession) sync(mut db vsql.Connection) !PgwireReply {

@@ -155,6 +155,20 @@ pub fn (p PreparedStmt) has_commit_message() bool {
 	return stmt is CommitStatement && stmt.message != none
 }
 
+pub fn (p PreparedStmt) pg_is_read_only_query() bool {
+	stmt := p.stmt
+	return stmt is QueryExpression && !stmt.has_modifying_cte() && stmt.lock.mode == .none
+}
+
+pub fn (mut conn Connection) set_pg_row_lock_wait(enabled bool, elapsed_ms i64) {
+	mut catalog := conn.catalog()
+	if mut backend := catalog.backend {
+		if mut backend is NonBlockingRowLockBackend {
+			backend.set_nonblocking_row_lock_wait(enabled, elapsed_ms)
+		}
+	}
+}
+
 pub fn (mut conn Connection) abort_pg_transaction() {
 	conn.transaction_aborted()
 }
