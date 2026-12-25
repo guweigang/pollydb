@@ -49,6 +49,30 @@ pub fn published_catalog_cache_len() int {
 	return cache.current.len
 }
 
+fn invalidate_published_catalog(root_dir string) {
+	prefix := root_dir + '\x00'
+	mut cache := published_catalog_cache
+	mut evicted := []&PublishedCatalog{}
+	mut mutex := cache.mutex
+	mutex.@lock()
+	mut kept := []string{cap: cache.order.len}
+	for key in cache.order {
+		if key.starts_with(prefix) {
+			if snapshot := cache.current[key] {
+				evicted << snapshot
+			}
+			cache.current.delete(key)
+		} else {
+			kept << key
+		}
+	}
+	cache.order = kept
+	mutex.unlock()
+	for snapshot in evicted {
+		release_published_catalog(snapshot)
+	}
+}
+
 fn catalog_source_version(path string) !CatalogSourceVersion {
 	info := os.stat(path) or {
 		if os.is_not_exist(err) {

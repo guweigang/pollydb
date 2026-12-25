@@ -766,6 +766,7 @@ fn (cli PollyDbCli) usage() string {
   # Engine & Legacy Direct Commands
   polly init [root_dir] [branch]
   polly checkpoint [root_dir] [branch] [mode]
+  polly compact [root_dir]
   polly refresh-index-snapshots [root_dir] [branch]
   polly sync-push [root_dir] [branch] <peer_root_dir> [peer_branch] [policy]
   polly sync-pull [root_dir] [branch] <peer_root_dir> [peer_branch] [policy]
@@ -837,6 +838,7 @@ fn (cli PollyDbCli) usage() string {
 Repository:
   init     Initialize a polly repository if needed and print its status.
   checkpoint  Persist the current durable boundary and print its status.
+  compact     Losslessly reclaim unreachable/duplicate chunks and rebuild compact indexes without modifying any commit history.
   refresh-index-snapshots  Publish the latest sidecar index snapshots without forcing a full checkpoint.
   sync-push  Push one branch into another local polly repository using Polly-Sync.
   sync-pull  Pull one branch from another local polly repository using Polly-Sync.
@@ -1245,6 +1247,9 @@ fn (mut cli PollyDbCli) run() ! {
 	}
 	if command == 'checkpoint' {
 		return cli.run_checkpoint()
+	}
+	if command == 'compact' {
+		return cli.run_compact()
 	}
 	if command == 'refresh-index-snapshots' {
 		return cli.run_refresh_index_snapshots()
@@ -2998,6 +3003,27 @@ fn (mut cli PollyDbCli) run_checkpoint() ! {
 	println('')
 	println(cli_render_fields('Checkpoint', [
 		CliField{'mode', mode_label},
+	]))
+}
+
+fn (mut cli PollyDbCli) run_compact() ! {
+	ctx := cli.resolve_root_context(1, true)!
+	res := storage.compact_repository(ctx.root_dir)!
+	if cli.json_output {
+		println(json2.encode(res))
+		return
+	}
+	println(cli_render_fields('Compact', [
+		CliField{'root_dir', res.root_dir},
+		CliField{'commits', '${res.commits_before} -> ${res.commits_after}'},
+		CliField{'nodes', '${res.nodes_before} -> ${res.nodes_after}'},
+		CliField{'commit_bytes', '${res.commit_bytes_before} -> ${res.commit_bytes_after}'},
+		CliField{'node_bytes', '${res.node_bytes_before} -> ${res.node_bytes_after}'},
+		CliField{'index_bytes', '${res.index_bytes_before} -> ${res.index_bytes_after}'},
+		CliField{'reclaimed_bytes', '${res.reclaimed_bytes}'},
+		CliField{'branches_preserved', '${res.branches_preserved}'},
+		CliField{'tags_preserved', '${res.tags_preserved}'},
+		CliField{'duration_ms', '${res.duration_ms}'},
 	]))
 }
 
