@@ -1422,3 +1422,31 @@ fn test_branch_publication_rechecks_source_from_durable_metadata() ! {
 	assert rejected
 	assert Repository.open_published(writer.path)!.branch('main')!.commit_cid == base.cid
 }
+
+fn test_replay_checkpoint_journal_folds_branch_head_journal_into_meta() ! {
+	cfg := ChunkConfig.default()
+	dir := os.join_path(os.vtmp_dir(), 'pollytree-fold-head-journal-${os.getpid()}-${time.now().unix_nano()}')
+	defer { os.rmdir_all(dir) or {} }
+	tree := repository_fixture_tree(cfg)!
+	mut writer := PersistentRepository.init(dir, 'main')!
+	mut last_cid := ''
+	for i in 0 .. 12 {
+		updated := tree.put(KVPair{
+			key:   'fold-${i}'.bytes()
+			value: 'val-${i}'.bytes()
+		}, cfg)!
+		last_cid = writer.commit_to_branch('main', updated, CommitMeta{
+			message:   'fold-${i}'
+			timestamp: i + 1
+		})!.snapshot.commit.cid
+	}
+	writer.close_without_checkpoint()
+	// Replaying checkpoint.journal must fold all heads into repo.meta and remove
+	// branch_heads.journal so it never grows unbounded across long-running workloads.
+	replay_checkpoint_journal(dir)!
+	assert !os.exists(repository_checkpoint_journal_path(dir))
+	assert !os.exists(repository_branch_head_journal_path(dir))
+	assert branch_head_journal_size(dir) == 0
+	meta_repo := Repository.open(repository_metadata_path(dir))!
+	assert meta_repo.branch('main')!.commit_cid == last_cid
+}

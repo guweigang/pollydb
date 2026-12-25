@@ -492,10 +492,11 @@ fn load_repository_publication(path string, default_branch string, include_catal
 }
 
 fn replay_checkpoint_journal(root_dir string) ! {
-	replay_checkpoint_journal_into(root_dir, repository_nodes_path(root_dir), repository_commits_path(root_dir))!
+	replay_checkpoint_journal_into(root_dir, repository_metadata_path(root_dir),
+		repository_nodes_path(root_dir), repository_commits_path(root_dir))!
 }
 
-fn replay_checkpoint_journal_into(root_dir string, nodes_path string, commits_path string) ! {
+fn replay_checkpoint_journal_into(root_dir string, meta_path string, nodes_path string, commits_path string) ! {
 	path := repository_checkpoint_journal_path(root_dir)
 	if !os.exists(path) {
 		return
@@ -532,8 +533,25 @@ fn replay_checkpoint_journal_into(root_dir string, nodes_path string, commits_pa
 			catalog_from_data(latest_catalog)!
 			atomic_write_bytes(database_catalog_path(root_dir), latest_catalog)!
 		}
-		for head in heads {
-			write_branch_head_journal(root_dir, head.name, head.old_commit_cid, head.new_commit_cid)!
+		if heads.len > 0 {
+			mut repo := if os.exists(meta_path) {
+				Repository.open(meta_path)!
+			} else {
+				Repository.new('main')
+			}
+			replay_branch_head_journal(root_dir, mut repo)!
+			for head in heads {
+				repo.apply_branch_head(head.name, head.new_commit_cid)
+			}
+			repo.persist(meta_path)!
+			fsync_repository_meta(meta_path)!
+			branch_journal_path := repository_branch_head_journal_path(root_dir)
+			if os.exists(branch_journal_path) {
+				os.rm(branch_journal_path)!
+			}
+			for head in heads {
+				notify_main_change(root_dir, head.name, head.old_commit_cid, head.new_commit_cid)
+			}
 		}
 	}
 	os.rm(path) or {}
@@ -722,7 +740,7 @@ pub fn PersistentRepository.open_profiled(path string, node_store_path string, c
 	defer {
 		release_repository_io(mut guard)
 	}
-	replay_checkpoint_journal_into(root_dir, node_store_path, commit_store_path)!
+	replay_checkpoint_journal_into(root_dir, path, node_store_path, commit_store_path)!
 	return open_repository_profiled(path, node_store_path, commit_store_path, default_branch)
 }
 
@@ -1163,7 +1181,7 @@ fn (mut persistent PersistentRepository) write_branch_head_journal(branch_name s
 // appends chunks or checkpoints repository metadata.
 fn (mut persistent PersistentRepository) prepare_repository_checkpoint() ! {
 	root_dir := repository_root_dir_from_metadata_path(persistent.path)
-	replay_checkpoint_journal_into(root_dir, persistent.node_store_path, persistent.commit_store_path)!
+	replay_checkpoint_journal_into(root_dir, persistent.path, persistent.node_store_path, persistent.commit_store_path)!
 	refresh_checkpoint_chunks(mut persistent.node_store.chunks)!
 	refresh_checkpoint_chunks(mut persistent.commit_store.chunks)!
 	persistent.repo = load_repository_heads(persistent.path, persistent.repo.default_branch)!
