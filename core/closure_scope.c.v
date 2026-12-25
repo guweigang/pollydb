@@ -56,6 +56,9 @@ pub fn run_in_closure_scope(work fn ()) {
 		scopes.active.delete(tid)
 		mu.unlock()
 		lt.dispose() or {}
+		// The outer wrapper closure `work` was created before lt.frame(work)
+		// started tracking, so reclaim it explicitly once the frame exits.
+		destroy_closure(voidptr(work))
 	}
 	lt.frame(work) or { work() }
 }
@@ -70,6 +73,9 @@ pub fn without_closure_tracking(work fn ()) {
 	mu.@lock()
 	existing := scopes.active[tid] or {
 		mu.unlock()
+		defer {
+			destroy_closure(voidptr(work))
+		}
 		work()
 		return
 	}
