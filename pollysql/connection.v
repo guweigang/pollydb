@@ -320,11 +320,19 @@ fn (mut backend PollyBackend) commit_repository() ! {
 	pre_root := backend.tx.transaction().current_tree().root.cid
 	had_proof := backend.primary_proof.matches(pre_root, backend.primary_proof.table)
 	proved_table := backend.primary_proof.table
-	committed := backend.tx.commit(mut current, storage.CommitMeta{
+	meta := storage.CommitMeta{
 		author:    if backend.actor == '' { 'sql' } else { backend.actor }
 		message:   backend.commit_message or { 'SQL transaction' }
 		timestamp: time.now().unix()
-	})!
+	}
+	allow_disjoint_rebase := backend.s3_repository == none
+		&& backend.isolation in [.read_committed, .read_uncommitted]
+		&& !backend.sequence_used
+	committed := if allow_disjoint_rebase {
+		backend.tx.commit_rebased_if_disjoint(mut current, meta)!
+	} else {
+		backend.tx.commit(mut current, meta)!
+	}
 	if had_proof {
 		committed_root := committed.update.snapshot.tree.root.cid
 		if committed_root != '' {

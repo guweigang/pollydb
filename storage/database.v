@@ -7200,6 +7200,83 @@ pub fn (scheduler SnapshotReadScheduler) lookup_index_prefix_pair_from_async(lef
 	}
 }
 
+fn tree_row_bytes(tree Tree, key []u8) ([]u8, bool) {
+	pair := tree.get(key) or { return []u8{}, false }
+	return pair.value, true
+}
+
+// commit_rebased_if_disjoint commits normally when the branch head has not
+// moved. Under READ COMMITTED, when a concurrent commit advanced the branch
+// head without changing the catalog or touching any row written by this
+// transaction, it replays the disjoint row write set onto the latest head
+// with full constraint and index validation to avoid false 40001 aborts.
+pub fn (mut session TransactionSession) commit_rebased_if_disjoint(mut database PersistentDatabase, meta CommitMeta) !BranchTypedWorkingSetResult {
+	if session.root_dir != database.root_dir {
+		return error('transaction belongs to a different database')
+	}
+	head := database.branch(session.branch_name)!
+	if head.commit_cid == session.working_set.base_commit_cid
+		|| session.has_catalog_changes()
+		|| session.staged_row_writes_invalidated
+		|| session.staged_row_writes.len == 0
+		|| session.sql_table_load != ''
+		|| database.catalog_dirty
+		|| database.catalog_revision != session.catalog_revision {
+		return session.commit(mut database, meta)
+	}
+	mut fresh := database.open_session(session.branch_name)!.begin_working_set(mut database)!
+	base_tree := session.working_set.base_tree
+	working_tree := session.working_set.tx.current_tree()
+	fresh_tree := fresh.working_set.base_tree
+	mut seen := map[string]bool{}
+	mut unique_ops := []TypedWriteOp{cap: session.staged_row_writes.len}
+	for op in session.staged_row_writes {
+		id := op.table_name + '\x00' + op.primary_key.bytestr()
+		if id !in seen {
+			seen[id] = true
+			unique_ops << op
+		}
+	}
+	mut rebased := TypedWriteSet.new()
+	mut codecs := map[string]TypedRowCodec{}
+	for op in unique_ops {
+		spec := fresh.table_spec(op.table_name) or {
+			return error_with_code('40001: table changed during concurrent transaction: ${op.table_name}',
+				40001)
+		}
+		row_key := database_table_row_key(spec.table.storage_name(), op.primary_key)
+		base_raw, base_ok := tree_row_bytes(base_tree, row_key)
+		fresh_raw, fresh_ok := tree_row_bytes(fresh_tree, row_key)
+		if base_ok != fresh_ok || base_raw != fresh_raw {
+			return error_with_code('40001: concurrent update modified target row in ${op.table_name}',
+				40001)
+		}
+		final_raw, final_ok := tree_row_bytes(working_tree, row_key)
+		if !base_ok && !final_ok {
+			continue
+		}
+		if final_ok {
+			codec := codecs[op.table_name] or {
+				c := TypedRowCodec.new(spec.table)
+				codecs[op.table_name] = c
+				c
+			}
+			row := codec.decode(final_raw)!
+			rebased.put(op.table_name, op.primary_key, row)
+		} else {
+			rebased.delete(op.table_name, op.primary_key)
+		}
+	}
+	if rebased.len() == 0 {
+		return session.commit(mut database, meta)
+	}
+	fresh.apply_write_set(rebased, ChunkConfig.default())!
+	result := fresh.commit(mut database, meta)!
+	session.staged_row_writes.clear()
+	session.staged_row_writes_invalidated = false
+	return result
+}
+
 pub fn (mut session TransactionSession) commit(mut database PersistentDatabase, meta CommitMeta) !BranchTypedWorkingSetResult {
 	return session.commit_with_multipart_receipt(mut database, meta, none)
 }

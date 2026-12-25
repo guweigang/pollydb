@@ -45,7 +45,7 @@ fn test_sql_writes_share_branch_with_native_storage() ! {
 	assert query.next() == none
 	first.query('ROLLBACK')!
 
-	first.query('START TRANSACTION')!
+	first.query('START TRANSACTION ISOLATION LEVEL SERIALIZABLE')!
 	first.query("INSERT INTO items (id, name) VALUES (2, 'first')")!
 	other.query("INSERT INTO items (id, name) VALUES (3, 'other')")!
 	first.query('COMMIT') or {
@@ -74,7 +74,7 @@ fn test_sql_writes_share_branch_with_native_storage() ! {
 	assert native.get_row(mut reopened, 'items', 'legacy-id'.bytes())!.data.get('name')! == storage.ColumnValue('sql')
 	assert native.scan_table(mut reopened, 'items', 0)!.len == 1
 
-	first.query('BEGIN')!
+	first.query('BEGIN ISOLATION LEVEL SERIALIZABLE')!
 	first.query("INSERT INTO items VALUES (4, 'staged')")!
 	mut from_native := storage.TypedRowData.new()
 	from_native.set('id', i64(5))
@@ -138,7 +138,7 @@ fn test_sql_and_native_conflicting_commits_publish_only_one_head() ! {
 	defer {
 		sql_conn.close()
 	}
-	sql_conn.query('BEGIN')!
+	sql_conn.query('BEGIN ISOLATION LEVEL SERIALIZABLE')!
 	sql_conn.query('INSERT INTO items VALUES (1)')!
 
 	ready := chan bool{cap: 1}
