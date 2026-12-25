@@ -165,3 +165,84 @@ fn test_select_for_update_concurrent_invite_code_read_committed_and_serializable
 	err_code := worker2.wait()
 	assert err_code == vsql.sqlstate_to_int('40001')
 }
+
+fn test_nonblocking_row_lock_detects_commit_across_expired_handoff() ! {
+	mut bucket := &SqlRowLockBucket{}
+	scope := 'test-handoff-seq'
+	lk := 'docs\x00doc_0000'
+	mut backend_a := PollyBackend{
+		root_dir:              scope
+		branch:                'main'
+		lock_owner_id:         101
+		nonblocking_lock_wait: true
+	}
+	mut backend_b := PollyBackend{
+		root_dir:              scope
+		branch:                'main'
+		lock_owner_id:         102
+		nonblocking_lock_wait: true
+	}
+	mut backend_c := PollyBackend{
+		root_dir:              scope
+		branch:                'main'
+		lock_owner_id:         103
+		nonblocking_lock_wait: true
+	}
+	// Put our dedicated bucket into registry for this isolated scope.
+	mut reg := sql_row_locks
+	mut rmu := reg.mutex
+	rmu.@lock()
+	reg.buckets['dir:' + scope + ':main'] = bucket
+	rmu.unlock()
+	defer {
+		rmu.@lock()
+		reg.buckets.delete('dir:' + scope + ':main')
+		rmu.unlock()
+	}
+
+	// A acquires lock, B enqueues behind A.
+	assert backend_a.acquire_row_locks('docs', ['doc_0000'.bytes()], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	})! == .acquired
+	mut b_yielded := false
+	backend_b.acquire_row_locks('docs', ['doc_0000'.bytes()], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	}) or {
+		assert err.code() == vsql.row_lock_yield_code
+		b_yielded = true
+	}
+	assert b_yielded
+
+	// A commits and passes handoff baton to B.
+	backend_a.release_row_locks(true)
+
+	// C arrives while B holds the active handoff baton -> C yields behind B.
+	mut c_yielded := false
+	backend_c.acquire_row_locks('docs', ['doc_0000'.bytes()], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	}) or {
+		assert err.code() == vsql.row_lock_yield_code
+		c_yielded = true
+	}
+	assert c_yielded
+
+	// Simulate B's handoff window expiring, then A committing again (or B never committing).
+	// Even if C had recorded B as handoff_blocked_by, any commit since C started waiting
+	// must trigger .snapshot_stale before C acquires the lock.
+	bucket.handoff_deadline_ns[lk] = 0
+	bucket.record_lock_commit(lk)
+	outcome := backend_c.acquire_row_locks('docs', ['doc_0000'.bytes()], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	})!
+	assert outcome == .snapshot_stale
+	// Immediately after refreshing snapshot, C re-attempts and acquires cleanly.
+	assert backend_c.acquire_row_locks('docs', ['doc_0000'.bytes()], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	})! == .acquired
+	backend_c.release_row_locks(true)
+}

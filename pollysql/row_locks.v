@@ -8,15 +8,19 @@ import vsql
 struct SqlRowLockBucket {
 	mutex &sync.Mutex = sync.new_mutex()
 mut:
-	locks               map[string]u64
-	waiters             map[u64]u64
-	last_waiter_holder  map[u64]u64
-	owner_keys          map[u64][]string
-	owner_committed     map[u64]bool
-	wait_queues         map[string][]u64
-	owner_waiting_key   map[u64]string
-	handoff_owner       map[string]u64
-	handoff_deadline_ns map[string]i64
+	locks                 map[string]u64
+	waiters               map[u64]u64
+	last_waiter_holder    map[u64]u64
+	owner_keys            map[u64][]string
+	owner_committed       map[u64]bool
+	wait_queues           map[string][]u64
+	owner_waiting_key     map[u64]string
+	handoff_owner         map[string]u64
+	handoff_deadline_ns   map[string]i64
+	global_commit_seq     u64
+	evicted_commit_seq    u64
+	lock_commit_seq       map[string]u64
+	owner_wait_commit_seq map[u64]u64
 }
 
 @[heap]
@@ -39,7 +43,21 @@ pub fn row_lock_bucket_count() int {
 
 const row_lock_wait_timeout = 30 * time.second
 const row_lock_wait_timeout_ms = i64(30_000)
-const row_lock_handoff_window_ns = i64(25_000_000)
+const row_lock_handoff_window_ns = i64(40_000_000)
+
+fn (bucket &SqlRowLockBucket) current_lock_commit_seq(lk string) u64 {
+	return bucket.lock_commit_seq[lk] or { bucket.evicted_commit_seq }
+}
+
+fn (mut bucket SqlRowLockBucket) record_lock_commit(lk string) {
+	bucket.global_commit_seq++
+	if bucket.lock_commit_seq.len > 8192 {
+		// Compact old idle entries without ever allowing sequence numbers to go backwards.
+		bucket.evicted_commit_seq = bucket.global_commit_seq
+		bucket.lock_commit_seq.clear()
+	}
+	bucket.lock_commit_seq[lk] = bucket.global_commit_seq
+}
 
 fn row_lock_wait_token(scope string, lk string, owner u64) string {
 	return '${scope}\x00${lk}\x00${owner}'
@@ -165,6 +183,9 @@ fn (mut backend PollyBackend) release_row_locks(committed bool) {
 			if holder := bucket.locks[k] {
 				if holder == owner {
 					bucket.locks.delete(k)
+					if committed {
+						bucket.record_lock_commit(k)
+					}
 					bucket.handoff_next(scope, k, now_ns, mut backend.released_lock_keys)
 				}
 			}
@@ -173,6 +194,7 @@ fn (mut backend PollyBackend) release_row_locks(committed bool) {
 	}
 	bucket.waiters.delete(owner)
 	bucket.last_waiter_holder.delete(owner)
+	bucket.owner_wait_commit_seq.delete(owner)
 	if bucket.owner_committed.len > 4096 {
 		bucket.owner_committed.clear()
 	}
@@ -231,29 +253,6 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 
 	mut newly_acquired := []string{}
 	deadline := time.now().add(row_lock_wait_timeout)
-	if backend.nonblocking_lock_wait {
-		mut mu := bucket.mutex
-		mu.@lock()
-		if prev_holder := bucket.last_waiter_holder[owner] {
-			mut still_held_by_prev := false
-			for lk in lock_keys {
-				if (bucket.locks[lk] or { u64(0) }) == prev_holder {
-					still_held_by_prev = true
-					break
-				}
-			}
-			if !still_held_by_prev {
-				committed := bucket.owner_committed[prev_holder] or { false }
-				bucket.last_waiter_holder.delete(owner)
-				bucket.waiters.delete(owner)
-				if committed {
-					mu.unlock()
-					return .snapshot_stale
-				}
-			}
-		}
-		mu.unlock()
-	}
 	for lk in lock_keys {
 		for {
 			mut mu := bucket.mutex
@@ -288,6 +287,25 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 				}
 			}
 			if (holder == 0 && handoff_blocked_by == 0) || holder == owner {
+				// Before taking the lock after waiting, verify whether ANY prior
+				// holder committed this row since we started waiting (even across
+				// multiple commits or expired handoffs). Keep our handoff baton
+				// while vsql refreshes the READ COMMITTED snapshot immediately.
+				if holder == 0 && backend.nonblocking_lock_wait {
+					if seen_seq := bucket.owner_wait_commit_seq[owner] {
+						cur_seq := bucket.current_lock_commit_seq(lk)
+						if cur_seq > seen_seq {
+							rollback_partial_locks(mut bucket, owner, newly_acquired)
+							bucket.owner_wait_commit_seq[owner] = cur_seq
+							bucket.handoff_owner[lk] = owner
+							bucket.handoff_deadline_ns[lk] = now_ns + row_lock_handoff_window_ns
+							bucket.waiters.delete(owner)
+							bucket.last_waiter_holder.delete(owner)
+							mu.unlock()
+							return .snapshot_stale
+						}
+					}
+				}
 				if holder == 0 {
 					bucket.locks[lk] = owner
 					bucket.owner_keys[owner] << lk
@@ -296,6 +314,7 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 				bucket.remove_waiter(lk, owner)
 				bucket.waiters.delete(owner)
 				bucket.last_waiter_holder.delete(owner)
+				bucket.owner_wait_commit_seq.delete(owner)
 				mu.unlock()
 				break
 			}
@@ -305,10 +324,14 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 					bucket.remove_waiter(lk, owner)
 					bucket.waiters.delete(owner)
 					bucket.last_waiter_holder.delete(owner)
+					bucket.owner_wait_commit_seq.delete(owner)
 					mu.unlock()
 					return error_with_code('lock wait timeout exceeded', vsql.sqlstate_to_int('55P03'))
 				}
 				rollback_partial_locks(mut bucket, owner, newly_acquired)
+				if owner !in bucket.owner_wait_commit_seq {
+					bucket.owner_wait_commit_seq[owner] = bucket.current_lock_commit_seq(lk)
+				}
 				bucket.enqueue_waiter(lk, owner)
 				bucket.waiters[owner] = handoff_blocked_by
 				bucket.last_waiter_holder[owner] = handoff_blocked_by
@@ -322,6 +345,7 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 				bucket.remove_waiter(lk, owner)
 				bucket.waiters.delete(owner)
 				bucket.last_waiter_holder.delete(owner)
+				bucket.owner_wait_commit_seq.delete(owner)
 				mu.unlock()
 				return error_with_code('could not obtain lock on row in relation "${table_name}"',
 					vsql.sqlstate_to_int('55P03'))
@@ -331,6 +355,7 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 				bucket.remove_waiter(lk, owner)
 				bucket.waiters.delete(owner)
 				bucket.last_waiter_holder.delete(owner)
+				bucket.owner_wait_commit_seq.delete(owner)
 				mu.unlock()
 				return .skipped
 			}
@@ -339,6 +364,7 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 				bucket.remove_waiter(lk, owner)
 				bucket.waiters.delete(owner)
 				bucket.last_waiter_holder.delete(owner)
+				bucket.owner_wait_commit_seq.delete(owner)
 				mu.unlock()
 				return error_with_code('deadlock detected', vsql.sqlstate_to_int('40P01'))
 			}
@@ -348,10 +374,14 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 					bucket.remove_waiter(lk, owner)
 					bucket.waiters.delete(owner)
 					bucket.last_waiter_holder.delete(owner)
+					bucket.owner_wait_commit_seq.delete(owner)
 					mu.unlock()
 					return error_with_code('lock wait timeout exceeded', vsql.sqlstate_to_int('55P03'))
 				}
 				rollback_partial_locks(mut bucket, owner, newly_acquired)
+				if owner !in bucket.owner_wait_commit_seq {
+					bucket.owner_wait_commit_seq[owner] = bucket.current_lock_commit_seq(lk)
+				}
 				bucket.enqueue_waiter(lk, owner)
 				bucket.waiters[owner] = holder
 				bucket.last_waiter_holder[owner] = holder
