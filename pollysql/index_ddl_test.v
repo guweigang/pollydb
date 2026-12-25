@@ -101,3 +101,34 @@ fn test_index_ddl_is_schema_scoped_and_detects_catalog_conflicts() ! {
 	assert db.table_spec('NOTES')!.indexes.len == 0
 	db.close()!
 }
+
+fn test_composite_varchar_prefix_ordered_desc_index_scan() ! {
+	root := os.join_path(os.temp_dir(), 'pollysql-composite-varchar-${os.getpid()}-${time.now().unix_nano()}')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut db := storage.PersistentDatabase.init(root, 'main')!
+	db.close()!
+	mut sql := open(root, 'main', 'main')!
+	defer {
+		sql.close()
+	}
+
+	sql.query_script("CREATE TABLE fn_logs (log_id VARCHAR(64) PRIMARY KEY, env_id VARCHAR(64) NOT NULL, created_ms BIGINT NOT NULL); CREATE INDEX fn_logs_env_idx ON fn_logs (env_id, created_ms DESC); INSERT INTO fn_logs VALUES ('a', 'e1', 100), ('b', 'e10', 999), ('c', 'e1', 300), ('d', 'e1', 200), ('e', 'e2', 500);")!
+
+	mut plan_rows := sql.query("EXPLAIN SELECT log_id, created_ms FROM fn_logs WHERE env_id = 'e1' ORDER BY created_ms DESC LIMIT 2")!
+	mut plan_lines := []string{}
+	for row in plan_rows {
+		plan_lines << row.get_string('EXPLAIN')!
+	}
+	plan_text := plan_lines.join('\n')
+	assert plan_text.contains('COMPOSITE INDEX'), 'expected COMPOSITE INDEX in plan:\n${plan_text}'
+	assert plan_text.contains('ORDERED DESC'), 'expected ORDERED DESC in plan:\n${plan_text}'
+
+	mut rows := sql.query("SELECT log_id, created_ms FROM fn_logs WHERE env_id = 'e1' ORDER BY created_ms DESC LIMIT 2")!
+	mut got := []string{}
+	for row in rows {
+		got << '${row.get_string('LOG_ID')!}:${row.get_int('CREATED_MS')!}'
+	}
+	assert got == ['c:300', 'd:200'], 'unexpected ordered rows: ${got}'
+}

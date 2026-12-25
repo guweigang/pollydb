@@ -7,8 +7,16 @@ fn (mut backend PollyBackend) add_composite_scans(spec storage.TypedTableSpec, l
 	mut predicates := []storage.IndexRangePredicate{}
 	for equality in request.equalities {
 		i := labels.index(equality.column)
-		if i >= 0 && spec.table.columns[i].typ == .i64_ {
-			predicates << storage.IndexRangePredicate{ column: spec.table.columns[i].name, op: 'eq', value: equality.value.int_value() }
+		if i < 0 {
+			continue
+		}
+		col := spec.table.columns[i]
+		if col.typ == .i64_ {
+			predicates << storage.IndexRangePredicate{ column: col.name, op: 'eq', value: equality.value.int_value() }
+		} else if col.typ == .string_ && !col.fixed_characters
+			&& col.sql_temporal_kind == .none && col.sql_fixed_kind == .none
+			&& equality.value.typ.typ in [.is_varchar, .is_character] {
+			predicates << storage.IndexRangePredicate{ column: col.name, op: 'eq', value: equality.value.string_value() }
 		}
 	}
 	for bound in request.ranges {

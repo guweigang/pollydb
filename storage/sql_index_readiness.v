@@ -26,7 +26,12 @@ fn qualifies_sql_equality_index(spec TypedTableSpec, index SchemaIndexDef) bool 
 	if index.is_field_selector() {
 		return index.field_selector_plugin() == 'markdown'
 	}
-	return column.typ == .i64_
+	if column.typ == .i64_ {
+		return true
+	}
+	return index.is_composite() && column.typ == .string_
+		&& !column.fixed_characters && column.sql_temporal_kind == .none
+		&& column.sql_fixed_kind == .none
 }
 
 fn has_sql_index_proof(commit Commit, name string) bool {
