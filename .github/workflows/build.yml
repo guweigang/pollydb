@@ -24,10 +24,10 @@ env:
   RELEASE_TAG: ${{ inputs.release_tag }}
   # Keep the V compiler and its bootstrap snapshot in sync across local dev, CI, and releases.
   V_REPO: https://github.com/guweigang/vlang.git
-  V_REF: local-dev
-  VC_REVISION: abf95ad78ecf8e00914b1317e80f29ca43d23285
+  V_REF: c847bed67ec8a0da87debf717ff75943406f9c4c
+  VC_REVISION: 71200b9f9c2cd400a6e6c7161642040bb81cabc8
   RELEASE_VMARKDOWN_REVISION: 599fbc89eb45c9c89a2297b45cdd46bc72012134
-  RELEASE_UI_REVISION: e913a50531b26799bc9bd5a0dd1990c546816024
+  RELEASE_UI_REVISION: 765ff3dc4f543a30fe1f1e1f7963c7ee4bb5c21c
 
 jobs:
   test:
@@ -432,8 +432,6 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then modules="$(cygpath -u "$modules")"; fi
           mkdir -p "$modules/ui"
           cp -R .ci-deps/ui/. "$modules/ui/"
-          # The pinned V compiler predates this opt-in for -ownership builds.
-          sed '/^[[:space:]]*value_semantics: true[[:space:]]*$/d' .ci-deps/ui/v.mod > "$modules/ui/v.mod"
           mkdir -p build/release-notices/ui
           cp .ci-deps/ui/LICENSE build/release-notices/ui/
 
