@@ -22,9 +22,10 @@ permissions:
 env:
   USEARCH_VERSION: v2.26.0
   RELEASE_TAG: ${{ inputs.release_tag }}
-  # Keep the V compiler and its bootstrap snapshot in sync across CI and releases.
-  VC_REVISION: 3514d2f0a91d0fb3c1ea44e6c9bf556853aea9b4
-  V_REVISION: 4f9b594405bf9466a3d44d0637765600b0c17f49
+  # Keep the V compiler and its bootstrap snapshot in sync across local dev, CI, and releases.
+  V_REPO: https://github.com/guweigang/vlang.git
+  V_REF: local-dev
+  VC_REVISION: abf95ad78ecf8e00914b1317e80f29ca43d23285
   RELEASE_VMARKDOWN_REVISION: 599fbc89eb45c9c89a2297b45cdd46bc72012134
   RELEASE_UI_REVISION: e913a50531b26799bc9bd5a0dd1990c546816024
 
@@ -102,14 +103,14 @@ jobs:
         run: |
           set -euo pipefail
           git init "${RUNNER_TEMP}/v"
-          git -C "${RUNNER_TEMP}/v" fetch --depth=1 https://github.com/vlang/v.git "$V_REVISION"
+          git -C "${RUNNER_TEMP}/v" fetch --depth=1 "$V_REPO" "$V_REF"
           git -C "${RUNNER_TEMP}/v" checkout --detach FETCH_HEAD
           cd "$RUNNER_TEMP/v"
+          git rev-parse HEAD
           git init vc
           git -C vc fetch --depth=1 https://github.com/vlang/vc.git "$VC_REVISION"
           git -C vc checkout --detach FETCH_HEAD
-          make latest_tcc latest_legacy
-          if ! make local=1; then
+          if ! make v; then
             echo "V make failed after bootstrap; checking whether the compiler binary was produced" >&2
             test -x "${RUNNER_TEMP}/v/v"
           fi
@@ -129,10 +130,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $installRoot = Join-Path $env:RUNNER_TEMP 'vlang'
           git init $installRoot
-          git -C $installRoot fetch --depth=1 https://github.com/vlang/v.git $env:V_REVISION
+          git -C $installRoot fetch --depth=1 $env:V_REPO $env:V_REF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $installRoot checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $installRoot rev-parse HEAD
           $makev = Join-Path $installRoot 'makev.bat'
           $makevContent = Get-Content -Raw $makev
           if ($makevContent -notmatch '-lbcrypt') {
