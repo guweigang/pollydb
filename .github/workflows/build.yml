@@ -110,7 +110,8 @@ jobs:
           git init vc
           git -C vc fetch --depth=1 https://github.com/vlang/vc.git "$VC_REVISION"
           git -C vc checkout --detach FETCH_HEAD
-          if ! make v; then
+          make latest_tcc latest_legacy
+          if ! make local=1; then
             echo "V make failed after bootstrap; checking whether the compiler binary was produced" >&2
             test -x "${RUNNER_TEMP}/v/v"
           fi
