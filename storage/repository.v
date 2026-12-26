@@ -1186,7 +1186,9 @@ fn (mut persistent PersistentRepository) prepare_repository_checkpoint() ! {
 	refresh_checkpoint_chunks(mut persistent.commit_store.chunks)!
 	persistent.repo = load_repository_heads(persistent.path, persistent.repo.default_branch)!
 	persistent.branch_head_journal_bytes = branch_head_journal_size(root_dir)
-	persistent.meta_dirty = persistent.meta_dirty || persistent.branch_head_journal_bytes > 0
+	// replay_checkpoint_journal_into folds committed heads directly into repo.meta;
+	// metadata is only dirty if an unmerged branch-head journal remains or repo.meta does not exist yet.
+	persistent.meta_dirty = persistent.branch_head_journal_bytes > 0 || !os.exists(persistent.path)
 	persistent.checkpoint_journal_bytes = 0
 }
 
