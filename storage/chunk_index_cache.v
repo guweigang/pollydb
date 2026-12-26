@@ -191,10 +191,12 @@ fn (mut store ChunkStore) load_index_snapshot() !bool {
 		}
 	}
 	mut base_file := os.open(path)!
-	defer { base_file.close() }
 	base_size := os.file_size(path)
 	delta_data := if os.exists(delta_path) { os.read_bytes(delta_path) or { []u8{} } } else { []u8{} }
-	if store.decode_index_snapshot_streaming(mut base_file, base_size, delta_data) {
+	valid := store.decode_index_snapshot_streaming(mut base_file, base_size, delta_data)
+	// Windows cannot remove the index while this read handle is open.
+	base_file.close()
+	if valid {
 		return true
 	}
 	os.rm(path) or {}
