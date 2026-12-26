@@ -150,11 +150,6 @@ fn (mut store ChunkStore) load_index_snapshot() !bool {
 					store.index_delta_write_offset = snapshot.write_offset
 					return true
 				}
-				data := file.read_bytes(int(version.size))
-				after := chunk_index_file_version(file.fd) or { return false }
-				if after != version || u64(data.len) != version.size {
-					return false
-				}
 				mut delta_data := []u8{}
 				if has_delta {
 					if mut df := delta_file_opt {
@@ -165,12 +160,21 @@ fn (mut store ChunkStore) load_index_snapshot() !bool {
 						}
 					}
 				}
-				if !store.decode_index_snapshot(data, delta_data) {
+				if !store.decode_index_snapshot_streaming(mut file, version.size, delta_data) {
+					// If the file changed concurrently during streaming read, fall back cleanly without deleting it.
+					after_err := chunk_index_file_version(file.fd) or { return false }
+					if after_err != version {
+						return false
+					}
 					// Recovery opens are serialized by the repository I/O lock.
 					os.rm(path) or {}
 					if os.exists(delta_path) {
 						os.rm(delta_path) or {}
 					}
+					return false
+				}
+				after := chunk_index_file_version(file.fd) or { return false }
+				if after != version {
 					return false
 				}
 				cache_chunk_index(path, &ChunkIndexSnapshot{
@@ -186,9 +190,11 @@ fn (mut store ChunkStore) load_index_snapshot() !bool {
 			}
 		}
 	}
-	base_data := os.read_bytes(path)!
+	mut base_file := os.open(path)!
+	defer { base_file.close() }
+	base_size := os.file_size(path)
 	delta_data := if os.exists(delta_path) { os.read_bytes(delta_path) or { []u8{} } } else { []u8{} }
-	if store.decode_index_snapshot(base_data, delta_data) {
+	if store.decode_index_snapshot_streaming(mut base_file, base_size, delta_data) {
 		return true
 	}
 	os.rm(path) or {}

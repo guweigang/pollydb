@@ -493,3 +493,66 @@ fn test_chunk_store_delta_index_append_cache_and_recovery() {
 	recovered.close()
 	assert !os.exists(delta_path)
 }
+
+fn test_chunk_store_streaming_index_multi_batch_roundtrip_and_noscan() {
+	root := os.join_path(os.vtmp_dir(), 'polly-chunk-stream-idx-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or {} }
+	path := os.join_path(root, 'nodes')
+
+	// Write > 2 streaming batches (2048 * 2 + 417 = 4513 records) to exercise
+	// multi-batch streaming CRC32, staging write, streaming read, and recovery_status.
+	total := chunk_store_index_stream_batch_records * 2 + 417
+	mut writer := ChunkStore.open(path) or { panic(err) }
+	mut payloads := []ChunkPayload{cap: total}
+	for i in 0 .. total {
+		payloads << ChunkPayload{
+			cid:  'stream-${i:06d}-cid'.bytes()
+			data: 'val-${i}'.bytes()
+		}
+	}
+	_ = writer.put_many_streaming(payloads) or { panic(err) }
+	writer.checkpoint() or { panic(err) }
+	writer.close_without_checkpoint()
+
+	status := ChunkStore.recovery_status(path) or { panic(err) }
+	assert status.index_snapshot_exists
+	assert status.index_snapshot_valid
+	assert status.index_entries == total
+
+	// Force cache miss to exercise streaming decode directly from disk.
+	invalidate_chunk_index_cache(path)
+	mut reader := ChunkStore.open(path) or { panic(err) }
+	assert !reader.index_dirty
+	assert reader.index_base.len == total
+	$if gcboehm_opt ? {
+		assert reader.index_base.flags.has(.noscan_data)
+	}
+	for idx in [0, 1, chunk_store_index_stream_batch_records - 1, chunk_store_index_stream_batch_records,
+		total - 1] {
+		got := reader.get('stream-${idx:06d}-cid'.bytes()) or { panic(err) }
+		assert got == 'val-${idx}'.bytes()
+	}
+	reader.close_without_checkpoint()
+
+	// Flip a byte deep inside the 2nd streaming batch and verify CRC32 detects corruption.
+	idx_path := chunk_store_index_path(path)
+	mut raw := os.read_bytes(idx_path) or { panic(err) }
+	flip_pos := 24 + chunk_store_index_stream_batch_records * 28 + 100
+	raw[flip_pos] ^= u8(0x01)
+	os.write_bytes(idx_path, raw) or { panic(err) }
+
+	bad_status := ChunkStore.recovery_status(path) or { panic(err) }
+	assert !bad_status.index_snapshot_valid
+
+	invalidate_chunk_index_cache(path)
+	mut healed := ChunkStore.open(path) or { panic(err) }
+	assert healed.index_dirty
+	assert healed.get('stream-000000-cid'.bytes()) or { panic(err) } == 'val-0'.bytes()
+	assert healed.get('stream-${total - 1:06d}-cid'.bytes()) or { panic(err) } == 'val-${total - 1}'.bytes()
+	healed.close()
+
+	healed_status := ChunkStore.recovery_status(path) or { panic(err) }
+	assert healed_status.index_snapshot_valid
+	assert healed_status.index_entries == total
+}
