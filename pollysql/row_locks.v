@@ -60,7 +60,7 @@ fn (mut bucket SqlRowLockBucket) record_lock_commit(lk string) {
 }
 
 fn row_lock_wait_token(scope string, lk string, owner u64) string {
-	return '${scope}\x00${lk}\x00${owner}'
+	return '${scope}|${lk}|${owner}'
 }
 
 fn (mut bucket SqlRowLockBucket) enqueue_waiter(lk string, owner u64) {
@@ -115,7 +115,7 @@ fn (mut bucket SqlRowLockBucket) handoff_next(scope string, lk string, now_ns i6
 	}
 	bucket.handoff_owner.delete(lk)
 	bucket.handoff_deadline_ns.delete(lk)
-	full_key := scope + '\x00' + lk
+	full_key := '${scope}|${lk}'
 	if full_key !in released {
 		released << full_key
 	}
@@ -244,7 +244,9 @@ fn (mut backend PollyBackend) acquire_row_locks(table_name string, keys [][]u8, 
 	mut bucket := reg.bucket(scope)
 	mut lock_keys := []string{cap: keys.len}
 	for k in keys {
-		lk := table_name + '\x00' + k.bytestr()
+		// Hex-encode raw primary-key bytes so lock tokens remain strictly valid
+		// UTF-8/ASCII when serialized across the JSON pgwire bridge.
+		lk := table_name + ':' + k.hex()
 		if lk !in lock_keys {
 			lock_keys << lk
 		}

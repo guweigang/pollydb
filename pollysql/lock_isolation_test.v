@@ -169,7 +169,7 @@ fn test_select_for_update_concurrent_invite_code_read_committed_and_serializable
 fn test_nonblocking_row_lock_detects_commit_across_expired_handoff() ! {
 	mut bucket := &SqlRowLockBucket{}
 	scope := 'test-handoff-seq'
-	lk := 'docs\x00doc_0000'
+	lk := 'docs:' + 'doc_0000'.bytes().hex()
 	mut backend_a := PollyBackend{
 		root_dir:              scope
 		branch:                'main'
@@ -245,4 +245,28 @@ fn test_nonblocking_row_lock_detects_commit_across_expired_handoff() ! {
 		wait: .wait
 	})! == .acquired
 	backend_c.release_row_locks(true)
+
+	// Binary non-UTF-8 keys must still produce strictly ASCII-safe lock tokens for JSON bridge.
+	raw_bin_key := [u8(0x80), 0xff, 0x00, 0xfe]
+	assert backend_a.acquire_row_locks('bin_tbl', [raw_bin_key], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	})! == .acquired
+	backend_b.acquire_row_locks('bin_tbl', [raw_bin_key], vsql.RowLockClause{
+		mode: .update
+		wait: .wait
+	}) or {}
+	wait_tok := backend_b.last_yielded_row_lock_key()
+	assert wait_tok.contains('80ff00fe')
+	for ch in wait_tok.bytes() {
+		assert ch >= 0x20 && ch < 0x7f
+	}
+	backend_a.release_row_locks(true)
+	released := backend_a.take_released_row_lock_keys()
+	assert released.len > 0
+	for tok in released {
+		for ch in tok.bytes() {
+			assert ch >= 0x20 && ch < 0x7f
+		}
+	}
 }
