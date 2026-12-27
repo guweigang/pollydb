@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>会话档案 · PollyDB</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px/1.65 system-ui,sans-serif;color:#202826;background:#fff}
+header,main>*,footer{padding:20px 24px}header{display:flex;align-items:center;gap:14px;border-bottom:1px solid #dde4e0}
+header strong{font-size:20px;color:#106650}header small{margin-left:auto}
+main{display:grid;grid-template-columns:230px minmax(0,1fr) 335px;min-height:calc(100vh - 74px)}
+nav,aside{background:#f7f9f8}nav{border-right:1px solid #dde4e0}aside{border-left:1px solid #dde4e0}
+h1,h2,h3,p{margin:0 0 12px}h1{font-size:23px}h2{font-size:17px}h3{font-size:14px;margin-top:24px}small,time{color:#63756f;font-size:13px}
+button,textarea{font:inherit;color:inherit}button{cursor:pointer;background:none;border:0;padding:7px 10px;border-radius:5px}
+button:hover{background:#edf2ef}button.on{background:#dff1e9;color:#075943}
+nav button,article button{display:block;text-align:left;width:100%;margin:6px 0}
+article{margin:6px 0;padding-left:14px;border-left:2px solid #d9e3de}
+section>article{border:0;padding:0}article button{padding:14px;overflow-wrap:anywhere}
+article b{display:inline-grid;place-items:center;width:32px;height:32px;border-radius:50%;background:#e4e5fb;color:#4f4687;margin-right:10px}
+article span{display:block;margin:6px 0 0 42px;white-space:pre-wrap}
+aside p{white-space:pre-wrap;overflow-wrap:anywhere}aside div{border-top:1px solid #dae2de;padding:12px 0}
+blockquote{margin:0;border-left:3px solid #c07c28;background:#fff5e4;padding:12px;overflow-wrap:anywhere}
+form{margin-top:24px;border-top:1px solid #dde4e0;padding-top:14px}
+textarea{width:100%;display:block;padding:10px;border:1px solid #b3c9bf;border-radius:6px;resize:vertical;margin:12px 0}
+button[type=submit]{background:#08614d;color:white;padding:8px 22px}#notice{color:#ab3727}
+@media(max-width:970px){main{grid-template-columns:1fr}main>*{min-width:0;padding:16px}nav button{display:inline-block;width:auto}nav h3{margin-top:6px}article{padding-left:6px}article span{margin-left:0}header small{display:none}}
+</style>
+<header><strong>PollyDB</strong>会话档案<small>本地示例 · 临时数据库</small></header>
+<main>
+<nav id="nav"></nav>
+<section><h1 id="title"></h1><small id="summary"></small><div id="list"></div>
+<form id="compose"><button type="button" id="reply">回复</button><button type="button" id="edit">编辑原文</button>
+<textarea maxlength="500" required rows="3" aria-label="消息"></textarea><button type="submit">发送回复</button> <small id="notice" role="status"></small></form>
+</section>
+<aside id="detail" aria-live="polite"></aside>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+let state,selected='3',mode='reply',thread=null,revision=0;
+const msg=id=>state.messages.find(m=>m.id===id);
+function setMode(next){
+ mode=next;
+ $('#edit').hidden=msg(selected).actor_id!=='1';
+ $('#edit').className=next==='edit'?'on':'';
+ $('#reply').className=next==='reply'?'on':'';
+ $('textarea').value=next==='edit'?msg(selected).body:'';
+ $('textarea').placeholder='回复 '+msg(selected).display_name;
+ $('button[type=submit]').textContent=next==='edit'?'保存修改':'发送回复';
+}
+async function call(action,id,text){
+ const res=await fetch('/message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,cid:state.cid,action,text})});
+ if(!res.ok)throw Error(res.status===409?'会话已变化，请刷新后再试。':'操作失败，请检查输入。');
+ return res.json();
+}
+function renderMessage(m,depth=0){
+ const branch=state.threads.find(x=>x.id===thread);
+ const kids=state.messages.filter(x=>x.reply_to===m.id&&(!branch||branch.ids.includes(x.id)));
+ return '<article><button data-id="'+m.id+'" class="'+(m.id===selected?'on':'')+'"><b>'+esc(m.display_name[0])+'</b><strong>'+esc(m.display_name)+'</strong> <small>'+(m.kind==='bot'?'BOT · ':'')+'#'+m.id+(m.reply_to?' 回复 #'+m.reply_to:'')+'</small><span>'+esc(m.body)+'</span></button>'+
+ kids.map(k=>depth<3?renderMessage(k,depth+1):renderMessage(k,depth+1).replace(/^<article>|<[/]article>$/g,'')).join('')+'</article>';
+}
+async function show(id){
+ const token=++revision;
+ selected=id;
+ const m=msg(id),c=state.channels.find(x=>x.id===m.conversation_id);
+ const t=state.threads.find(x=>x.id===thread);
+ $('#nav').innerHTML='<small>主题</small><h2>'+esc(state.topics[0].title)+'</h2>'+state.channels.map(x=>'<button data-channel="'+x.id+'" class="'+(!t&&x.id===c.id?'on':'')+'">'+esc(x.subject)+'<br><small>'+esc(x.channel_name)+'</small></button>').join('')+'<h3>分支讨论</h3>'+state.threads.map(x=>'<button data-thread="'+x.id+'" class="'+(x.id===thread?'on':'')+'">'+esc(x.title)+'</button>').join('');
+ $('#title').textContent=t?t.title:c.subject;
+ $('#summary').textContent=c.channel_name+' · '+(t?'从 #'+t.root_id+' 展开':'完整会话');
+ $('#list').innerHTML=t?renderMessage(msg(t.root_id)):state.messages.filter(x=>x.conversation_id===c.id&&!x.reply_to).map(x=>renderMessage(x)).join('');
+ setMode('reply');
+ $('#detail').textContent='读取版本…';
+ const d=await call('inspect',id);
+ if(token!==revision)return;
+ const parent=msg(m.reply_to);
+ $('#detail').innerHTML='<small>消息 #'+id+' · '+d.tree.length+' 条后续回复</small><h2>'+esc(m.display_name)+'</h2>'+
+ (parent?'<h3>回复时的原文 · #'+parent.id+'</h3><blockquote>'+esc(d.quote??'原版本未知')+'</blockquote>'+(d.quote!=null&&d.quote!==parent.body?'<h3>原文已修改</h3><p>'+esc(parent.body)+'</p>':'')+'<button data-parent="'+parent.id+'">查看原消息 →</button>':'')+
+ '<h3>版本记录 · 最近 100 次提交</h3>'+d.history.map(h=>'<div><small>'+(h.operation==='INSERT'?'发布':'编辑')+' · '+esc(h.commit_cid.slice(0,9))+'</small><p>'+esc(h.body)+'</p></div>').join('');
+}
+const fail=e=>$('#notice').textContent=e.message;
+document.onclick=e=>{
+ const b=e.target.closest('button');if(!b)return;
+ const {id,channel,thread:tid,parent}=b.dataset;
+ if(id)show(id).catch(fail);
+ if(channel||parent){thread=null;show(parent||state.messages.find(x=>x.conversation_id===channel).id).catch(fail)}
+ if(tid){thread=tid;show(state.threads.find(x=>x.id===tid).root_id).catch(fail)}
+ if(b.id==='edit'||b.id==='reply')setMode(b.id);
+};
+$('#compose').onsubmit=async e=>{
+ e.preventDefault();const submit=$('button[type=submit]');submit.disabled=true;
+ try{
+ const action=mode,id=selected;
+ state=await call(action,id,$('textarea').value);
+ $('#notice').textContent='已写入 '+state.cid.slice(0,9);
+ await show(action==='reply'?state.messages.at(-1).id:id);
+ }catch(err){fail(err)}finally{submit.disabled=false}
+};
+fetch('/state').then(r=>r.json()).then(s=>{state=s;return show(selected)}).catch(fail);
+</script></html>
