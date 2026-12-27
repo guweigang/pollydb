@@ -12,6 +12,11 @@ fn open_sql_backend(mut backend PollyBackend) !&vsql.Connection {
 	backend.connection = connection
 
 	if backend.local == none {
+		for typ in ['SMALLINT', 'INTEGER', 'BIGINT', 'VARCHAR'] {
+			connection.register_function('POLLY_MAKE_REF(VARCHAR, ${typ}, VARCHAR) VARCHAR', fn [mut backend] (args []vsql.Value) !vsql.Value {
+				return backend.make_ref(args)
+			})!
+		}
 		connection.set_commit_message_handler(fn [mut backend] (message string) ! {
 			backend.commit_message = message
 		})

@@ -9,6 +9,12 @@ struct RoutineInvocation {
 	args          []ValueExpression
 }
 
+fn reference_call(table Identifier, key ValueExpression, cid ValueExpression) RoutineInvocation {
+	literal := ValueSpecification(new_varchar_value(table.str()))
+	name := ValueExpression(CommonValueExpression(DatetimePrimary(ValueExpressionPrimary(NonparenthesizedValueExpressionPrimary(literal)))))
+	return RoutineInvocation{'POLLY_MAKE_REF', [name, key, cid]}
+}
+
 fn (e RoutineInvocation) pstr(params map[string]Value) string {
 	args := e.args.map(it.pstr(params)).join(', ')
 	return '${e.function_name}(${args})'

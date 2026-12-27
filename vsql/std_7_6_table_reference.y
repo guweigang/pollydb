@@ -104,6 +104,24 @@ polly_table_invocation:
 | POLLY_LOG left_paren value_expression comma value_expression right_paren {
     $$.v = RoutineInvocation{'POLLY_LOG', [$3.v as ValueExpression, $5.v as ValueExpression]}
   }
+| DEREF left_paren value_expression right_paren {
+    $$.v = RoutineInvocation{'DEREF', [$3.v as ValueExpression]}
+  }
+| POLLY_HISTORY left_paren value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_HISTORY', [$3.v as ValueExpression, $5.v as ValueExpression]}
+  }
+| POLLY_ROW_AT left_paren value_expression comma value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_ROW_AT', [$3.v as ValueExpression, $5.v as ValueExpression,
+      $7.v as ValueExpression]}
+  }
+| POLLY_HISTORY left_paren value_expression comma value_expression comma value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_HISTORY', [$3.v as ValueExpression, $5.v as ValueExpression,
+      $7.v as ValueExpression, $9.v as ValueExpression]}
+  }
+| POLLY_DESCENDANTS left_paren value_expression comma value_expression comma value_expression comma value_expression comma value_expression right_paren {
+    $$.v = RoutineInvocation{'POLLY_DESCENDANTS', [$3.v as ValueExpression, $5.v as ValueExpression,
+      $7.v as ValueExpression, $9.v as ValueExpression, $11.v as ValueExpression]}
+  }
 | POLLY_DIFF left_paren value_expression comma value_expression comma value_expression right_paren {
     $$.v = RoutineInvocation{'POLLY_DIFF', [$3.v as ValueExpression, $5.v as ValueExpression,
       $7.v as ValueExpression]}

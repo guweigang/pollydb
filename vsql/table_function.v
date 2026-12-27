@@ -26,6 +26,20 @@ fn new_table_function_operation(call RoutineInvocation, alias Correlation, param
 	mut compiler := Compiler{ conn: conn, params: params }
 	mut args := []Value{cap: call.args.len}
 	for i, argument in call.args {
+		if i == 0 && (call.function_name == 'DEREF' || (call.function_name == 'POLLY_HISTORY' && call.args.len == 2)) {
+			if primary := scan_value_primary(argument) {
+				if primary is RoutineInvocation && primary.function_name == 'POLLY_MAKE_REF' {
+					for part in primary.args {
+						scalar_scan_constant(part, mut compiler) or {
+							return sqlstate_42601('inline REF requires literal or parameter keys and commits')
+						}
+					}
+					compiled := primary.compile(mut compiler)!
+					args << compiled.run(mut conn, Row{}, params)!
+					continue
+				}
+			}
+		}
 		if call.function_name in ['POLLY_CROSS_MERGE_PREVIEW', 'POLLY_MERGE_PREVIEW', 'POLLY_MERGE_CONFLICTS', 'POLLY_COMMIT']
 			|| security_query_plan(call.function_name) != none {
 			primary := scan_value_primary(argument) or {

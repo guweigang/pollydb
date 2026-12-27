@@ -43,11 +43,17 @@ fn (backend PollyBackend) fts_call(request vsql.TableFunctionRequest) !FtsCall {
 }
 
 fn (mut backend PollyBackend) describe_table_function(request vsql.TableFunctionRequest) !vsql.TableFunctionPlan {
+	if request.name == 'DEREF' || (request.name == 'POLLY_HISTORY' && request.args.len == 2) {
+		return backend.describe_row_function(expand_ref(request)!)
+	}
 	if request.name in repository_functions {
 		return backend.describe_repository_function(request.name)
 	}
 	if request.name in ['POLLY_BRANCHES', 'POLLY_MERGE_PREVIEW', 'POLLY_MERGE_CONFLICTS'] {
 		return backend.describe_branch_function(request.name)
+	}
+	if request.name in ['POLLY_ROW_AT', 'POLLY_HISTORY', 'POLLY_DESCENDANTS'] {
+		return backend.describe_row_function(request)!
 	}
 	if request.name in ['POLLY_LOG', 'POLLY_DIFF', '$POLLY_SNAPSHOT'] {
 		return backend.describe_history_function(request)
@@ -80,11 +86,17 @@ fn fts_column(name string, typ vsql.SQLType) vsql.Column {
 }
 
 fn (mut backend PollyBackend) open_table_function(request vsql.TableFunctionRequest) !vsql.ScanCursor {
+	if request.name == 'DEREF' || (request.name == 'POLLY_HISTORY' && request.args.len == 2) {
+		return backend.open_row_function(expand_ref(request)!)
+	}
 	if request.name in repository_functions {
 		return backend.open_repository_function(request)
 	}
 	if request.name in ['POLLY_BRANCHES', 'POLLY_MERGE_PREVIEW', 'POLLY_MERGE_CONFLICTS'] {
 		return backend.open_branch_function(request)
+	}
+	if request.name in ['POLLY_ROW_AT', 'POLLY_HISTORY', 'POLLY_DESCENDANTS'] {
+		return backend.open_row_function(request)!
 	}
 	if request.name in ['POLLY_LOG', 'POLLY_DIFF', '$POLLY_SNAPSHOT'] {
 		return backend.open_history_function(request)
