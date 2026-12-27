@@ -136,26 +136,21 @@ fn run_idle_gc_reclaimer(idle_ms i64) {
 		time.sleep(200 * time.millisecond)
 		pg := pollypg.runtime_stats()
 		now := time.now().unix_milli()
-		gc_stats := gc_memory_snapshot()
 		idle_elapsed := if pg.last_activity_unix_ms > 0 {
 			now - pg.last_activity_unix_ms
 		} else {
 			idle_ms
 		}
+		// Let Boehm handle allocation pressure during traffic. Forced unmapping
+		// runs two full collections and is reserved for a genuinely idle server.
 		if idle_elapsed < idle_ms {
-			if gc_stats.heap_bytes >= 48 * 1024 * 1024
-				&& (gc_stats.free_bytes >= 12 * 1024 * 1024
-				|| gc_stats.bytes_since_gc >= 8 * 1024 * 1024
-				|| gc_stats.heap_bytes >= 72 * 1024 * 1024) {
-				gc_collect_and_unmap()
-			}
 			continue
 		}
 		has_new_activity := pg.total_requests != last_reclaimed_requests
 		if !has_new_activity && initial_reclaimed {
 			continue
 		}
-		if has_new_activity || gc_stats.heap_bytes >= 32 * 1024 * 1024 {
+		if has_new_activity || gc_memory_snapshot().heap_bytes >= 32 * 1024 * 1024 {
 			gc_collect_and_unmap()
 			last_reclaimed_requests = pg.total_requests
 			initial_reclaimed = true

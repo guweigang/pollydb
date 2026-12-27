@@ -15,6 +15,20 @@ pub fn (registry Registry) connectable_databases() !map[string]Database {
 	return result
 }
 
+// Authenticated PG sessions already use the published security snapshot.
+// Resolve a new pool connection from that same catalog, without taking
+// the registry writer lock held by an audit-only commit.
+pub fn (registry Registry) pg_connection_database(name string) !Database {
+	for row in registry.catalog_databases()! {
+		entry := row.registered
+		if !entry.is_system && entry.connection_name != '' && entry.connection_name == name
+			&& registry.is_durable(entry) {
+			return entry
+		}
+	}
+	return Database{}
+}
+
 fn (registry Registry) with_connection_names(entries []Database) ![]Database {
 	mut counts := map[string]int{}
 	mut reserved := {
@@ -22,14 +36,16 @@ fn (registry Registry) with_connection_names(entries []Database) ![]Database {
 	}
 	memory_live := entries.any(it.engine == 'memory' && it.name != '' && it.state == 'open')
 		&& registry.daemon_is_running()
-	for entry in entries {
+	mut durable := []bool{len: entries.len}
+	for i, entry in entries {
 		if entry.state == 'archived' {
 			continue
 		}
-		if entry.name != '' && (registry.is_durable(entry) || (memory_live && entry.state == 'open')) {
+		durable[i] = registry.is_durable(entry)
+		if entry.name != '' && (durable[i] || (memory_live && entry.state == 'open')) {
 			reserved[entry.name] = true
 		}
-		if !registry.is_durable(entry) {
+		if !durable[i] {
 			continue
 		}
 		preferred := preferred_database_name(entry)
@@ -43,7 +59,7 @@ fn (registry Registry) with_connection_names(entries []Database) ![]Database {
 		reserved[stable] = true
 	}
 	mut result := []Database{cap: entries.len}
-	for entry in entries {
+	for i, entry in entries {
 		if entry.engine == 'memory' && entry.name != '' && entry.state == 'open' {
 			result << Database{
 				...entry
@@ -52,7 +68,7 @@ fn (registry Registry) with_connection_names(entries []Database) ![]Database {
 			}
 			continue
 		}
-		if !registry.is_durable(entry) || entry.state != 'open' || !database_present(entry) {
+		if !durable[i] || entry.state != 'open' || !database_present(entry) {
 			result << entry
 			continue
 		}
