@@ -1,5 +1,8 @@
 # Benchmark Harness
 
+For paired CI comparisons and deployed SQL Console acceptance, see the
+[performance regression suite](../bench/regression/README.md).
+
 `pollydb` now includes a repeatable benchmark executable at:
 
 - `/Users/guweigang/Source/pollytree/cmd/bench/main.v`
