@@ -28,6 +28,11 @@ mut:
 	database   PersistentDatabase
 	pins       []os.File
 	references int
+	// A single immutable tree per pinned publication. Sessions and savepoints
+	// remain private and an advanced head acquires a different publication.
+	read_mutex &sync.Mutex = sync.new_mutex()
+	read_branch Branch
+	read_tree Tree
 }
 
 @[heap]
@@ -211,4 +216,24 @@ pub fn PersistentDatabase.open_catalog_snapshot(root_dir string, default_branch 
 		markdown_sources:   map[string]string{}
 		markdown_fts_texts: map[string]string{}
 	}
+}
+
+// Only called for explicit read-only transactions on a local publication.
+pub fn (mut database PersistentDatabase) begin_published_read(branch_name string) !TransactionSession {
+	mut snapshot := database.published_catalog or { return error('expected a published database') }
+	branch := database.branch(branch_name)!
+	session := database.open_session(branch_name)!
+	mut mutex := snapshot.read_mutex
+	mutex.@lock()
+	defer { mutex.unlock() }
+	if snapshot.read_branch == branch && branch.commit_cid != '' {
+		set := TypedWorkingSet.new(branch_name, branch.commit_cid, snapshot.read_tree, session.specs)!
+		return session.transaction_for_set(set)
+	}
+	tx := session.begin_working_set(mut database)!
+	if tx.working_set.base_tree.nodes.len <= 1024 {
+		snapshot.read_branch = branch
+		snapshot.read_tree = tx.working_set.base_tree
+	}
+	return tx
 }

@@ -4601,6 +4601,95 @@ pub fn (mut database PersistentDatabase) apply_typed_write_set_with_specs(branch
 }
 
 fn (mut database PersistentDatabase) apply_session_write_set(branch_name string, specs []TypedTableSpec, write_set TypedWriteSet, cfg ChunkConfig, meta CommitMeta, catalog ?CatalogPublication) !BranchTypedTransactionResult {
+	return database.apply_session_write_set_from(branch_name, specs, write_set, cfg, meta, catalog, none)
+}
+
+// A successful publication proves completeness only for these exact files.
+// Replacements, journal replay, unsupported platforms and stat errors force
+// the normal put_tree verification. Never trust just the root CID.
+struct NodePublication {
+	data    ChunkIndexVersion
+	index   ChunkIndexVersion
+	delta   ChunkIndexVersion
+	journal ChunkIndexVersion
+}
+
+fn node_file_version(path string) ?ChunkIndexVersion {
+	mut file := os.open(path) or {
+		if os.is_not_exist(err) {
+			return ChunkIndexVersion{}
+		}
+		return none
+	}
+	defer { file.close() }
+	return chunk_index_file_version(file.fd)
+}
+
+fn (database PersistentDatabase) node_publication() ?NodePublication {
+	chunks := database.engine.repository.node_store.chunks
+	data := chunk_index_file_version(chunks.file.fd)?
+	if data != node_file_version(chunks.path)? {
+		return none
+	}
+	journal := node_file_version(repository_checkpoint_journal_path(database.root_dir))?
+	if journal.size != database.engine.repository.checkpoint_journal_bytes {
+		return none
+	}
+	return NodePublication{
+		data: data
+		index: node_file_version(chunk_store_index_path(chunks.path))?
+		delta: node_file_version(chunk_store_delta_path(chunks.path))?
+		journal: journal
+	}
+}
+
+// A single writer may carry its last immutable tree across database reopens.
+// Only the tree is reused. The current catalog, index preparation, publication
+// checks and the reopened node store's completeness checks still apply.
+pub struct WriteCursor {
+mut:
+	directory string
+	branch    Branch
+	tree      Tree
+	publication ?NodePublication
+}
+
+pub fn (mut cursor WriteCursor) apply(session DatabaseSession, mut database PersistentDatabase, writes TypedWriteSet, cfg ChunkConfig, meta CommitMeta) !Branch {
+	mut prior := ?Tree(none)
+	if cursor.directory == database.root_dir && cursor.branch.name == session.branch_name
+		&& cursor.branch.commit_cid != '' && !cfg.enable_split_backed_working_set {
+		head := database.engine.checkout(session.branch_name)!
+		if head.cid == cursor.branch.commit_cid && head.root_cid == cursor.tree.root.cid
+			&& cursor.tree.matches_policy(cfg) && !head.virtual_roots.any(it.fresh && it.name.starts_with('typed_split:')) {
+			prior = cursor.tree
+			if previous := cursor.publication {
+				if current := database.node_publication() {
+					if previous == current {
+						database.engine.repository.node_store.complete_root = head.root_cid
+					}
+				}
+			}
+		}
+	}
+	result := database.apply_session_write_set_from(session.branch_name, session.specs, writes,
+		cfg, meta, CatalogPublication{ expected: session.catalog_revision }, prior)!
+	tree := result.update.snapshot.tree
+	// Bound retention to one snapshot and avoid pinning very large databases.
+	if tree.nodes.len <= 32768 && !cfg.enable_split_backed_working_set {
+		cursor.directory = database.root_dir
+		cursor.branch = result.update.branch
+		cursor.tree = tree
+		cursor.publication = none
+		if database.engine.repository.node_store.complete_root == tree.root.cid {
+			cursor.publication = database.node_publication()
+		}
+	} else {
+		cursor = WriteCursor{}
+	}
+	return result.update.branch
+}
+
+fn (mut database PersistentDatabase) apply_session_write_set_from(branch_name string, specs []TypedTableSpec, write_set TypedWriteSet, cfg ChunkConfig, meta CommitMeta, catalog ?CatalogPublication, prior ?Tree) !BranchTypedTransactionResult {
 	if cfg.enable_split_backed_working_set {
 		mut stage_sw := time.new_stopwatch()
 		mut set := database.begin_split_working_set_with_specs(branch_name, specs, cfg)!
@@ -4645,7 +4734,12 @@ fn (mut database PersistentDatabase) apply_session_write_set(branch_name string,
 	}
 	vector_progress('typed write begin ops=${write_set.len()} specs=${specs.len}')
 	mut stage_sw := time.new_stopwatch()
-	tx := database.engine.typed_transaction_at_branch(branch_name, specs)!
+	tx := if tree := prior {
+		prepared := upgrade_index_tree(tree, specs, database.root_dir, ChunkConfig.default())!
+		new_typed_transaction_with_specs(prepared, specs)!
+	} else {
+		database.engine.typed_transaction_at_branch(branch_name, specs)!
+	}
 	tx_open_us := stage_sw.elapsed().microseconds()
 	stage_sw.restart()
 	base_tree := tx.current_tree()
@@ -5053,11 +5147,15 @@ pub fn (session DatabaseSession) begin_transaction_profiled(mut database Persist
 }
 
 pub fn (session DatabaseSession) begin_working_set(mut database PersistentDatabase) !TransactionSession {
+	return session.transaction_for_set(database.begin_working_set_with_specs(session.branch_name, session.specs)!)
+}
+
+fn (session DatabaseSession) transaction_for_set(set TypedWorkingSet) TransactionSession {
 	return TransactionSession{
 		root_dir:    session.root_dir
 		branch_name: session.branch_name
 		specs:       session.specs.clone()
-		working_set: database.begin_working_set_with_specs(session.branch_name, session.specs)!
+		working_set: set
 		catalog_revision: session.catalog_revision.clone()
 		sql_schemas: session.sql_schemas.clone()
 		sql_sequences: session.sql_sequences.clone()

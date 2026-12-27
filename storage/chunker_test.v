@@ -556,3 +556,30 @@ fn test_chunk_store_streaming_index_multi_batch_roundtrip_and_noscan() {
 	assert healed_status.index_snapshot_valid
 	assert healed_status.index_entries == total
 }
+
+fn test_tree_feed_preserves_cut_and_hash_across_min_size() {
+	data := []u8{len: 9000, init: u8(index * 37)}
+	for minimum in [1, 64, 65, 512, 2048] {
+		for mask in [u64(0), u64(4095), ~u64(0)] {
+			cfg := ChunkConfig{ min_size: minimum, mask: mask }
+			for split in [0, 63, 64, 65, 777, 2047, 8193] {
+				mut slow := TreeChunkState{ hash: 123 }
+				mut fast := slow
+				for part in [data[..split], data[split..]] {
+					mut cut := false
+					for b in part {
+						slow.hash = rolling_hash(slow.hash, b)
+						slow.size++
+						if slow.cut(cfg) {
+							cut = true
+							break
+						}
+					}
+					assert fast.feed(part, cfg) == cut
+					assert fast == slow
+					if cut { break }
+				}
+			}
+		}
+	}
+}
