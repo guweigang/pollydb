@@ -24,7 +24,7 @@ export default async function handle(ctx) {
   const writes=ctx.method==="POST"&&!queryOnly||/\/api\/(?:reviews?|dashboard)$/.test(ctx.path)||
     ctx.path==="/api/project"&&ctx.queryParam("section","")==="reviews";
   const trace=startQueryTiming(ctx);
-  try{return await withHubRecords(()=>dispatch(ctx),writes,{trace,queryContext:queryOnly?ctx:undefined})}
+  try{return await withHubRecords(()=>dispatch(ctx),writes,{trace,dbApi:ctx.runtime.db,queryContext:queryOnly?ctx:undefined})}
   catch{
     if(ctx.path.startsWith("/api/")||ctx.path.startsWith("/internal/")||ctx.path.includes("/api/"))
       return ctx.json({error:"Hub storage unavailable"},503);

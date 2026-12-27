@@ -2,7 +2,7 @@ import {studioEnv} from "./runtime-config.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import {setTimeout as sleep} from "node:timers/promises";
-import {hubReadPool} from "./native-resources.mjs";
+import {hubReadPool,bindHubGateway} from "./native-resources.mjs";
 import {postgres} from "./pg-connection.mjs";
 
 export const hubDatabaseName="pollyhub_internal";
@@ -163,10 +163,13 @@ async function readGeneration(tx){
   return generation;
 }
 
-async function readNativeGeneration(tx,oid){
-  const row=first(await sql(tx,`SELECT d.oid,d.datname,h.generation
-    FROM pg_catalog.pg_database d CROSS JOIN hub_state_clock h
-    WHERE d.datname=current_database() AND h.id=1`));
+function remember(oid,generation,rows){
+  const current={oid,generation,records:recordsFrom(rows)};
+  if(cache?.oid!==oid||cache.generation<=generation)cache=current;
+  return current;
+}
+
+function snapshotGeneration(row,oid){
   if(String(attr(row,"oid"))!==oid||attr(row,"datname")!==hubDatabaseName)
     throw Error("Hub storage identity changed");
   const generation=Number(attr(row,"generation"));
@@ -174,23 +177,25 @@ async function readNativeGeneration(tx,oid){
   return generation;
 }
 
-function remember(oid,generation,rows){
-  const current={oid,generation,records:recordsFrom(rows)};
-  if(cache?.oid!==oid||cache.generation<=generation)cache=current;
-  return current;
-}
+const snapshotIdentity=`FROM hub_state_clock h CROSS JOIN pg_catalog.pg_database d`;
+const snapshotFilter=`WHERE h.id=1 AND d.datname=current_database()`;
 
-async function nativeSnapshot(db,oid,tx){
-  for(let attempt=0;attempt<3;attempt++){
-    const generation=await readNativeGeneration(tx,oid);
-    if(cache?.oid===oid&&cache.generation===generation)return cache;
-    const all=await sql(tx,"SELECT bucket,record_key,payload FROM hub_records");
-    // Each native query borrows a pooled connection. Check that the full
-    // scan falls within one generation before caching the combined result.
-    if(await readGeneration(tx)===generation)return remember(oid,generation,all.rows);
+async function nativeSnapshot(oid,tx,trace){
+  const cached=cache?.oid===oid?cache:null;
+  if(cached){
+    const started=Date.now();
+    const result=await sql(tx,`SELECT d.oid,d.datname,h.generation ${snapshotIdentity} ${snapshotFilter}`);
+    trace?.add("hub_clock",started);
+    if(snapshotGeneration(first(result),oid)===cached.generation)return cached;
   }
-  // Under sustained concurrent writes, take a single read-only snapshot.
-  return consistentSnapshot(db,oid);
+  // Fetch the clock and records from one statement snapshot on a reload.
+  // The outer join keeps the identity row even when the record table is empty.
+  const started=Date.now();
+  const result=await sql(tx,`SELECT d.oid,d.datname,h.generation,r.bucket,r.record_key,r.payload
+    ${snapshotIdentity} LEFT JOIN hub_records r ON 1=1 ${snapshotFilter}`);
+  trace?.add("hub_reload",started);
+  const generation=snapshotGeneration(first(result),oid);
+  return remember(oid,generation,result.rows.filter(record=>attr(record,"bucket")));
 }
 
 async function consistentSnapshot(db,oid){
@@ -242,7 +247,7 @@ async function writerLock(){
   }
 }
 
-export async function withHubRecords(action,writable=false,{trace,queryContext}={}){
+export async function withHubRecords(action,writable=false,{trace,dbApi,queryContext}={}){
   const marker=hubStorage();
   if(!marker)return action();
   const prior=turn;
@@ -252,6 +257,7 @@ export async function withHubRecords(action,writable=false,{trace,queryContext}=
   await prior;
   trace?.add("hub_queue",queued);
   let release;
+  bindHubGateway(dbApi);
   try{
     const db=postgres(marker.database,marker.oid);
     if(writable){
@@ -269,14 +275,14 @@ export async function withHubRecords(action,writable=false,{trace,queryContext}=
     };
     const native=hubReadPool();
     if(!native)return await dispatch(await consistentSnapshot(db,marker.oid));
-    if(!queryContext)return await dispatch(await native(tx=>nativeSnapshot(db,marker.oid,tx)));
+    if(!queryContext)return await dispatch(await native(tx=>nativeSnapshot(marker.oid,tx)));
     return await native(async gateway=>{
-      trace?.add("hub_bridge",started);
-      const current=await nativeSnapshot(db,marker.oid,gateway);
+      const current=await nativeSnapshot(marker.oid,gateway,trace);
       queryGateways.set(queryContext,gateway);
       return dispatch(current);
     },trace);
   }finally{
+    bindHubGateway(null);
     if(queryContext)queryGateways.delete(queryContext);
     context=undefined;
     try{release?.()}finally{next()}

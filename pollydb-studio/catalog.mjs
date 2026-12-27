@@ -12,6 +12,17 @@ const oneTableCatalog=catalog+`
 const types = {16:"boolean",17:"blob",20:"bigint",21:"smallint",23:"integer",25:"text",
   700:"real",701:"double",1042:"char",1043:"varchar",1082:"date",1114:"timestamp",1700:"numeric"};
 
+// SQL Console only checks names of base tables in its pinned transaction.
+export async function consoleTables(query) {
+  const result=await query(`SELECT n.nspname AS schema_name,c.relname AS table_name
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    WHERE c.relkind='r'`);
+  return result.rows.map(row=>({
+    schema:row.schema_name??row.SCHEMA_NAME, name:row.table_name??row.TABLE_NAME
+  }));
+}
+
 export async function tables(query,withModifiers=false,target=null) {
   const groups = new Map(), indexes=[];
   const result=target?await query(oneTableCatalog,[target.schema,target.name]):

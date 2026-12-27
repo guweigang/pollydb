@@ -1,10 +1,21 @@
 import {studioEnv} from "./runtime-config.mjs";
 import {bridge} from "./bridge.mjs";
 
-function native(socket,action){
+// withHubRecords serializes access within a VJSX lane and clears this binding
+// when the request completes. The host resolves the declared resource.
+let hubGateway;
+export function bindHubGateway(dbApi){
+  hubGateway=dbApi?.gateway;
+}
+
+function native(socket,action,options){
+  const gateway=hubGateway;
+  if(gateway&&socket&&socket===studioEnv.STUDIO_HUB_DB_SOCKET){
+    return action(request=>gateway("db/pollyhub-internal",request));
+  }
   const client=studioEnv.STUDIO_PG_CLIENT;
   if(!socket?.startsWith("/")||!client?.startsWith("/"))throw Error("Missing vhttpd resource");
-  return bridge(client,["--vhttpd-wire",socket],{},action);
+  return bridge(client,["--vhttpd-wire",socket],{},action,undefined,options);
 }
 
 export function hubReadPool(){
@@ -12,14 +23,25 @@ export function hubReadPool(){
   if(!socket)return null;
   return (action,trace)=>{
     const opened=Date.now();
+    if(hubGateway)trace?.add("hub_native",opened);
+    let ready=opened;
     return native(socket,send=>action({socket,send,opened,
       async query(sql,params=[]){
         const started=Date.now();
         const result=await send({version:1,mode:"db",op:"query",timeout_ms:4000,sql,params});
-        trace?.add("hub_sql",started);
+        trace?.add("hub_sql",Math.max(started,ready));
         return result;
       }
-    }));
+    }),{
+      // This gateway accepts its first request on stdin as soon as it starts.
+      // The startup acknowledgment and result can arrive in the same chunk.
+      eager:true,
+      onSpawn:()=>trace?.add("hub_spawn",opened),
+      onReady:()=>{
+        ready=Date.now();
+        trace?.add("hub_bridge",opened);
+      }
+    });
   };
 }
 
@@ -27,7 +49,7 @@ export function scopedBranchTransaction(socket,database,oid,branch,readOnly,acti
   const opening=Date.now();
   // The bridge watchdog allows 14 seconds. Give slow requests a fresh relay
   // so their existing 12-second scoped transaction budget still fits.
-  const reuse=readOnly&&gateway?.socket===socket&&opening-gateway.opened<1000;
+  const reuse=readOnly&&gateway?.socket===socket&&(hubGateway||opening-gateway.opened<1000);
   const exchange=reuse?fn=>fn(gateway.send):fn=>native(socket,fn);
   return exchange(async send=>{
     trace?.add("bridge_open",opening);
