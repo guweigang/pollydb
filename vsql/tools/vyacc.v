@@ -356,7 +356,8 @@ struct Row {
 	default_action int
 }
 
-const eof = -1
+// A rune may be unsigned; keep EOF outside Unicode without a signed comparison.
+const eof = 0x110000
 
 fn main() {
 	mut y := Vyacc{}
@@ -3267,7 +3268,8 @@ fn (mut y Vyacc) getrune(mut f os.File) rune {
 
 	mut buf := []u8{len: 1}
 
-	f.read(mut buf) or { return eof }
+	n := f.read(mut buf) or { return eof }
+	if n == 0 { return eof }
 	return buf[0]
 }
 

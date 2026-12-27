@@ -617,6 +617,38 @@ SELECT row_key_hex, operation FROM POLLY_DIFF('docs', :before_id, :after_id);
 `POLLY_LOG` follows the branch's first-parent history. `POLLY_DIFF` reports
 row inserts, updates, and deletes by physical key.
 
+For a single integer or character primary key, construct a versioned
+reference directly from a table identifier, logical key and full commit ID:
+
+```sql
+CREATE TABLE pins (id BIGINT PRIMARY KEY, target VARCHAR(512));
+INSERT INTO pins VALUES (1, REF(messages, 1001, :commit_cid));
+SELECT target FROM pins WHERE id = 1;
+-- Bind the returned value as :target in subsequent statements.
+SELECT * FROM DEREF(:target);
+SELECT * FROM DEREF(REF(messages, 1001, :commit_cid));
+SELECT * FROM POLLY_HISTORY(:target, 100);
+```
+
+REF validates the row in that snapshot. Treat the result as opaque text,
+not an authorization token or a foreign key. Allocate enough space for
+twice the byte length of the qualified name and physical key plus 70.
+DEREF is a table function: it accepts a literal, a parameter or inline REF,
+not a correlated column. History starts at the referenced commit.
+
+Use the returned physical key from POLLY_DIFF to address one row without scanning the table:
+
+```sql
+SELECT * FROM POLLY_ROW_AT('docs', :row_key_hex, :commit_id);
+SELECT operation, commit_cid FROM POLLY_HISTORY('docs', :row_key_hex, :commit_id, 100);
+SELECT node_id, depth FROM POLLY_DESCENDANTS('folders', 'parent_id', 42, :commit_id, 8);
+```
+
+History examines up to 1,000 first-parent commits (not changes). Descendants
+uses logical IDs, returned as strings, and scans up to 50,000 rows at a
+maximum depth of 64. References do not prevent pruning. See the
+[snapshot and traversal contract](versioned_rows_and_conversations.md).
+
 ## PollyTree branches in SQL
 
 Use the same statements in `polly sql` and through a PostgreSQL connection to

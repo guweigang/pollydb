@@ -147,7 +147,7 @@ fn (mut backend PollyBackend) begin_read_only_transaction() ! {
 	}
 	backend.db = storage.PersistentDatabase.open_catalog_snapshot(backend.root_dir, backend.default_branch)!
 	backend.active = true
-	backend.open_session() or {
+	backend.tx = backend.db.begin_published_read(backend.branch) or {
 		backend.rollback()
 		return err
 	}

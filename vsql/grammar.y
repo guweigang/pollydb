@@ -24,6 +24,9 @@ import math
 %token POLLY_TOKENS
 %token POLLY_AUDIT_LOG
 %token POLLY_DIFF
+%token POLLY_ROW_AT
+%token POLLY_HISTORY
+%token POLLY_DESCENDANTS
 %token POLLY_VECTOR
 %token POLLY_HYBRID
 %token MARKDOWN_SELECTOR

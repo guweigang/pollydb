@@ -4,6 +4,9 @@ routine_invocation:
   routine_name sql_argument_list {
     $$.v = RoutineInvocation{($1.v as Identifier).id(), $2.v as []ValueExpression}
   }
+| REF left_paren table_name comma value_expression comma value_expression right_paren {
+    $$.v = reference_call($3.v as Identifier, $5.v as ValueExpression, $7.v as ValueExpression)
+  }
 | MARKDOWN_SELECTOR left_paren value_expression comma value_expression right_paren {
     $$.v = RoutineInvocation{'MARKDOWN_SELECTOR', [$3.v as ValueExpression, $5.v as ValueExpression]}
   }
