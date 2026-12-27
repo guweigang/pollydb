@@ -1,4 +1,11 @@
 V ?= v
+.DEFAULT_GOAL := build
+
+.PHONY: verify-v-pin
+verify-v-pin:
+	@python3 scripts/verify_v_pin.py "$(V)" .github/workflows/build.yml
+
+build headless pollyd: verify-v-pin
 
 .PHONY: build headless test polly agentview pollyd pollyapp pollyapp-macos pollyapp-windows ai_pr_demo clean-demos
 build headless test polly agentview pollyd pollyapp ai_pr_demo:
