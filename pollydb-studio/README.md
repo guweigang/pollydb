@@ -1032,6 +1032,13 @@ CLI, studio-pg and psql for an isolated end-to-end test.
 
 ### Live review and project pages
 
+Build the Workbench server with `make build` or `make prod` in vhttpd.
+Both targets verify embedded assets. For the original pollydb-local layout,
+run `python3 -B ../../scripts/studio_local_sockets.py` from
+`build/pollydb-local` before launching the server. This local preflight
+checks the runtime PID and only removes owned, refused Unix sockets at the
+four known resource paths. A live listener or unexpected file stops startup.
+
 Run the original Workbench environment via `scripts/with_studio_pool.sh`
 with Node.js on PATH. The wrapper starts the loopback notification upstream on
 127.0.0.1:19783 with the existing Studio bridge configuration. The native
