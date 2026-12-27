@@ -1,0 +1,30 @@
+name: PollyHub SQL acceptance
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: pollyhub-acceptance
+  cancel-in-progress: false
+jobs:
+  sql:
+    if: github.ref == 'refs/heads/master'
+    environment: pollyhub-acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise deployed SQL Console
+        env:
+          POLLYHUB_USER: ${{ secrets.POLLYHUB_USER }}
+          POLLYHUB_PASSWORD: ${{ secrets.POLLYHUB_PASSWORD }}
+        run: python3 -B bench/regression/pollyhub.py --origin https://hub.pollydb.com
+      - name: Save aggregate metrics only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pollyhub-${{ github.run_id }}
+          path: pollyhub.json
+          if-no-files-found: error
+          retention-days: 30
