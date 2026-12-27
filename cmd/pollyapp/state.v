@@ -4,6 +4,11 @@ import cmd.pollyapp.core
 import time
 import ui
 
+struct DatabaseLoad {
+	databases []core.DatabaseInfo
+	error_msg string
+}
+
 enum ModalKind {
 	none_
 	settings
@@ -118,6 +123,11 @@ mut:
 	system_dark      bool
 	resizing_sidebar bool
 	closing          bool
+	database_loading   bool
+	database_result    chan DatabaseLoad
+	port_probe_done    chan bool = chan bool{cap: 1}
+	port_probing       bool
+	last_port_probe_ms i64
 }
 
 const polly_app_state = &PollyApp{}
@@ -225,7 +235,33 @@ fn (app &PollyApp) find_instance(id string) ?core.InstanceConfig {
 
 fn (mut app PollyApp) current_runtime() core.InstanceRuntime {
 	inst := app.current_instance()
-	return app.manager.snapshot(inst.id, inst.pg_port)
+	return app.manager.cached_snapshot(inst.id, inst.pg_port)
+}
+
+fn (mut app PollyApp) schedule_port_probes() {
+	if app.port_probing {
+		mut done := false
+		if app.port_probe_done.try_pop(mut &done) != .success {
+			return
+		}
+		app.port_probing = false
+	}
+	now := time.ticks()
+	if app.last_port_probe_ms != 0 && now - app.last_port_probe_ms < 1500 {
+		return
+	}
+	app.last_port_probe_ms = now
+	app.port_probing = true
+	instances := app.config.instances.clone()
+	done := app.port_probe_done
+	mut manager := app.manager
+	spawn fn [instances, done] (mut manager core.ProcessManager) {
+		for inst in instances {
+			manager.snapshot(inst.id, inst.pg_port)
+		}
+		done <- true
+		ui.request_refresh()
+	}(mut manager)
 }
 
 fn (mut app PollyApp) persist_config() {
@@ -248,17 +284,53 @@ fn (mut app PollyApp) select_instance(id string) {
 	if app.config.selected_id == id {
 		return
 	}
-	app.config.selected_id = id
+	inst := app.find_instance(id) or { return }
+	app.config.selected_id = inst.id
 	app.selected_db = ''
+	app.databases = []
+	app.last_db_click = ''
+	app.inspector.open = false
 	app.confirm_delete = false
+	app.set_status('已切换到实例: ${inst.name}')
+	app.load_databases_in_background()
 	app.persist_config()
-	app.refresh_databases()
-	app.set_status('已切换到实例: ${app.current_instance().name}')
+}
+
+fn (mut app PollyApp) load_databases_in_background() {
+	// Each request has its own result channel. A newer request replaces the
+	// channel the UI reads, so late replies can never overwrite its list.
+	result := chan DatabaseLoad{cap: 1}
+	app.database_result = result
+	app.database_loading = true
+	inst := app.current_instance()
+	polly_bin := app.bins.polly
+	spawn fn [inst, polly_bin, result] () {
+		result <- read_database_list(polly_bin, inst)
+		ui.request_refresh()
+	}()
+}
+
+fn read_database_list(polly_bin string, inst core.InstanceConfig) DatabaseLoad {
+	dbs := core.list_databases(polly_bin, inst) or {
+		return DatabaseLoad{error_msg: err.msg()}
+	}
+	return DatabaseLoad{databases: dbs}
+}
+
+fn (mut app PollyApp) apply_database_updates() {
+	mut result := DatabaseLoad{}
+	if app.database_loading && app.database_result.try_pop(mut &result) == .success {
+		app.apply_database_list(result)
+	}
 }
 
 fn (mut app PollyApp) refresh_databases() {
-	inst := app.current_instance()
-	dbs := core.list_databases(app.bins.polly, inst) or {
+	app.apply_database_list(read_database_list(app.bins.polly, app.current_instance()))
+}
+
+fn (mut app PollyApp) apply_database_list(result DatabaseLoad) {
+	app.database_loading = false
+	if result.error_msg != '' {
 		app.databases = [
 			core.DatabaseInfo{
 				id:              'system-postgres'
@@ -277,7 +349,7 @@ fn (mut app PollyApp) refresh_databases() {
 		}
 		return
 	}
-	app.databases = dbs
+	app.databases = result.databases
 	if app.databases.len > 0 && !app.databases.any(it.connection_name == app.selected_db) {
 		app.selected_db = app.databases[0].connection_name
 	}
@@ -298,19 +370,12 @@ fn (mut app PollyApp) start_instance(inst core.InstanceConfig) {
 	}
 	app.set_status('正在启动 ${inst.name} (端口 ${inst.pg_port})...')
 	target_id := inst.id
-	spawn fn [target_id] () {
-		time.sleep(800 * time.millisecond)
+	ui.after(0.8, fn [target_id] () {
 		mut a := get_app()
-		if a.current_instance().id == target_id {
-			rt := a.current_runtime()
-			if rt.needs_bootstrap && a.modal == .none_ {
-				a.open_bootstrap_modal()
-			} else if rt.status == .running {
-				a.refresh_databases()
-			}
+		if a.config.selected_id == target_id && a.current_runtime().status == .running {
+			a.load_databases_in_background()
 		}
-		ui.request_refresh()
-	}()
+	})
 }
 
 fn (mut app PollyApp) start_current_instance() {

@@ -56,7 +56,7 @@ fn build_sidebar(mut app PollyApp, frame ui.Rect, sb_width f64) ui.Element {
 	card_h := 56.0
 
 	for inst in app.config.instances {
-		rt := app.manager.snapshot(inst.id, inst.pg_port)
+		rt := app.manager.cached_snapshot(inst.id, inst.pg_port)
 		selected := inst.id == app.config.selected_id
 		card_bg := if selected { p.sidebar_card_sel } else { p.sidebar_bg }
 		name_col := if selected { p.sidebar_text_sel } else { p.sidebar_text }

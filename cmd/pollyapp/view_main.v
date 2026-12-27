@@ -264,6 +264,13 @@ fn build_header(app &PollyApp, p ThemePalette, inst core.InstanceConfig, rt core
 fn build_database_grid(app &PollyApp, p ThemePalette, width f64, y f64, height f64) ui.Element {
 	pad_x := 20.0
 	pad_y := 16.0
+	if app.database_loading && app.databases.len == 0 {
+		return ui.label('db-loading', '正在加载数据库…', ui.rect(pad_x, y + pad_y, width - 2 * pad_x,
+			24), ui.TextStyle{
+			color: p.muted_text
+			size:  12.5
+		})
+	}
 	gap_x := 14.0
 	gap_y := 14.0
 	usable_w := if width > pad_x * 2 + 100 { width - pad_x * 2 } else { 110.0 }

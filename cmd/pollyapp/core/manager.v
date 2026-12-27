@@ -708,6 +708,14 @@ pub fn (mut pm ProcessManager) stop_all() {
 }
 
 pub fn (mut pm ProcessManager) snapshot(id string, pg_port int) InstanceRuntime {
+	return pm.runtime_snapshot(id, pg_port, true)
+}
+
+pub fn (mut pm ProcessManager) cached_snapshot(id string, pg_port int) InstanceRuntime {
+	return pm.runtime_snapshot(id, pg_port, false)
+}
+
+fn (mut pm ProcessManager) runtime_snapshot(id string, pg_port int, probe bool) InstanceRuntime {
 	pm.mu.@lock()
 	mut rt := if mp := pm.processes[id] {
 		InstanceRuntime{
@@ -733,16 +741,14 @@ pub fn (mut pm ProcessManager) snapshot(id string, pg_port int) InstanceRuntime 
 
 	if !has_managed {
 		now_ms := time.ticks()
-		mut occupied := false
-		mut owner := PortOwner{}
 		pm.mu.@lock()
 		cached := pm.port_cache[pg_port] or { PortProbeCache{} }
 		pm.mu.unlock()
-		if cached.checked_at_ms > 0 && (now_ms - cached.checked_at_ms) < 1200 {
-			occupied = cached.occupied
-			owner = cached.owner
-		} else {
+		mut occupied := cached.occupied
+		mut owner := cached.owner
+		if probe && (cached.checked_at_ms == 0 || now_ms - cached.checked_at_ms >= 1200) {
 			occupied = probe_tcp_port(pg_port)
+			owner = PortOwner{}
 			if occupied {
 				owner = inspect_port_owner(pg_port)
 			}

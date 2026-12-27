@@ -434,7 +434,7 @@ fn build_inspector_branches_tab(app &PollyApp, p ThemePalette, w f64, top_y f64,
 
 fn build_inspector_s3_tab(app &PollyApp, p ThemePalette, w f64, top_y f64, avail_h f64) []ui.Element {
 	inst := app.current_instance()
-	rt := app.manager.snapshot(inst.id, inst.pg_port)
+	rt := app.manager.cached_snapshot(inst.id, inst.pg_port)
 	db := app.inspected_database()
 	if db.is_system || db.engine != 'pollytree' {
 		return [

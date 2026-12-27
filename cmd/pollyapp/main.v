@@ -13,6 +13,8 @@ const window_height = 580
 fn build_screen() ui.Element {
 	mut app := get_app()
 	frame := ui.bounds()
+	app.schedule_port_probes()
+	app.apply_database_updates()
 
 	// Sync system dark mode if following OS appearance.
 	if app.config.theme == 'system' {

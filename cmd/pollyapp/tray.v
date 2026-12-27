@@ -19,7 +19,7 @@ fn (mut app PollyApp) build_tray_config() ui.TrayConfig {
 	]
 
 	for inst in app.config.instances {
-		rt := app.manager.snapshot(inst.id, inst.pg_port)
+		rt := app.manager.cached_snapshot(inst.id, inst.pg_port)
 		if rt.status == .running {
 			suffix := if rt.external { 'Stop (External)' } else { 'Stop' }
 			items << ui.menu_item('tray-toggle:${inst.id}', '🟢 ${inst.name} (:${inst.pg_port})  —  ${suffix}')
@@ -65,7 +65,7 @@ fn (mut app PollyApp) tray_state_signature() string {
 	mut parts := []string{cap: app.config.instances.len + 1}
 	parts << 'theme:${app.config.theme}'
 	for inst in app.config.instances {
-		rt := app.manager.snapshot(inst.id, inst.pg_port)
+		rt := app.manager.cached_snapshot(inst.id, inst.pg_port)
 		parts << '${inst.id}:${inst.name}:${inst.pg_port}:${int(rt.status)}:${rt.external}'
 	}
 	return parts.join('|')
