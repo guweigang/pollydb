@@ -130,8 +130,13 @@ fn (mut catalog DaemonCatalog) open_session_as(name string, actor ?pollyhub.User
 		mut db := mount.open(if user := actor { user.name } else { '' })!
 		return catalog.session_as(mut db, mount.entry, actor)
 	}
-	databases := catalog.registry.connectable_databases()!
-	entry := databases[name] or {
+	entry := if actor != none {
+		catalog.registry.pg_connection_database(name)!
+	} else {
+		databases := catalog.registry.connectable_databases()!
+		databases[name] or { pollymeta.Database{} }
+	}
+	if entry.id == '' {
 		return error_with_code('database "${name}" does not exist', vsql.sqlstate_to_int('3D000'))
 	}
 	if entry.is_s3_managed_bucket() {

@@ -31,8 +31,7 @@ fn studio_database(registry pollymeta.Registry, dir string, name string) ?pollym
 	if dir == '' || !pollymeta.valid_database_name(name) {
 		return none
 	}
-	entries := registry.connectable_databases() or { return none }
-	entry := entries[name] or { return none }
+	entry := registry.pg_connection_database(name) or { return none }
 	if entry.engine != 'pollytree' || entry.name != name || entry.is_s3() {
 		return none
 	}
