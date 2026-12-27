@@ -1,7 +1,7 @@
 import {projectNavigation,projectNavigationCSS} from "./project-navigation.mjs";
 import {mentionNames,mentionRecipients,reviewMembers} from "./review-policy.mjs";
 import {schemaDiff,labelCommit} from "./schema-history.mjs";
-import {tables} from "./catalog.mjs";
+import {consoleTables,tables} from "./catalog.mjs";
 import {publication} from "./publication.mjs";
 import {signal} from "./live.mjs";
 import {refreshReviews,legacyMigration,legacyMigrationBusy} from "./database-forks.mjs";
@@ -100,10 +100,14 @@ export async function workspace(ctx,session,app){
       if(operation)return operation({ctx,query,branch,branches,head,own,body,session,bad,denied,onCommit:fn=>{afterCommit=fn}});
       if(consoleRequest){
         if(typeof body?.sql!=="string"||body.sql.length>16000)return bad("请输入 16000 字符以内的 SQL");
-        const sql=consoleSelect(body.sql,await tables(query));
+        const trace=queryTiming(ctx),catalogStarted=Date.now();
+        const sources=await consoleTables(query);
+        trace?.add("console_catalog",catalogStarted);
+        const sql=consoleSelect(body.sql,sources);
         if(!sql)return bad("仅允许查询当前分支的用户表，请使用单条只读 SELECT 和受支持的函数。");
         const start=Date.now();
         const result=await query("SELECT * FROM ("+sql+") AS studio_result LIMIT 201");
+        trace?.add("console_select",start);
         return ctx.json({columns:result.columns,rows:result.rows.slice(0,200),truncated:result.rows.length>200,ms:Date.now()-start},200);
       }
       if(guest&&post&&path==="/api/review-action"&&body.action==="resubmit"&&!(await publication(query)).allowPR)return denied();
@@ -285,7 +289,7 @@ export async function workspace(ctx,session,app){
         return ctx.json({...result,head,total:Number(total.TOTAL ?? total.total)},200);
       }
       return ctx.json({error:"not_found"},404);
-    },{readOnly:headOnly||get&&!operation,headOnly,trace:queryTiming(ctx),gateway:queryGateway(ctx)});
+    },{readOnly:headOnly||get&&!operation,headOnly,loadHead:!consoleRequest||!!operation,trace:queryTiming(ctx),gateway:queryGateway(ctx)});
     if(afterCommit)afterCommit();
     const result=fileTask?await fileTask():response;
     if(post&&((files&&["complete","delete"].includes(body.op))||["/api/branch","/api/commit","/api/revert","/api/schema","/api/merge","/api/approve"].includes(path)))

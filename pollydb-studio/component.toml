@@ -4,14 +4,14 @@ protocol = "http"
 transport = "tcp"
 host = "127.0.0.1"
 port = 19874
-http_workers = 24
+http_workers = 32
 
 [engines.pollydb-studio]
 kind = "vjsx"
 entry = "main.mjs"
 runtime_profile = "node"
-thread_count = 3
-resources = ["resource:db/pollydb", "resource:cache/pollyhub-overview"]
+thread_count = 6
+resources = ["resource:db/pollydb", "resource:cache/pollyhub-overview", "resource:db/pollyhub-internal"]
 
 [adapters.pollydb-studio]
 kind = "http-handler"

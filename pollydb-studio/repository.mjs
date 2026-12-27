@@ -13,7 +13,7 @@ export function metadata(rows) {
   return rows.map(row=>Object.fromEntries(Object.entries(row).map(([k,v])=>[k.toUpperCase(),v])));
 }
 
-export async function inBranch(db, branch, callback, {readOnly=false,headOnly=false,trace,gateway}={}) {
+export async function inBranch(db, branch, callback, {readOnly=false,headOnly=false,loadHead=true,trace,gateway}={}) {
   const target = branchName(branch);
   // Keep the same dbx session throughout. SWITCH must run outside a SQL
   // transaction, so replace the driver's initial empty transaction.
@@ -36,6 +36,8 @@ export async function inBranch(db, branch, callback, {readOnly=false,headOnly=fa
       await query("BEGIN");
       if(readOnly)await query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     }
+    // The native transaction already switched branches and checked the database OID.
+    if(!loadHead&&readOnly&&tx.preparedBranch)return callback(query);
     const branches = metadata((await (headOnly
       ?query("SELECT branch_name, head_commit, is_current, current_database() AS db_name FROM POLLY_BRANCHES() WHERE is_current AND branch_name=$1",[branch])
       :query("SELECT * FROM POLLY_BRANCHES()"))).rows);
