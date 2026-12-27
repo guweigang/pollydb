@@ -14,7 +14,16 @@ fn (state TreeChunkState) cut(cfg ChunkConfig) bool {
 }
 
 fn (mut state TreeChunkState) feed(data []u8, cfg ChunkConfig) bool {
-	for b in data {
+	// Before min_size there can be no cut. Each Gear step shifts one
+	// bit left, so only the final 64 bytes can affect the first check.
+	mut start := 0
+	if data.len >= 64 && cfg.min_size - state.size > 64 {
+		remaining := cfg.min_size - state.size
+		start = if data.len < remaining { data.len - 64 } else { remaining - 64 }
+		state.size += start
+	}
+	for i in start .. data.len {
+		b := data[i]
 		state.hash = rolling_hash(state.hash, b)
 		state.size++
 		if state.cut(cfg) {

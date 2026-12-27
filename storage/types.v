@@ -2387,6 +2387,25 @@ fn (view TypedIndexedSchemaView) apply_sparse_insert_ops(ops []TypedWriteOp, cfg
 	if cfg.small_patch_limit <= 0 || ops.len > cfg.small_patch_limit {
 		return none
 	}
+	// The sorted insert merge checks both duplicate and existing keys.
+	// For a plain table avoid a lookup, hex key and multiple clones per row.
+	if view.indexes.len == 0 && view.schema.table.tree.matches_policy(cfg) {
+		mut changes := []Mutation{cap: ops.len}
+		prefix := view.schema.table.row_prefix()
+		for op in ops {
+			if op.delete { return none }
+			changes << Mutation{
+				op: .put
+				key: build_table_row_key(prefix, op.primary_key)
+				value: view.schema.codec.encode_without_validation(op.row) or { return none }
+			}
+		}
+		update := view.schema.table.tree.apply_insert_mutations_no_existing(changes, cfg) or { return none }
+		return TypedIndexedSchemaUpdate{
+			view: view.with_schema(view.schema.with_table(view.schema.table.with_tree(update.tree)))
+			diff: update.diff
+		}
+	}
 	mut regular_indexes := []SchemaIndexDef{}
 	mut regular_index_columns := []ColumnDef{}
 	for index in view.indexes {
