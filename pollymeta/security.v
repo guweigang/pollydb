@@ -27,6 +27,8 @@ struct SecurityCache {
 mut:
 	snapshot SecuritySnapshot
 	audit_snapshot ?SecuritySnapshot
+	// Accessed only under the registry writer lock, never by auth readers.
+	audit_writer storage.WriteCursor
 }
 
 fn (cache &SecurityCache) get() (SecuritySnapshot, bool) {
@@ -178,6 +180,19 @@ pub fn (registry Registry) connection_security(database ?Database) !pollyhub.Sec
 	snapshot := registry.security_snapshot()!
 	if entry := database {
 		if registry.is_managed_bucket(entry) || registry.is_managed_database(entry) {
+			// Explicit names do not depend on the preferred names of other
+			// stores. Recheck the live ID, state and files on every statement.
+			for row in snapshot.databases {
+				current := row.registered
+				if current.id != entry.id || current.name == '' {
+					continue
+				}
+				if current.name != entry.connection_name || current.state != 'open'
+					|| !registry.is_durable(current) || !database_present(current) {
+					return error('bucket is archived')
+				}
+				return copy_security_state(snapshot.state)
+			}
 			entries := registry.with_connection_names(snapshot.databases[1..].map(it.registered))!
 			for current in entries {
 				if current.connection_name != '' && current.connection_name == entry.connection_name
@@ -460,9 +475,10 @@ fn (registry Registry) commit_audit_locked(entries []QueuedAudit) ! {
 		user_ids[user.data.get('user_name')! as string] = user.data.get('user_id')! as string
 	}
 	mut writes := storage.TypedWriteSet.new()
+	mut reader := db.snapshot_table_reader_for_commit(session.commit_cid, audit_table)!
 	for entry in entries {
 		// A crash after committing Meta can leave an already applied event in the spool.
-		_ := session.get_row(mut db, audit_table, entry.id.bytes()) or {
+		_ := reader.get_row(entry.id.bytes()) or {
 			if !err.msg().starts_with('key not found: ') {
 				return err
 			}
@@ -476,10 +492,13 @@ fn (registry Registry) commit_audit_locked(entries []QueuedAudit) ! {
 	}
 	base := db.branch(registry_branch)!
 	write_session := db.open_session(registry_branch)!
-	result := write_session.apply_write_set(mut db, writes, storage.ChunkConfig.default().with_write_diff(false),
-		meta_commit('record PollyHub audit events'))!
+	cfg := storage.ChunkConfig.default().with_write_diff(false).with_small_patch_limit(audit_publish_limit)
+	meta := meta_commit('record PollyHub audit events')
 	if mut cache := registry.security_cache {
-		cache.advance_audit(base.commit_cid, result.update.branch.commit_cid)
+		head := cache.audit_writer.apply(write_session, mut db, writes, cfg, meta)!
+		cache.advance_audit(base.commit_cid, head.commit_cid)
+	} else {
+		_ = write_session.apply_write_set(mut db, writes, cfg, meta)!
 	}
 }
 

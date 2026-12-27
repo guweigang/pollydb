@@ -9,6 +9,10 @@ import time
 
 const audit_batch_size = 128
 const audit_poll_interval = 100 * time.millisecond
+// Only coalesce already durable events. Keep foreground queue capacity
+// and acknowledgement latency independent of the Meta write batch.
+const audit_publish_limit = 512
+const audit_batch_wait = 4 * time.second
 
 struct QueuedAudit {
 	id    string
@@ -57,10 +61,14 @@ pub fn (mut registry Registry) start_audit() ! {
 		spool.close()
 		return err
 	}
+	mut pending := storage.AuditSpool.open(path, false) or {
+		spool.close()
+		return err
+	}
 	requests := chan AuditRequest{cap: audit_batch_size}
 	stop := chan bool{cap: 1}
 	writer := spawn write_audit_requests(spool, requests)
-	drainer := spawn drain_audit_requests(registry, stop)
+	drainer := spawn drain_audit_requests(registry, pending, stop)
 	registry.audit_worker = AuditWorker{requests, stop, writer, drainer}
 }
 
@@ -103,14 +111,32 @@ fn write_audit_requests(opened storage.AuditSpool, requests chan AuditRequest) {
 	}
 }
 
-fn drain_audit_requests(registry Registry, stop chan bool) {
+fn drain_audit_requests(registry Registry, pending storage.AuditSpool, stop chan bool) {
+	mut spool := pending
+	defer { spool.close() }
+	mut oldest := i64(0)
+	mut first_seen := i64(0)
 	for {
 		select {
 			_ := <-stop {
 				return
 			}
 			audit_poll_interval {
-				registry.drain_audit(false) or {
+				sequence, full := spool.pending_batch(audit_publish_limit) or {
+					eprintln('pollyd: pending audit check failed: ${err}')
+					continue
+				}
+				now := time.sys_mono_now()
+				if sequence != oldest {
+					oldest = sequence
+					first_seen = now
+				}
+				// The SQLite spool already holds every acknowledged event durably.
+				// Amortize Meta commits while keeping a bound for sparse traffic.
+				if sequence == 0 || (!full && now - first_seen < audit_batch_wait) {
+					continue
+				}
+				registry.drain_audit_batch(spool, false) or {
 					eprintln('pollyd: pending audit flush failed: ${err}')
 				}
 			}
@@ -127,7 +153,9 @@ pub fn (registry Registry) audit_security_batch(events []pollyhub.SecurityAudit)
 	if events.len == 0 {
 		return
 	}
-	entries := events.map(QueuedAudit{rand.uuid_v4(), it})
+	// Keep new rows close in key order so a batch edits adjacent leaves.
+	// Existing UUIDs and replayed spool entries retain their original keys.
+	entries := events.map(QueuedAudit{rand.uuid_v7(), it})
 	if worker := registry.audit_worker {
 		done := chan string{cap: 1}
 		payloads := entries.map(json2.encode(it))
@@ -160,6 +188,10 @@ fn (registry Registry) drain_audit(all bool) ! {
 	}
 	mut spool := storage.AuditSpool.open(path, false)!
 	defer { spool.close() }
+	registry.drain_audit_batch(spool, all)!
+}
+
+fn (registry Registry) drain_audit_batch(spool &storage.AuditSpool, all bool) ! {
 	if spool.watermark()! == 0 {
 		return
 	}
@@ -173,7 +205,7 @@ fn (registry Registry) drain_audit(all bool) ! {
 fn (registry Registry) flush_audit_spool_locked(spool &storage.AuditSpool, all bool) ! {
 	watermark := spool.watermark()!
 	for {
-		batch := spool.batch(watermark, audit_batch_size)!
+		batch := spool.batch(watermark, audit_publish_limit)!
 		if batch.len == 0 {
 			return
 		}

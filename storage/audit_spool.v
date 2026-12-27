@@ -63,6 +63,19 @@ pub fn (spool &AuditSpool) watermark() !i64 {
 	return C.sqlite3_column_int64(stmt, 0)
 }
 
+// Use the sequence index without reading the event payloads.
+pub fn (spool &AuditSpool) pending_batch(limit int) !(i64, bool) {
+	stmt := spool.db.prepare('SELECT
+		COALESCE((SELECT seq FROM pending ORDER BY seq LIMIT 1), 0),
+		EXISTS(SELECT seq FROM pending ORDER BY seq LIMIT 1 OFFSET ?1)')!
+	defer { C.sqlite3_finalize(stmt) }
+	spool.db.bind_i64(stmt, 1, i64(limit - 1))!
+	if !spool.db.file_step_row(stmt)! {
+		return error('audit spool batch status is missing')
+	}
+	return C.sqlite3_column_int64(stmt, 0), C.sqlite3_column_int64(stmt, 1) != 0
+}
+
 pub fn (spool &AuditSpool) batch(watermark i64, limit int) ![]AuditSpoolRow {
 	stmt := spool.db.prepare('SELECT seq, payload FROM pending WHERE seq <= ?1 ORDER BY seq LIMIT ?2')!
 	defer { C.sqlite3_finalize(stmt) }

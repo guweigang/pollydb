@@ -17,6 +17,10 @@ fn test_accepted_audit_survives_restart_and_backup_drains_pending_events() ! {
 	first := QueuedAudit{'already-committed', pollyhub.SecurityAudit{ timestamp: 1, operation: 'query' }}
 	second := QueuedAudit{'pending-event', pollyhub.SecurityAudit{ timestamp: 2, operation: 'query' }}
 	spool.append([json2.encode(first), json2.encode(second)])!
+	oldest, full := spool.pending_batch(2)!
+	assert oldest > 0 && full
+	partial_oldest, partial_full := spool.pending_batch(3)!
+	assert partial_oldest == oldest && !partial_full
 	spool.close()
 
 	// Simulate a crash between the Meta commit and the queue acknowledgment.
@@ -32,6 +36,8 @@ fn test_accepted_audit_survives_restart_and_backup_drains_pending_events() ! {
 	mut recovered := storage.AuditSpool.open(path, false)!
 	defer { recovered.close() }
 	assert recovered.watermark()! == 0
+	empty, empty_full := recovered.pending_batch(2)!
+	assert empty == 0 && !empty_full
 }
 
 fn record_audit_fixture(registry Registry, entry QueuedAudit) ! {
@@ -143,4 +149,29 @@ fn test_audit_pins_current_permissions_and_moves_cache_to_audit_head() ! {
 	assert !pinned
 	assert current.head == repo.branch(registry_branch)!.commit_cid
 	assert registry.security_audit('', 10)!.map(it.timestamp) == [i64(75)]
+}
+
+fn test_background_audit_publish_is_bounded_and_explicit_read_drains_tail() ! {
+	root := os.join_path(os.vtmp_dir(), 'polly-audit-batch-${os.getpid()}-${time.utc().unix_nano()}')
+	defer { os.rmdir_all(root) or {} }
+	registry := Registry{ root: root }
+	_ = registry.read_security()!
+	path := registry.audit_spool_path()
+	os.mkdir_all(os.dir(path))!
+	mut spool := storage.AuditSpool.open(path, true)!
+	defer { spool.close() }
+	mut events := []string{}
+	for i in 0 .. audit_publish_limit + 1 {
+		event := pollyhub.SecurityAudit{ timestamp: i64(i + 1), operation: 'query' }
+		events << json2.encode(QueuedAudit{'batch-${i}', event})
+	}
+	spool.append(events)!
+	_, full := spool.pending_batch(audit_publish_limit)!
+	assert full
+	registry.drain_audit_batch(spool, false)!
+	tail := spool.batch(spool.watermark()!, audit_publish_limit)!
+	assert tail.len == 1
+	assert tail[0].payload == events.last()
+	assert registry.security_audit('', events.len)!.len == events.len
+	assert spool.watermark()! == 0
 }
